@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -721,3 +722,203 @@ def test_usage_rewrite_does_not_duplicate_coalesced_content(proxy_server):
     assert events[0] + b"\n\n" == _sse("hello")
     assert "cached_tokens" in json.loads(events[1][6:])["usage"]["prompt_tokens_details"]
     assert events[2] == b"data: [DONE]"
+
+
+@contextlib.contextmanager
+def _zmq_done_recorder():
+    """Run an in-process Mooncake-compatible ZMQ ROUTER recording msgpack DONE messages."""
+    import msgspec
+    import zmq
+
+    ctx = zmq.Context()
+    sock = ctx.socket(zmq.ROUTER)
+    sock.setsockopt(zmq.LINGER, 0)
+    sock.setsockopt(zmq.RCVTIMEO, 100)
+    port = sock.bind_to_random_port("tcp://127.0.0.1")
+
+    received: list[list[Any]] = []
+    stop_event = threading.Event()
+    msg_event = threading.Event()
+    decoder = msgspec.msgpack.Decoder()
+
+    def _serve() -> None:
+        while not stop_event.is_set():
+            try:
+                frames = sock.recv_multipart()
+            except zmq.Again:
+                continue
+            except Exception:
+                break
+            identity = frames[0]
+            payload = [f for f in frames[1:] if f]
+            if len(payload) == 1:
+                received.append(list(decoder.decode(payload[0])))
+                msg_event.set()
+                sock.send_multipart((identity, b"", b"ACK"))
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        yield port, received, msg_event
+    finally:
+        stop_event.set()
+        thread.join(timeout=2)
+        sock.close(linger=0)
+        ctx.term()
+
+
+def test_decode_http_400_releases_remote_prefill_kv(proxy_server):
+    """When decode rejects with 400, proxy notifies P side-channel to free KV blocks."""
+    with _zmq_done_recorder() as (zmq_port, received, msg_event):
+        try:
+            _set_script(
+                MOCK_PREFILL_PORT,
+                [
+                    {
+                        "kind": "json",
+                        "status": 200,
+                        "body": {
+                            "kv_transfer_params": {
+                                "do_remote_prefill": True,
+                                "do_remote_decode": False,
+                                "remote_block_ids": [[1, 2]],
+                                "remote_host": "127.0.0.1",
+                                "remote_port": zmq_port,
+                                "remote_request_id": "req-v2-400",
+                            }
+                        },
+                    }
+                ],
+            )
+            _set_script(
+                MOCK_DECODE_PORT,
+                [{"kind": "json", "status": 400, "body": {"error": {"message": "max_tokens too long"}}}],
+            )
+            st, body = _post(proxy_server, _chat_req(max_tokens=99999, stream=False))
+            assert st == 400
+            assert b"max_tokens" in body
+            assert msg_event.wait(timeout=3.0)
+            assert received == [[b"done_recving_msg", "req-v2-400"]]
+        finally:
+            _set_script(MOCK_PREFILL_PORT, [])
+
+
+def test_decode_unreachable_releases_remote_prefill_kv(proxy_server):
+    """When decode is unreachable (502), proxy notifies P for both V2 and Legacy/Hybrid formats."""
+    dead_proxy_port = _worker_port(19082)
+    _kill_port(dead_proxy_port)
+    time.sleep(0.3)
+    dead_proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(PROXY_SCRIPT),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(dead_proxy_port),
+            "--prefiller-hosts",
+            "127.0.0.1",
+            "--prefiller-ports",
+            str(MOCK_PREFILL_PORT),
+            "--decoder-hosts",
+            "127.0.0.1",
+            "--decoder-ports",
+            str(_worker_port(19998)),
+            "--max-retries",
+            "1",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_health(f"http://127.0.0.1:{dead_proxy_port}/healthcheck", timeout=15)
+        with _zmq_done_recorder() as (zmq_port, received, msg_event):
+            _set_script(
+                MOCK_PREFILL_PORT,
+                [
+                    {
+                        "kind": "json",
+                        "status": 200,
+                        "body": {
+                            "kv_transfer_params": {
+                                "do_remote_prefill": True,
+                                "do_remote_decode": False,
+                                "remote_block_ids": [[3, 4]],
+                                "remote_host": "127.0.0.1",
+                                "remote_port": zmq_port,
+                                "remote_request_id": "req-v2-502",
+                            }
+                        },
+                    },
+                    {
+                        "kind": "json",
+                        "status": 200,
+                        "body": {
+                            "kv_transfer_params": {
+                                "do_remote_prefill": True,
+                                "do_remote_decode": False,
+                                "remote_block_ids": [[5]],
+                                "remote_host": "127.0.0.1",
+                                "remote_port": zmq_port,
+                                "remote_request_id": "req-hybrid-502",
+                                "remote_ptp_size": 1,
+                                "remote_multi_nodes_meta_mapping": {},
+                            }
+                        },
+                    },
+                ],
+            )
+            st1, _ = _post(f"http://127.0.0.1:{dead_proxy_port}", _chat_req(stream=False))
+            assert st1 == 502
+            assert msg_event.wait(timeout=3.0)
+            msg_event.clear()
+
+            st2, _ = _post(f"http://127.0.0.1:{dead_proxy_port}", _chat_req(stream=False))
+            assert st2 == 502
+            deadline = time.time() + 3.0
+            while len(received) < 2 and time.time() < deadline:
+                time.sleep(0.05)
+            assert received == [
+                [b"done_recving_msg", "req-v2-502"],
+                [b"done_recving_msg", "req-hybrid-502", None],
+            ]
+    finally:
+        _set_script(MOCK_PREFILL_PORT, [])
+        with contextlib.suppress(Exception):
+            os.killpg(os.getpgid(dead_proc.pid), signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            dead_proc.kill()
+
+
+def test_decode_success_does_not_release_remote_prefill_kv(proxy_server):
+    """When decode succeeds (200), proxy leaves P release ownership to D."""
+    with _zmq_done_recorder() as (zmq_port, received, _):
+        try:
+            _set_script(
+                MOCK_PREFILL_PORT,
+                [
+                    {
+                        "kind": "json",
+                        "status": 200,
+                        "body": {
+                            "kv_transfer_params": {
+                                "do_remote_prefill": True,
+                                "do_remote_decode": False,
+                                "remote_block_ids": [[1]],
+                                "remote_host": "127.0.0.1",
+                                "remote_port": zmq_port,
+                                "remote_request_id": "req-ok-200",
+                            }
+                        },
+                    }
+                ],
+            )
+            _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "status": 200, "chunks": [_sse("ok"), DONE]}])
+            st, body = _post(proxy_server, _chat_req(stream=False))
+            assert st == 200
+            assert b"ok" in body
+            time.sleep(0.2)
+            assert received == []
+        finally:
+            _set_script(MOCK_PREFILL_PORT, [])

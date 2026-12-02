@@ -263,6 +263,7 @@ class InstanceInfo:
     decoder_port: int
     prefiller_cached_tokens: int | None = None
     decoder_released: bool = False
+    kv_transfer_params: dict[str, Any] | None = None
 
 
 TAINT_PRIORITY = 1e15
@@ -1046,6 +1047,123 @@ async def stream_service_response(
         await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
 
 
+_MOONCAKE_DONE_MSG = b"done_recving_msg"
+_PREFILL_RELEASE_DECODE_ERRORS = (
+    httpx.HTTPStatusError,
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.RemoteProtocolError,
+)
+
+
+def _has_remote_blocks(remote_block_ids: Any) -> bool:
+    if not isinstance(remote_block_ids, (list, tuple)) or not remote_block_ids:
+        return False
+    return any(_has_remote_blocks(item) if isinstance(item, (list, tuple)) else True for item in remote_block_ids)
+
+
+def _format_tcp_endpoint(host: str, port: int) -> str:
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address):
+            return f"tcp://[{host}]:{port}"
+    except ValueError:
+        pass
+    return f"tcp://{host}:{port}"
+
+
+def _send_mooncake_done_sync(endpoints: list[tuple[str, int]], payload: bytes, timeout_ms: int = 1000) -> None:
+    """Best-effort synchronous ZMQ REQ/ACK DONE notification to Mooncake producer(s)."""
+    import zmq
+
+    ctx = zmq.Context()
+    try:
+        for host, port in endpoints:
+            sock = ctx.socket(zmq.REQ)
+            try:
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.setsockopt(zmq.SNDTIMEO, timeout_ms)
+                sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
+                sock.connect(_format_tcp_endpoint(host, port))
+                sock.send(payload)
+                sock.recv()
+            except Exception as exc:
+                logger.warning("Failed to release remote prefill KV at %s:%s: %s", host, port, exc)
+            finally:
+                sock.close(linger=0)
+    finally:
+        ctx.term()
+
+
+async def _release_remote_prefill_kv(kv_transfer_params: dict[str, Any] | None) -> None:
+    """Notify producer side-channel(s) to free delayed KV blocks when D never takes ownership."""
+    if not isinstance(kv_transfer_params, dict) or not kv_transfer_params.get("do_remote_prefill"):
+        return
+    if not _has_remote_blocks(kv_transfer_params.get("remote_block_ids")):
+        return
+
+    remote_host = kv_transfer_params.get("remote_host")
+    remote_port = kv_transfer_params.get("remote_port")
+    remote_request_id = kv_transfer_params.get("remote_request_id")
+    if (
+        not isinstance(remote_host, str)
+        or not remote_host
+        or not isinstance(remote_port, int)
+        or isinstance(remote_port, bool)
+        or remote_port <= 0
+        or not isinstance(remote_request_id, str)
+        or not remote_request_id
+    ):
+        return
+
+    try:
+        import msgspec
+        import zmq  # noqa: F401
+    except ImportError:
+        logger.debug("msgspec or pyzmq unavailable; skipping remote prefill KV release for %s", remote_request_id)
+        return
+
+    is_legacy_or_hybrid = (
+        "remote_multi_nodes_meta_mapping" in kv_transfer_params or "remote_ptp_size" in kv_transfer_params
+    )
+    if is_legacy_or_hybrid:
+        msg: tuple[Any, ...] = (_MOONCAKE_DONE_MSG, remote_request_id, None)
+        mapping = kv_transfer_params.get("remote_multi_nodes_meta_mapping")
+        endpoints: list[tuple[str, int]] = []
+        if isinstance(mapping, dict) and mapping:
+            for offset_key, entry in sorted(mapping.items(), key=lambda kv: int(kv[0])):
+                host = entry.get("host") if isinstance(entry, dict) else None
+                resolved_host = host if isinstance(host, str) and host else remote_host
+                endpoints.append((resolved_host, remote_port + int(offset_key)))
+        else:
+            ptp = kv_transfer_params.get("remote_ptp_size")
+            pcp = kv_transfer_params.get("remote_pcp_size")
+            count = max(
+                1,
+                (ptp if isinstance(ptp, int) and ptp > 0 else 1)
+                * (pcp if isinstance(pcp, int) and pcp > 0 else 1),
+            )
+            endpoints = [(remote_host, remote_port + idx) for idx in range(count)]
+    else:
+        msg = (_MOONCAKE_DONE_MSG, remote_request_id)
+        endpoints = [(remote_host, remote_port)]
+
+    try:
+        payload = msgspec.msgpack.Encoder().encode(msg)
+        await asyncio.to_thread(_send_mooncake_done_sync, endpoints, payload)
+    except Exception as exc:
+        logger.warning("Failed to dispatch remote prefill KV release for %s: %s", remote_request_id, exc)
+
+
+async def _release_instance_remote_prefill_kv(info: InstanceInfo) -> None:
+    params = info.kv_transfer_params
+    if params is None:
+        return
+    info.kv_transfer_params = None
+    await _release_remote_prefill_kv(params)
+
+
 async def _abort_prefill_selection(
     runtime: WorkerRuntime,
     prefiller_key: str,
@@ -1123,6 +1241,10 @@ async def assign_instances(
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
     except (Exception, asyncio.CancelledError):
+        try:
+            await _release_remote_prefill_kv(kv_transfer_params)
+        except asyncio.CancelledError:
+            pass
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         if decoder_key is not None:
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
@@ -1138,6 +1260,7 @@ async def assign_instances(
         decoder_host=decoder["host"],
         decoder_port=decoder["port"],
         prefiller_cached_tokens=prefiller_cached_tokens,
+        kv_transfer_params=kv_transfer_params or None,
     )
 
 
@@ -1224,12 +1347,15 @@ async def handle_completions_impl(api: str, request: Request):
         except StopAsyncIteration:
             preopened_first = b""
         except httpx.HTTPStatusError as exc:
+            await _release_instance_remote_prefill_kv(instance_info)
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
             return Response(
                 content=exc.response.content, status_code=exc.response.status_code, media_type="application/json"
             )
         except httpx.RequestError as exc:
+            if isinstance(exc, _PREFILL_RELEASE_DECODE_ERRORS):
+                await _release_instance_remote_prefill_kv(instance_info)
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
             return JSONResponse(
@@ -1257,6 +1383,7 @@ async def handle_completions_impl(api: str, request: Request):
             async def release_prefill_kv_once() -> None:
                 nonlocal released_kv
                 if not released_kv:
+                    instance_info.kv_transfer_params = None
                     await runtime.schedule(
                         "release_prefill_kv", instance_info.prefiller_key, instance_info.prefiller_score
                     )
@@ -1371,6 +1498,8 @@ async def handle_completions_impl(api: str, request: Request):
                 )
                 raise
             except Exception as exc:
+                if not released_kv and isinstance(exc, _PREFILL_RELEASE_DECODE_ERRORS):
+                    await _release_instance_remote_prefill_kv(instance_info)
                 logger.error(
                     "Error during streaming from decoder %s:%s: %s while handling request %s; releasing prefiller KV",
                     instance_info.decoder_host,
@@ -1392,6 +1521,8 @@ async def handle_completions_impl(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print("".join(traceback.format_exception(*exc_info)))
         if not request_released and "instance_info" in locals():
+            if isinstance(e, _PREFILL_RELEASE_DECODE_ERRORS):
+                await _release_instance_remote_prefill_kv(instance_info)
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
         if isinstance(e, httpx.HTTPStatusError) and e.response is not None:
