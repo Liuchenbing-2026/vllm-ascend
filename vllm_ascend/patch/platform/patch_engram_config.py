@@ -20,7 +20,14 @@ import importlib.util
 
 # Older vLLM builds have no Engram config to patch.
 if importlib.util.find_spec("vllm.config.engram") is not None:
+    import vllm.config.engram as _vllm_engram
     from vllm.config.engram import EngramConfig
+
+    # Map Qwen4MoeForConditionalGeneration to ple_layer_ids on vLLM builds
+    # that predate native Qwen4MoE Engram registration.
+    ngram_layer_fields = getattr(_vllm_engram, "_NGRAM_LAYER_FIELDS", None)
+    if isinstance(ngram_layer_fields, dict):
+        ngram_layer_fields.setdefault("Qwen4MoeForConditionalGeneration", "ple_layer_ids")
 
     # TODO: Remove this override once all supported vLLM versions natively
     # support Engram PCP, including DP x PCP groups and parallel validation.

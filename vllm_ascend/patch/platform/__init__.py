@@ -50,6 +50,7 @@ import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
+import vllm_ascend.patch.platform.patch_qwen4_moe  # noqa
 
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -114,6 +115,27 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
+
+# ** File: platform/patch_qwen4_moe.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.transformers_utils.config.HfConfigParser.parse`
+#   2. `vllm.model_executor.models.registry._MULTIMODAL_MODELS`
+#   3. `vllm.model_executor.models.config.MODELS_CONFIG_MAP`
+#   4. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
+#    Why:
+#       Qwen4-35B-A3B checkpoints use `model_type="qwen4_moe"` and architecture
+#       `Qwen4MoeForConditionalGeneration`, which older vLLM builds do not map
+#       to `Qwen4Exp` natively.
+#    How:
+#       Wrap `HfConfigParser.parse` to map `qwen4_moe` configs to
+#       `Qwen4ExpConfig` when `"qwen4_moe"` is absent from `_CONFIG_REGISTRY`,
+#       and alias `Qwen4MoeForConditionalGeneration` in upstream model/config
+#       and breakable-cudagraph registries.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/71659
+#    Future Plan:
+#       Remove this patch once all supported vLLM builds natively support
+#       `qwen4_moe` / `Qwen4MoeForConditionalGeneration`.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
