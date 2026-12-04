@@ -128,7 +128,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from multiprocessing.managers import BaseManager
@@ -679,6 +679,9 @@ class WorkerRuntime:
             ServerRole.DECODE: {},
         }
         self._async_lock = asyncio.Lock()
+        self._model_max_lens: dict[str, int] = {}
+        self._models_synced: bool = False
+        self._models_lock = asyncio.Lock()
 
     async def schedule(self, method: str, /, *args, **kwargs) -> Any:
         async with self._async_lock:
@@ -705,8 +708,10 @@ class WorkerRuntime:
 
     async def _sync_clients(self, role: ServerRole, targets: dict[str, tuple[str, int]]) -> None:
         clients = self._clients[role]
+        changed = False
         for key in [key for key in clients if key not in targets]:
             await clients.pop(key).aclose()
+            changed = True
         for key, (host, port) in targets.items():
             if key in clients:
                 continue
@@ -715,6 +720,63 @@ class WorkerRuntime:
                 base_url=build_base_url(host, port),
                 limits=httpx.Limits(max_connections=100000, max_keepalive_connections=100000),
             )
+            changed = True
+        if changed:
+            self._model_max_lens.clear()
+            self._models_synced = False
+
+    def _update_model_max_lens(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        models = payload.get("data")
+        if not isinstance(models, list):
+            return
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            model_id = entry.get("id")
+            max_model_len = entry.get("max_model_len")
+            if (
+                isinstance(model_id, str)
+                and model_id
+                and isinstance(max_model_len, int)
+                and not isinstance(max_model_len, bool)
+                and max_model_len > 0
+            ):
+                self._model_max_lens[model_id] = max_model_len
+
+    async def get_model_max_len(self, model: str | None) -> int | None:
+        if isinstance(model, str) and model in self._model_max_lens:
+            return self._model_max_lens[model]
+        if model is None and self._models_synced and len(self._model_max_lens) == 1:
+            return next(iter(self._model_max_lens.values()))
+        if not self._models_synced:
+            async with self._models_lock:
+                if not self._models_synced:
+                    snapshot = self.scheduler.get_snapshot()
+                    candidates = [(ServerRole.DECODE, s) for s in snapshot["decode_instances"]] + [
+                        (ServerRole.PREFILL, s) for s in snapshot["prefill_instances"]
+                    ]
+                    headers = auth_headers(next_req_id())
+                    for role, server in candidates:
+                        key = server_key(server["host"], server["port"])
+                        try:
+                            client = await self.get_client(role, key)
+                            response = await client.get("/models", headers=headers, timeout=2.0)
+                            if response.status_code != 200:
+                                continue
+                            data = response.json()
+                        except (httpx.RequestError, ValueError, KeyError):
+                            continue
+                        if isinstance(data, dict) and isinstance(data.get("data"), list):
+                            self._update_model_max_lens(data)
+                            self._models_synced = True
+                            break
+        if isinstance(model, str):
+            return self._model_max_lens.get(model)
+        if model is None and len(self._model_max_lens) == 1:
+            return next(iter(self._model_max_lens.values()))
+        return None
 
     async def close(self) -> None:
         for role in ServerRole:
@@ -1171,12 +1233,38 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
             yield chunk
 
 
+def _validate_max_tokens_against_model_len(
+    req_data: dict[str, Any],
+    max_model_len: int | None,
+) -> JSONResponse | None:
+    if max_model_len is None:
+        return None
+    for field_name in ("max_tokens", "max_completion_tokens"):
+        val = req_data.get(field_name)
+        if isinstance(val, int) and not isinstance(val, bool) and val > max_model_len:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": f"'{field_name}' ({val}) exceeds model max_model_len ({max_model_len}).",
+                        "type": "BadRequestError",
+                        "code": 400,
+                    }
+                },
+            )
+    return None
+
+
 async def handle_completions_impl(api: str, request: Request):
     runtime = get_runtime()
     args = get_global_args()
     request_released = False
     try:
         req_data = await request.json()
+        if isinstance(req_data, dict) and ("max_tokens" in req_data or "max_completion_tokens" in req_data):
+            max_model_len = await runtime.get_model_max_len(req_data.get("model"))
+            if (err_resp := _validate_max_tokens_against_model_len(req_data, max_model_len)) is not None:
+                return err_resp
         if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
             req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
@@ -1478,6 +1566,8 @@ async def handle_models_impl():
             client = await runtime.get_client(role, key)
             response = await client.get("/models", headers=auth_headers(request_id), timeout=3.0)
             response.raise_for_status()
+            with suppress(ValueError):
+                runtime._update_model_max_lens(response.json())
             return Response(content=response.content, media_type="application/json")
         except (httpx.RequestError, httpx.HTTPStatusError) as exc:
             logger.warning("GET /models from %s:%s failed: %s", host, port, exc)

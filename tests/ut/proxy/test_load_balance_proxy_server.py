@@ -90,6 +90,18 @@ def _set_script(port: int, items: list[dict]) -> None:
     )
 
 
+def _set_models(port: int, payload: dict[str, Any]) -> None:
+    httpx.post(f"http://127.0.0.1:{port}/__set_models__", json=payload, timeout=5)
+
+
+def _reset_counts(port: int) -> None:
+    httpx.post(f"http://127.0.0.1:{port}/__reset_counts__", timeout=5)
+
+
+def _get_request_count(port: int) -> int:
+    return httpx.get(f"http://127.0.0.1:{port}/__request_count__", timeout=5).json()["count"]
+
+
 def _wait_health(url: str, timeout: int = 30) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -190,6 +202,10 @@ def _create_mock_backend_app():
             return self._default
 
     queue = ScriptQueue()
+    state: dict[str, Any] = {
+        "models": {"data": [{"id": "test-model"}]},
+        "hits": 0,
+    }
 
     def _dec_val(v):
         if isinstance(v, dict) and set(v.keys()) == {"__b64__"}:
@@ -207,6 +223,20 @@ def _create_mock_backend_app():
         queue.set([ScriptItem(**it) if isinstance(it, dict) else it for it in items])
         return {"ok": True}
 
+    @app.post("/__set_models__")
+    async def set_models(req: Request):
+        state["models"] = await req.json()
+        return {"ok": True}
+
+    @app.get("/__request_count__")
+    async def request_count():
+        return {"count": state["hits"]}
+
+    @app.post("/__reset_counts__")
+    async def reset_counts():
+        state["hits"] = 0
+        return {"ok": True}
+
     async def _gen_stream(item: ScriptItem):
         emitted = 0
         for ck in item.chunks:
@@ -222,6 +252,7 @@ def _create_mock_backend_app():
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
     async def handle(req: Request):
+        state["hits"] += 1
         item = queue.pop()
         if item.kind == "json":
             if isinstance(item.body, dict):
@@ -239,7 +270,7 @@ def _create_mock_backend_app():
 
     @app.get("/v1/models")
     async def models():
-        return {"data": [{"id": "test-model"}]}
+        return state["models"]
 
     return app
 
@@ -721,3 +752,88 @@ def test_usage_rewrite_does_not_duplicate_coalesced_content(proxy_server):
     assert events[0] + b"\n\n" == _sse("hello")
     assert "cached_tokens" in json.loads(events[1][6:])["usage"]["prompt_tokens_details"]
     assert events[2] == b"data: [DONE]"
+
+
+@contextlib.contextmanager
+def _isolated_proxy(models_payload: dict[str, Any]):
+    port = _worker_port(19082)
+    _kill_port(port)
+    for backend_port in (MOCK_PREFILL_PORT, MOCK_DECODE_PORT):
+        _set_models(backend_port, models_payload)
+        _reset_counts(backend_port)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(PROXY_SCRIPT),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--prefiller-hosts",
+            "127.0.0.1",
+            "--prefiller-ports",
+            str(MOCK_PREFILL_PORT),
+            "--decoder-hosts",
+            "127.0.0.1",
+            "--decoder-ports",
+            str(MOCK_DECODE_PORT),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_health(f"http://127.0.0.1:{port}/healthcheck", timeout=15)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        for backend_port in (MOCK_PREFILL_PORT, MOCK_DECODE_PORT):
+            with contextlib.suppress(Exception):
+                _set_models(backend_port, {"data": [{"id": MODEL}]})
+            with contextlib.suppress(Exception):
+                _set_script(backend_port, [])
+        with contextlib.suppress(Exception):
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            proc.kill()
+        _kill_port(port)
+
+
+@pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
+def test_max_tokens_exceeds_max_model_len_rejected_before_prefill(proxy_server, field):
+    payload = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        field: 3000,
+        "stream": False,
+    }
+    with _isolated_proxy({"data": [{"id": MODEL, "max_model_len": 2048}]}) as guard_proxy:
+        st, body = _post(guard_proxy, payload)
+        assert st == 400
+        assert b"max_model_len" in body
+        assert _get_request_count(MOCK_PREFILL_PORT) == 0
+        assert _get_request_count(MOCK_DECODE_PORT) == 0
+
+
+def test_max_tokens_within_max_model_len_forwards_normally(proxy_server):
+    _set_script(
+        MOCK_DECODE_PORT,
+        [
+            {"kind": "stream", "status": 200, "chunks": [_sse("ok1"), DONE]},
+            {"kind": "stream", "status": 200, "chunks": [_sse("ok2"), DONE]},
+        ],
+    )
+    with _isolated_proxy({"data": [{"id": MODEL, "max_model_len": 2048}]}) as guard_proxy:
+        for max_tokens in (2048, 1000):
+            st, _ = _post(guard_proxy, _chat_req(max_tokens=max_tokens))
+            assert st == 200
+        assert _get_request_count(MOCK_PREFILL_PORT) == 2
+        assert _get_request_count(MOCK_DECODE_PORT) == 2
+
+
+def test_missing_max_model_len_fails_open(proxy_server):
+    _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "status": 200, "chunks": [_sse("ok"), DONE]}])
+    with _isolated_proxy({"data": [{"id": MODEL}]}) as guard_proxy:
+        st, _ = _post(guard_proxy, _chat_req(max_tokens=3000))
+        assert st == 200
+        assert _get_request_count(MOCK_PREFILL_PORT) == 1
+        assert _get_request_count(MOCK_DECODE_PORT) == 1
