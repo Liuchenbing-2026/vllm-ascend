@@ -45,15 +45,29 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
+def _uses_ep_lora_alltoall(vllm_config: VllmConfig) -> bool:
+    """Return True when an MoE drafter forces ALLTOALL dispatch under EP + LoRA."""
+    return (
+        getattr(vllm_config, "lora_config", None) is not None
+        and getattr(vllm_config.parallel_config, "enable_expert_parallel", False)
+        and is_drafter_moe_model(vllm_config)
+    )
+
+
 def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CUDAGraphMode) -> CUDAGraphMode:
-    """Keep PCP-sharded draft prefill out of FULL graphs.
+    """Keep PCP-sharded draft prefill out of FULL graphs and EP+LoRA out of capture.
 
     An autoregressive draft keeping the target's PCP size shards its prefill
     through the upstream PCP hooks. Their rank-local input staging and the
     all-gather in ``restore_draft_prefill`` run outside the model forward,
-    which a FULL graph would skip on replay.
+    which a FULL graph would skip on replay. Separately, EP with LoRA forces
+    ALLTOALL MoE dispatch whose host synchronization runs inside MoE (not in
+    piecewise ``splitting_ops``), so neither FULL nor PIECEWISE can capture it.
     """
-    if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
+    if cudagraph_mode != CUDAGraphMode.NONE and _uses_ep_lora_alltoall(vllm_config):
+        return CUDAGraphMode.NONE
+    uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+    if not uses_pcp:
         return cudagraph_mode
     return CUDAGraphMode.PIECEWISE if cudagraph_mode.has_piecewise_cudagraphs() else CUDAGraphMode.NONE
 
@@ -76,6 +90,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # length and 1 for draft decode.
         # vLLM #63406 keys uniform decode graphs by request count.
         decode_query_len = max(decode_query_lens)
+        if cudagraph_mode != CUDAGraphMode.NONE and _uses_ep_lora_alltoall(vllm_config):
+            cudagraph_mode = CUDAGraphMode.NONE
         if decode_query_len > 1:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
         super().__init__(

@@ -18,8 +18,10 @@ import vllm.lora.utils as lora_utils
 from vllm_ascend.lora.fused_moe import AscendFusedMoE3DWithLoRA, AscendFusedMoEWithLoRA
 from vllm_ascend.lora.utils import (
     AscendColumnParallelLinearWithLoRA,
+    AscendMergedColumnParallelLinearVariableSliceWithLoRA,
     AscendMergedColumnParallelLinearWithLoRA,
     AscendMergedQKVParallelLinearWithLoRA,
+    AscendReplicatedMergedVariableSliceWithLoRA,
     AscendRowParallelLinearWithLoRA,
     refresh_all_lora_classes,
 )
@@ -36,6 +38,8 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
             AscendRowParallelLinearWithLoRA,
             AscendColumnParallelLinearWithLoRA,
             AscendMergedColumnParallelLinearWithLoRA,
+            AscendMergedColumnParallelLinearVariableSliceWithLoRA,
+            AscendReplicatedMergedVariableSliceWithLoRA,
             AscendMergedQKVParallelLinearWithLoRA,
             AscendFusedMoEWithLoRA,
             AscendFusedMoE3DWithLoRA,

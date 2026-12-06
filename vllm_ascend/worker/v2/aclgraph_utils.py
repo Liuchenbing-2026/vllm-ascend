@@ -49,7 +49,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import use_updatable_graph, vllm_version_is
+from vllm_ascend.utils import is_moe_model, use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -106,6 +106,19 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         varlen_decode: bool = False,
         ubatch_runner: UBatchRunner | None = None,
     ):
+        if (
+            cudagraph_mode != CUDAGraphMode.NONE
+            and getattr(vllm_config, "lora_config", None) is not None
+            and getattr(vllm_config.parallel_config, "enable_expert_parallel", False)
+            and is_moe_model(vllm_config)
+        ):
+            cudagraph_mode = CUDAGraphMode.NONE
+            logger.warning_once(
+                "EP with LoRA uses ALLTOALL MoE communication whose host sync "
+                "cannot run inside FULL or PIECEWISE ACLGraph capture; "
+                "downgrading target ACLGraph mode to %s.",
+                cudagraph_mode,
+            )
         # vLLM main (#51700) passes the microbatch runner into the graph
         # manager.
         super().__init__(

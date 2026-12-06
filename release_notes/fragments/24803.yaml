@@ -1,0 +1,12 @@
+pr: 24803
+entries:
+  - category: feature
+    text: >-
+      Added LoRA inference support for Qwen4Exp text and multimodal models on
+      Ascend when `--enable-lora` is set (off by default), including adapters
+      on HyperConnections, Gated DeltaNet, shared experts, and router gates
+      alongside MTP speculative decoding. Under `--enable-lora`,
+      `additional_config.enable_shared_expert_dp` is automatically disabled and
+      expert-parallel MoE workloads fall back to eager execution instead of
+      ACLGraph capture, while tensor-parallel setups preserve ACLGraph capture.
+    model: qwen4-exp
