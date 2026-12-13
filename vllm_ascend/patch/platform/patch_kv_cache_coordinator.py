@@ -191,22 +191,106 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
 
         extra_mgr_kwargs: dict = {"scheduler_block_size": scheduler_block_size}
         extra_mgr_kwargs["needs_kv_cache_zeroing"] = kv_cache_config.needs_kv_cache_zeroing
-        self.single_type_managers = tuple(
-            get_manager_for_kv_cache_spec(
-                kv_cache_spec=_manager_spec(kv_cache_group.kv_cache_spec),
-                block_pool=self.block_pool,
-                enable_caching=enable_caching,
-                kv_cache_group_id=i,
-                dcp_world_size=(
-                    1 if isinstance(_manager_spec(kv_cache_group.kv_cache_spec), MambaSpec) else dcp_world_size
-                ),
-                pcp_world_size=1,
-                max_in_flight_tokens=token_budget,
-                max_model_len=max_model_len,
-                **extra_mgr_kwargs,
-            )
-            for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+
+        # StateTier integration (gated on STATETIER_ENABLED=1 & Qwen4 hybrid layout)
+        from vllm_ascend.core.statetier_pool import (
+            StateTierGDNManager,
+            StateTierPLEManager,
+            StateTierPool,
+            is_statetier_enabled,
         )
+
+        self.statetier_pool = None
+        self._statetier_qsa_group_id: int = -1
+        self._statetier_gdn_group_ids: tuple[int, ...] = ()
+        self._statetier_ple_group_ids: tuple[int, ...] = ()
+        self._statetier_pending_restores: list[tuple[int, ...]] = []
+        self._statetier_pending_snapshots: list[tuple[int, ...]] = []
+        self._statetier_pending_pinned: list = []
+
+        if is_statetier_enabled() and enable_caching:
+            from vllm_ascend.ops.triton.mamba.statetier import compute_statetier_slab_capacity
+
+            slab_cap = compute_statetier_slab_capacity(kv_cache_config)
+            if slab_cap is not None:
+                qsa_gids = [
+                    i
+                    for i, g in enumerate(kv_cache_config.kv_cache_groups)
+                    if isinstance(_manager_spec(g.kv_cache_spec), FullAttentionSpec)
+                ]
+                gdn_gids = [
+                    i
+                    for i, g in enumerate(kv_cache_config.kv_cache_groups)
+                    if isinstance(_manager_spec(g.kv_cache_spec), MambaSpec)
+                    and len(_manager_spec(g.kv_cache_spec).shapes) == 2
+                ]
+                ple_gids = [
+                    i
+                    for i, g in enumerate(kv_cache_config.kv_cache_groups)
+                    if isinstance(_manager_spec(g.kv_cache_spec), MambaSpec)
+                    and len(_manager_spec(g.kv_cache_spec).shapes) == 1
+                ]
+                if qsa_gids and gdn_gids:
+                    qsa_gid = qsa_gids[0]
+                    qsa_bs = _manager_spec(kv_cache_config.kv_cache_groups[qsa_gid].kv_cache_spec).block_size
+                    self._statetier_qsa_group_id = qsa_gid
+                    self._statetier_gdn_group_ids = tuple(gdn_gids)
+                    self._statetier_ple_group_ids = tuple(ple_gids)
+                    self.statetier_pool = StateTierPool(
+                        block_pool=self.block_pool,
+                        num_gdn_groups=len(gdn_gids),
+                        slab_capacity=slab_cap,
+                        block_size=qsa_bs,
+                        hash_block_size=hash_block_size,
+                    )
+                    self.block_pool.statetier_pool = self.statetier_pool
+
+        mgr_list = []
+        gdn0_mgr = None
+        for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
+            spec_i = _manager_spec(kv_cache_group.kv_cache_spec)
+            if self.statetier_pool is not None and i in self._statetier_gdn_group_ids:
+                mgr = StateTierGDNManager(
+                    kv_cache_spec=spec_i,
+                    block_pool=self.block_pool,
+                    enable_caching=False,
+                    kv_cache_group_id=i,
+                    dcp_world_size=1,
+                    pcp_world_size=1,
+                    **extra_mgr_kwargs,
+                )
+                if i == self._statetier_gdn_group_ids[0]:
+                    gdn0_mgr = mgr
+                mgr_list.append(mgr)
+            elif self.statetier_pool is not None and i in self._statetier_ple_group_ids:
+                assert gdn0_mgr is not None
+                mgr_list.append(
+                    StateTierPLEManager(
+                        kv_cache_spec=spec_i,
+                        block_pool=self.block_pool,
+                        gdn0_manager=gdn0_mgr,
+                        enable_caching=False,
+                        kv_cache_group_id=i,
+                        dcp_world_size=1,
+                        pcp_world_size=1,
+                        **extra_mgr_kwargs,
+                    )
+                )
+            else:
+                mgr_list.append(
+                    get_manager_for_kv_cache_spec(
+                        kv_cache_spec=spec_i,
+                        block_pool=self.block_pool,
+                        enable_caching=enable_caching,
+                        kv_cache_group_id=i,
+                        dcp_world_size=(1 if isinstance(spec_i, MambaSpec) else dcp_world_size),
+                        pcp_world_size=1,
+                        max_in_flight_tokens=token_budget,
+                        max_model_len=max_model_len,
+                        **extra_mgr_kwargs,
+                    )
+                )
+        self.single_type_managers = tuple(mgr_list)
         self.group_block_sizes = tuple(manager.block_size for manager in self.single_type_managers)
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
@@ -312,6 +396,8 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 for tail_spec in specs:
                     self.tail_pool_alignment = lcm(self.tail_pool_alignment, getattr(tail_spec, "compress_ratio", 1))
                 continue
+            if self.statetier_pool is not None and isinstance(_manager_spec(g.kv_cache_spec), MambaSpec):
+                continue
             manager_cls = self.single_type_managers[i].__class__
             spec = _manager_spec(g.kv_cache_spec)
             use_eagle = i in self.eagle_group_ids
@@ -399,6 +485,9 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
 
         def _get_block_hashes(kv_cache_spec: KVCacheSpec) -> BlockHashList:
             return block_hashes
+
+        if self.statetier_pool is not None:
+            return self._statetier_find_longest_cache_hit(block_hashes, max_cache_hit_length)
 
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_length = max_cache_hit_length
@@ -525,6 +614,136 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 hit_blocks[gid] = blks
                 hit_lengths[gid] = group_hit
         return tuple(hit_blocks), tuple(hit_lengths)
+
+    def new_step_starts(self) -> None:
+        super().new_step_starts()
+        if self.statetier_pool is not None:
+            self.statetier_pool.new_step_starts()
+
+    def _statetier_find_longest_cache_hit(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        from vllm.v1.core.kv_cache_utils import resolve_block_hashes
+
+        num_groups = len(self.kv_cache_config.kv_cache_groups)
+        qsa_gid = self._statetier_qsa_group_id
+        qsa_group = self.attention_groups[0]
+        assert qsa_group.group_ids[0] == qsa_gid
+        qsa_spec = qsa_group.spec
+        qsa_bs = self._get_effective_block_size(qsa_spec)
+
+        hit_blocks_tuple, qsa_hit_len = qsa_group.manager_cls.find_longest_cache_hit(
+            block_hashes=block_hashes,
+            max_length=max_cache_hit_length,
+            kv_cache_group_ids=[qsa_gid],
+            block_pool=self.block_pool,
+            kv_cache_spec=qsa_spec,
+            drop_eagle_block=False,
+            alignment_tokens=self._cache_hit_alignment_tokens,
+            dcp_world_size=self.dcp_world_size if qsa_spec.dcp_sharded else 1,
+            pcp_world_size=1,
+        )
+        qsa_blocks = hit_blocks_tuple[0]
+        if qsa_hit_len <= 0 or not qsa_blocks:
+            return tuple([] for _ in range(num_groups)), 0, 0
+
+        resolved = resolve_block_hashes(block_hashes, self.hash_block_size, qsa_bs)
+        max_idx = min(len(qsa_blocks), len(resolved)) - 1
+        for idx in range(max_idx, -1, -1):
+            unit = self.statetier_pool.lookup(resolved[idx])
+            if unit is not None:
+                hit_len = (idx + 1) * qsa_bs
+                matched_qsa = qsa_blocks[: idx + 1]
+                result_blocks = tuple(matched_qsa if gid == qsa_gid else [] for gid in range(num_groups))
+                return result_blocks, hit_len, qsa_hit_len - hit_len
+
+        return tuple([] for _ in range(num_groups)), 0, qsa_hit_len
+
+    def statetier_try_pin_hit(self, request, num_new_computed_tokens: int):
+        if self.statetier_pool is None or num_new_computed_tokens <= 0:
+            return None
+        from vllm.v1.core.kv_cache_utils import resolve_block_hashes
+
+        bs = self.statetier_pool.block_size
+        if num_new_computed_tokens % bs != 0:
+            return None
+        idx = num_new_computed_tokens // bs - 1
+        resolved = resolve_block_hashes(request.block_hashes, self.hash_block_size, bs)
+        if idx < 0 or idx >= len(resolved):
+            return None
+        unit = self.statetier_pool.lookup(resolved[idx])
+        if unit is None:
+            raise RuntimeError(
+                f"StateTier invariant violation: expected checkpoint for {request.request_id} "
+                f"at {num_new_computed_tokens} tokens, but lookup returned None."
+            )
+        self.statetier_pool.pin_unit(unit)
+        return unit
+
+    def statetier_abort_hit(self, unit) -> None:
+        if self.statetier_pool is not None and unit is not None:
+            self.statetier_pool.unpin_unit(unit)
+
+    def statetier_emit_restore(self, request_id: str, unit) -> None:
+        if self.statetier_pool is None or unit is None:
+            return
+        run_ids = tuple(
+            self.single_type_managers[gid].req_to_blocks[request_id][0].block_id
+            for gid in self._statetier_gdn_group_ids
+        )
+        ckpt_ids = tuple(b.block_id for b in unit.slab.blocks)
+        self.statetier_pool.on_hit(unit)
+        self._statetier_pending_restores.append((*run_ids, *ckpt_ids, unit.sub_slot))
+        self._statetier_pending_pinned.append(unit)
+
+    def statetier_maybe_snapshot(self, request, step_end_tokens: int, num_tokens_to_cache: int) -> None:
+        if self.statetier_pool is None:
+            return
+        bs = self.statetier_pool.block_size
+        if step_end_tokens <= 0 or step_end_tokens != num_tokens_to_cache or step_end_tokens % bs != 0:
+            return
+        from vllm.v1.core.kv_cache_utils import resolve_block_hashes
+
+        num_full = step_end_tokens // bs
+        resolved = resolve_block_hashes(request.block_hashes, self.hash_block_size, bs)
+        if num_full > len(resolved):
+            return
+        h = resolved[num_full - 1]
+        if self.statetier_pool.has_hash(h):
+            return
+        qsa_mgr = self.single_type_managers[self._statetier_qsa_group_id]
+        qsa_blocks = qsa_mgr.req_to_blocks.get(request.request_id, ())[:num_full]
+        if len(qsa_blocks) < num_full or any(b.is_null for b in qsa_blocks):
+            return
+        unit = self.statetier_pool.create_checkpoint(
+            block_hash=h,
+            num_tokens=step_end_tokens,
+            qsa_blocks=qsa_blocks,
+            req_block_hashes=request.block_hashes,
+        )
+        if unit is None:
+            return
+        self.statetier_pool.pin_unit(unit)
+        run_ids = tuple(
+            self.single_type_managers[gid].req_to_blocks[request.request_id][0].block_id
+            for gid in self._statetier_gdn_group_ids
+        )
+        ckpt_ids = tuple(b.block_id for b in unit.slab.blocks)
+        self._statetier_pending_snapshots.append((*run_ids, *ckpt_ids, unit.sub_slot))
+        self._statetier_pending_pinned.append(unit)
+
+    def take_statetier_ops(self) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]], list]:
+        if self.statetier_pool is None:
+            return [], [], []
+        restores = self._statetier_pending_restores
+        snapshots = self._statetier_pending_snapshots
+        pinned = self._statetier_pending_pinned
+        self._statetier_pending_restores = []
+        self._statetier_pending_snapshots = []
+        self._statetier_pending_pinned = []
+        return restores, snapshots, pinned
 
 
 def get_kv_cache_coordinator(  # type: ignore[misc]

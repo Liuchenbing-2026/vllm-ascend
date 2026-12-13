@@ -1497,3 +1497,28 @@
 #       Ascend model registry and cache/sync mappings in `models/__init__.py`,
 #       `cpu_length_sync.py`, `cache_planner.py`, and `pool_worker.py`).
 #
+# ** File: platform/patch_statetier.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.platforms.interface.Platform._align_hybrid_block_size`
+#   2. `vllm.v1.core.block_pool.BlockPool` (`__init__`, `get_num_free_blocks`,
+#      `get_new_blocks`, `reset_prefix_cache`)
+#   3. `vllm.v1.core.sched.output.SchedulerOutput` (`statetier_restores`,
+#      `statetier_snapshots`)
+#   4. `vllm.v1.core.kv_cache_manager.KVCacheManager` (`allocate_slots`,
+#      `take_statetier_ops`, `unpin_statetier_units`)
+#   5. `vllm.v1.core.sched.scheduler.Scheduler` (`__init__`, `schedule`,
+#      `update_from_output`, `_drain_deferred_statetier_unpins`)
+#    Why:
+#       StateTier ("Run Exact, Rest Compressed") caches 4:1 value-axis INT8
+#       compressed recurrent states for hybrid linear-attention models (e.g.
+#       Qwen4-35B-A3B) in elastic 3-block slabs while running active sequences
+#       with a single exact FP32 slot. Upstream vLLM core does not expose
+#       hooks for elastic block-pool accounting, pre-allocation hit pinning,
+#       or async step-fenced unpinning.
+#    How:
+#       Wrap the five upstream core interfaces cleanly when imported; gated on
+#       `STATETIER_ENABLED=1` so default vLLM behavior is untouched.
+#    Future Plan:
+#       Upstream StateTier elastic recurrent-state pool hooks into vLLM core
+#       and remove this runtime patch once supported natively.
+#

@@ -178,7 +178,19 @@ def verify_and_update_config(cls, vllm_config) -> None:
             assert cache_config.mamba_cache_mode == "align", (
                 "mamba_cache_mode only support 'align' when kv_transfer enabled now!"
             )
-    if cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align":
+    from vllm_ascend.core.statetier_pool import is_statetier_enabled
+
+    if is_statetier_enabled() and cache_config.enable_prefix_caching:
+        # StateTier runs active requests with a single exact FP32 slot (mode='none')
+        # while resting checkpoints are 4:1 INT8 packed on block_size boundaries.
+        cache_config.mamba_cache_mode = "none"
+        cache_config.mamba_block_size = cache_config.block_size
+        logger.info(
+            "StateTier enabled: using mamba_cache_mode='none' (1 exact FP32 slot/req) "
+            "with block-aligned resting checkpoints (block_size=%d).",
+            cache_config.block_size,
+        )
+    elif cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align":
         cache_config.mamba_block_size = cache_config.block_size
     else:
         cache_config.mamba_block_size = model_config.max_model_len

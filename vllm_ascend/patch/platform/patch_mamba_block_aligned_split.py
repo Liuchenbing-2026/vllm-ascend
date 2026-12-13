@@ -144,6 +144,17 @@ def _mamba_block_aligned_split(
             elif num_computed_tokens < last_cache_position < scheduled_end:
                 num_new_tokens = last_cache_position - num_computed_tokens
 
+            # StateTier junction split (statetier_junction): when QSA matched a
+            # longer shared prefix than the deepest resting checkpoint, split at
+            # that shared-prefix boundary so subsequent siblings hit it immediately.
+            from vllm_ascend.core.statetier_pool import is_statetier_enabled
+
+            if is_statetier_enabled():
+                junction = getattr(request, "shared_prefix_boundary", 0)
+                if junction > 0 and junction % block_size == 0:
+                    if num_computed_tokens < junction < num_computed_tokens + num_new_tokens:
+                        num_new_tokens = junction - num_computed_tokens
+
             # AscendStore looks up complete, verified prompt pages for a
             # sparse-index hybrid. The speculative scheduler can stop one
             # page earlier, then skip over the pool's replay boundary. End

@@ -201,6 +201,7 @@ class NPUModelRunner(GPUModelRunner):
                     "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
                 )
         self.sparse_kv_offload_manager = None
+        self.statetier_ctx: Any = None
         self.kvpp = KVPPRuntime()
         self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
@@ -620,6 +621,17 @@ class NPUModelRunner(GPUModelRunner):
             is_last_pp_rank=self.is_last_pp_rank,
             max_requests=self.max_num_reqs,
         )
+        from vllm_ascend.core.statetier_pool import is_statetier_enabled
+
+        if is_statetier_enabled() and self.cache_config.enable_prefix_caching:
+            from vllm_ascend.ops.triton.mamba.statetier import StateTierWorkerContext
+
+            ctx = StateTierWorkerContext(
+                kv_cache_config=self.kv_cache_config,
+                static_forward_context=self.compilation_config.static_forward_context,
+                device=self.device,
+            )
+            self.statetier_ctx = ctx if ctx.enabled else None
         if sparse_cfg.enabled and self.speculator is not None:
             # Resident MLA DSpark has no host-pool LRU or LIM tail state.
             self.model_state._offload_draft_attn_groups = (
@@ -851,6 +863,12 @@ class NPUModelRunner(GPUModelRunner):
     # wave sync keeps running inside the inference-mode context.
     @torch.inference_mode()
     @runtime_guard_step
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        super().update_requests(scheduler_output)
+        statetier_restores = getattr(scheduler_output, "statetier_restores", None)
+        if statetier_restores and self.statetier_ctx is not None:
+            self.statetier_ctx.run_restores(statetier_restores)
+
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -910,6 +928,9 @@ class NPUModelRunner(GPUModelRunner):
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
+            statetier_snapshots = getattr(scheduler_output, "statetier_snapshots", None)
+            if statetier_snapshots and self.statetier_ctx is not None:
+                self.statetier_ctx.run_snapshots(statetier_snapshots)
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
