@@ -67,6 +67,39 @@ class EngramOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class StateTierConfig:
+    """Configuration for StateTier ("Run Exact, Rest Compressed") recurrent state caching."""
+
+    enabled: bool = False
+
+
+def is_statetier_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    """Return whether StateTier is enabled via ``additional_config.statetier_config``.
+
+    Safe to call both before ``init_ascend_config()`` (during config/platform
+    setup, reading ``vllm_config.additional_config`` directly) and afterwards
+    from the initialized ``AscendConfig`` singleton.
+    """
+    if vllm_config is None:
+        if _ASCEND_CONFIG is not None and _is_ascend_config_initialized(_ASCEND_CONFIG):
+            return bool(_ASCEND_CONFIG.statetier_config.enabled)
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        return False
+    raw = additional.get("statetier_config")
+    if raw is None:
+        return False
+    if isinstance(raw, StateTierConfig):
+        return bool(raw.enabled)
+    if isinstance(raw, dict):
+        return validate_additional_config_bool(raw.get("enabled", False), "additional_config.statetier_config.enabled")
+    raise ValueError(f"additional_config.statetier_config must be a mapping, got {type(raw).__name__}.")
+
+
 def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
@@ -886,6 +919,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    statetier_config: StateTierConfig = dataclasses.field(default_factory=StateTierConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.

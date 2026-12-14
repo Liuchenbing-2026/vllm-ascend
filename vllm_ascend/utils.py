@@ -957,6 +957,10 @@ def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
     if vllm_version_is("0.34.0"):
         return cache_config.mamba_cache_mode
+    from vllm_ascend.ascend_config import is_statetier_enabled
+
+    if is_statetier_enabled():
+        return "none"
     return "align" if cache_config.enable_prefix_caching else "none"
 
 

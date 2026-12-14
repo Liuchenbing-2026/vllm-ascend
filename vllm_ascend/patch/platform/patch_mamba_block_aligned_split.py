@@ -63,6 +63,24 @@ _EXPECTED_PARAMETERS = (
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 
 
+def _apply_statetier_junction_split(
+    scheduler: Scheduler,
+    request: Request,
+    num_computed_tokens: int,
+    num_new_tokens: int,
+    block_size: int,
+) -> int:
+    """Stop prefill chunk at a StateTier shared-prefix junction when enabled."""
+    from vllm_ascend.ascend_config import is_statetier_enabled
+
+    if is_statetier_enabled(scheduler.vllm_config):
+        junction = getattr(request, "shared_prefix_boundary", 0)
+        if junction > 0 and junction % block_size == 0:
+            if num_computed_tokens < junction < num_computed_tokens + num_new_tokens:
+                return junction - num_computed_tokens
+    return num_new_tokens
+
+
 @functools.wraps(_original_mamba_block_aligned_split)
 def _mamba_block_aligned_split(
     self: Scheduler,
@@ -144,6 +162,13 @@ def _mamba_block_aligned_split(
             elif num_computed_tokens < last_cache_position < scheduled_end:
                 num_new_tokens = last_cache_position - num_computed_tokens
 
+            # StateTier junction split: when full attention matched a longer
+            # shared prefix than the deepest resting checkpoint, stop at that
+            # shared-prefix boundary so subsequent siblings hit it immediately.
+            num_new_tokens = _apply_statetier_junction_split(
+                self, request, num_computed_tokens, num_new_tokens, block_size
+            )
+
             # AscendStore looks up complete, verified prompt pages for a
             # sparse-index hybrid. The speculative scheduler can stop one
             # page earlier, then skip over the pool's replay boundary. End
@@ -156,13 +181,18 @@ def _mamba_block_aligned_split(
         return num_new_tokens
 
     if not vllm_version_is("0.34.0") or not _skips_eagle_block_drop(kv_transfer_config):
-        return _original_mamba_block_aligned_split(
+        result = _original_mamba_block_aligned_split(
             self,
             request,
             num_new_tokens,
             num_new_local_computed_tokens,
             num_external_computed_tokens,
         )
+        if vllm_version_is("0.34.0"):
+            result = _apply_statetier_junction_split(
+                self, request, num_computed_tokens, result, self.cache_config.block_size
+            )
+        return result
     # vLLM 0.28.x and newer revisions use different names.  Some
     # transitional scheduler implementations expose both and different
     # wrapper layers consult different attributes, so clear every
@@ -196,6 +226,7 @@ def _mamba_block_aligned_split(
             replay_boundary = max(request.num_prompt_tokens - block_size, 0)
             if start < replay_boundary < start + result:
                 result = replay_boundary - start
+        result = _apply_statetier_junction_split(self, request, num_computed_tokens, result, block_size)
         return result
     finally:
         for name, value in original_drop_values.items():
