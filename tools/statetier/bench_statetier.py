@@ -19,6 +19,7 @@ import math
 import random
 import statistics
 import time
+from pathlib import Path
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -430,7 +431,7 @@ def main():
     p.add_argument("--model", default="qwen4-35b-a3b")
     p.add_argument("--mode", choices=["warmup", "multiturn", "agent", "noreuse", "accuracy", "suite"], default="suite")
     p.add_argument("--tag", default="baseline")
-    p.add_argument("--out", default="/data2/statetier_work/results.json")
+    p.add_argument("--out", default="results.json")
     # Tunable sizes
     p.add_argument("--mt-groups", type=int, default=16)
     p.add_argument("--mt-convs", type=int, default=4)
@@ -456,7 +457,7 @@ def main():
         if args.mode in ("warmup", "suite"):
             await run_warmup(args.url, args.model)
         if args.mode in ("accuracy", "suite"):
-            acc = await run_accuracy(args.url, args.model, f"/data2/statetier_work/acc_{args.tag}.json")
+            acc = await run_accuracy(args.url, args.model, str(Path(args.out).resolve().parent / f"acc_{args.tag}.json"))
             out["results"]["accuracy"] = acc
             print("ACCURACY:", json.dumps(acc), flush=True)
         if args.mode in ("multiturn", "suite"):

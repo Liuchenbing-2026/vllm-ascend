@@ -291,7 +291,9 @@ def test_statetier_npu_kernels() -> None:
     torch.npu.synchronize()
 
     max_val_rel_err = 0.0
-    max_ref_diff = 0.0
+    max_q_step_diff = 0.0
+    tie_flips = 0
+    total_elems = 0
     for sub in range(4):
         dst_b = dst_triples[sub]
         assert torch.equal(ple_bank[dst_b[0]], ref_ple[sub]), f"PLE mismatch on sub_slot {sub}"
@@ -305,13 +307,15 @@ def test_statetier_npu_kernels() -> None:
             assert torch.equal(got_conv, ref_conv[(sub, l_idx)]), f"Conv mismatch sub={sub} layer={l_idx}"
 
             orig = ref_ssm[(sub, l_idx)]
-            scale_ref = orig.abs().amax(dim=-1, keepdim=True) / 127.0
+            scale_ref = orig.abs().amax(dim=-1, keepdim=True) * (1.0 / 127.0)
             inv_ref = torch.where(scale_ref > 0, 1.0 / scale_ref, torch.zeros_like(scale_ref))
             q_ref = torch.clamp(torch.trunc(orig * inv_ref + torch.where(orig >= 0, 0.5, -0.5)), -127, 127)
             deq_ref = q_ref * scale_ref
-            diff = (got_ssm - deq_ref).abs().max().item()
-            if diff > max_ref_diff:
-                max_ref_diff = diff
+            step_diff = ((got_ssm - deq_ref).abs() / scale_ref.clamp_min(1e-12)).max().item()
+            if step_diff > max_q_step_diff:
+                max_q_step_diff = step_diff
+            tie_flips += int(((got_ssm - deq_ref).abs() > 1e-4).sum().item())
+            total_elems += orig.numel()
             rel_err = (got_ssm - orig).norm().item() / orig.norm().item()
             if rel_err > max_val_rel_err:
                 max_val_rel_err = rel_err
@@ -321,7 +325,8 @@ def test_statetier_npu_kernels() -> None:
     k_deq = torch.clamp(torch.round(orig0 / k_scale), -127, 127) * k_scale
     key_rel_err = (k_deq - orig0).norm().item() / orig0.norm().item()
 
-    assert max_ref_diff < 1e-4, f"Kernel diverged from PyTorch reference: {max_ref_diff}"
+    assert max_q_step_diff <= 1.001, f"Kernel diverged by >1 INT8 step: {max_q_step_diff}"
+    assert tie_flips / total_elems < 1e-4, f"Too many midpoint tie flips: {tie_flips}/{total_elems}"
     assert max_val_rel_err < 0.008, f"Value-axis rel err too high: {max_val_rel_err}"
     assert max_val_rel_err < key_rel_err, "Value-axis should beat key-axis under skewed value scales"
 

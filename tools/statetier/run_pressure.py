@@ -11,12 +11,13 @@ import argparse
 import asyncio
 import json
 import sys
+from pathlib import Path
 import time
 from typing import Any
 
 import aiohttp
 
-sys.path.insert(0, "/data2/statetier_work")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench_statetier as bs
 
 
