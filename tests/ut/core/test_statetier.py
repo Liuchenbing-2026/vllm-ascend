@@ -19,15 +19,18 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from pydantic import ValidationError
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import MambaSpec
 
 import vllm_ascend.ascend_config as ascend_config_mod
+import vllm_ascend.patch.platform.patch_statetier  # noqa: F401
 from vllm_ascend.ascend_config import StateTierConfig, is_statetier_enabled
 from vllm_ascend.core.statetier_pool import (
     StateTierGDNManager,
@@ -35,7 +38,8 @@ from vllm_ascend.core.statetier_pool import (
     StateTierPool,
 )
 from vllm_ascend.ops.triton.mamba.statetier import compute_statetier_slab_capacity
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.patch.platform.patch_statetier import _StateTierCoordinatorMixin
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 
 def _make_hash(tag: str) -> BlockHash:
@@ -227,3 +231,145 @@ def test_statetier_managers_zero_block_ple_and_signatures() -> None:
     assert bp.free_block_queue.num_free_blocks == initial_free - 1
     gdn0.free("r1")
     assert bp.free_block_queue.num_free_blocks == initial_free
+
+
+def test_get_mamba_cache_mode_dual_version() -> None:
+    """get_mamba_cache_mode respects vllm_version_is('0.34.0') and StateTier config."""
+    with patch("vllm_ascend.utils.vllm_version_is", return_value=True):
+        assert get_mamba_cache_mode(SimpleNamespace(mamba_cache_mode="align", enable_prefix_caching=True)) == "align"
+
+    cfg_main = SimpleNamespace(enable_prefix_caching=True)
+    with (
+        patch("vllm_ascend.utils.vllm_version_is", return_value=False),
+        patch("vllm_ascend.ascend_config.is_statetier_enabled", return_value=False),
+    ):
+        assert get_mamba_cache_mode(cfg_main) == "align"
+    with (
+        patch("vllm_ascend.utils.vllm_version_is", return_value=False),
+        patch("vllm_ascend.ascend_config.is_statetier_enabled", return_value=True),
+    ):
+        assert get_mamba_cache_mode(cfg_main) == "none"
+
+
+def test_block_pool_transparent_eviction_and_reset() -> None:
+    """Patched BlockPool reports reclaimable blocks and evicts transparently on demand."""
+    bp = _make_block_pool(num_blocks=24, block_size=128)
+    pool = StateTierPool(block_pool=bp, num_gdn_groups=3, slab_capacity=4, block_size=128, hash_block_size=128)
+    bp.statetier_pool = pool
+    initial_free = bp.get_num_free_blocks()
+
+    qsa = _alloc_qsa_blocks(bp, 2)
+    hashes = [_make_hash("bp_0"), _make_hash("bp_1")]
+    unit = pool.create_checkpoint(hashes[1], 256, qsa, hashes)
+    assert unit is not None
+    bp.free_blocks(reversed(qsa))
+    assert bp.get_num_free_blocks() == initial_free
+
+    # Demand more than physically idle queue -> triggers StateTierPool.evict_until_free().
+    demand = bp.free_block_queue.num_free_blocks + 3
+    alloc = bp.get_new_blocks(demand)
+    assert len(alloc) == demand and unit.evicted is True
+    bp.free_blocks(reversed(alloc))
+    assert bp.reset_prefix_cache() is True
+    assert bp.free_block_queue.num_free_blocks == initial_free
+
+
+def test_statetier_coordinator_mixin_lifecycle() -> None:
+    """Exercise snapshot -> lookup -> pin/abort -> restore op emission on _StateTierCoordinatorMixin."""
+
+    class _DummyCoord(_StateTierCoordinatorMixin):
+        def __init__(self, bp: BlockPool, pool: StateTierPool, gdn_mgrs: list, qsa_mgr: SimpleNamespace) -> None:
+            self._init_statetier_defaults()
+            self.block_pool = bp
+            self.statetier_pool = pool
+            self.block_pool.statetier_pool = pool
+            self.single_type_managers = tuple([qsa_mgr, *gdn_mgrs])
+            self._statetier_qsa_gid = 0
+            self._statetier_gdn_gids = [1 + i for i in range(len(gdn_mgrs))]
+
+        def new_step_starts(self) -> None:
+            if self.statetier_pool is not None:
+                self.statetier_pool.new_step_starts()
+
+    bp = _make_block_pool(num_blocks=32, block_size=128)
+    pool = StateTierPool(block_pool=bp, num_gdn_groups=3, slab_capacity=4, block_size=128, hash_block_size=128)
+    qsa_mgr = SimpleNamespace(req_to_blocks={})
+    gdn_mgrs = [SimpleNamespace(req_to_blocks={}) for _ in range(3)]
+    coord = _DummyCoord(bp, pool, gdn_mgrs, qsa_mgr)
+
+    hashes = [_make_hash("c_b0"), _make_hash("c_b1")]
+    req1 = SimpleNamespace(request_id="req1", block_hashes=hashes)
+    qsa_mgr.req_to_blocks["req1"] = _alloc_qsa_blocks(bp, 2)
+    for g in gdn_mgrs:
+        g.req_to_blocks["req1"] = bp.get_new_blocks(1)
+
+    coord.statetier_maybe_snapshot(req1, step_end_tokens=256, num_tokens_to_cache=256)
+    restores, snapshots, pinned = coord.take_statetier_ops()
+    assert len(restores) == 0 and len(snapshots) == 1 and len(pinned) == 1 and len(snapshots[0]) == 7
+    for u in pinned:
+        pool.unpin_unit(u)
+
+    assert coord._lookup_statetier_hit_length(hashes, 256) == 0
+    coord.new_step_starts()
+    assert coord._lookup_statetier_hit_length(hashes, 256) == 256
+
+    req2 = SimpleNamespace(request_id="req2", block_hashes=hashes)
+    u = coord.statetier_try_pin_hit(req2, 256)
+    assert u is not None and u.pin_count == 1
+    coord.statetier_abort_hit(u)
+    assert u.pin_count == 0
+
+    for g in gdn_mgrs:
+        g.req_to_blocks["req2"] = bp.get_new_blocks(1)
+    u = coord.statetier_try_pin_hit(req2, 256)
+    assert u is not None
+    coord.statetier_emit_restore("req2", u)
+    restores, snapshots, pinned = coord.take_statetier_ops()
+    assert len(restores) == 1 and len(snapshots) == 0 and restores[0][-1] == u.sub_slot
+    for unit in pinned:
+        pool.unpin_unit(unit)
+
+
+def test_statetier_version_specific_patches() -> None:
+    """Verify SchedulerOutput fields and version-gated hooks on both v0.34.0 and vLLM main."""
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    assert hasattr(SchedulerOutput, "statetier_restores")
+    assert hasattr(SchedulerOutput, "statetier_snapshots")
+
+    bp = _make_block_pool(num_blocks=8, block_size=128)
+    mamba_spec = (
+        MambaSpec(
+            block_size=128,
+            shapes=((3, 16), (2, 4, 4)),
+            dtypes=(torch.bfloat16, torch.float32),
+            mamba_cache_mode="none",
+        )
+        if vllm_version_is("0.34.0")
+        else SimpleNamespace(
+            block_size=128,
+            dcp_sharded=False,
+            manager_config=SimpleNamespace(params=SimpleNamespace(mamba_cache_mode="none", num_speculative_blocks=0)),
+        )
+    )
+    with patch("vllm_ascend.patch.platform.patch_statetier.is_statetier_enabled", return_value=True):
+        mgr = MambaManager(
+            mamba_spec, block_pool=bp, enable_caching=True, kv_cache_group_id=1, scheduler_block_size=128
+        )
+        assert mgr.enable_caching is False
+
+    if vllm_version_is("0.34.0"):
+        from vllm_ascend.patch.platform.patch_mamba_block_aligned_split import _apply_statetier_junction_split
+
+        sched = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={"statetier_config": {"enabled": True}}))
+        req = SimpleNamespace(shared_prefix_boundary=256)
+        assert _apply_statetier_junction_split(sched, req, 128, 384, 128) == 128
+        assert _apply_statetier_junction_split(sched, req, 256, 384, 128) == 384
+    else:
+        cfg = SimpleNamespace(params=SimpleNamespace(num_speculative_blocks=2))
+        vllm_cfg_on = SimpleNamespace(
+            additional_config={"statetier_config": {"enabled": True}},
+            cache_config=SimpleNamespace(enable_prefix_caching=True),
+        )
+        assert MambaManager.max_allocated_blocks_per_request(cfg, 128, False, vllm_cfg_on) == 3
+        assert MambaManager.max_num_blocks_per_req(cfg, 128, False, vllm_cfg_on, 32768) == 3
