@@ -37,7 +37,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.lora.fused_moe import prepare_lora_indices
+from vllm_ascend.lora.fused_moe import has_lora, prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
@@ -45,6 +45,35 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
+
+
+def _slice_ep_sp_lora_indices(
+    lora_context,
+    local_sp_tokens: int,
+    tp_size: int,
+    tp_rank: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Slice local FlashComm1 SP-shard per-token LoRA indices with tail padding masked."""
+    if local_sp_tokens == 0:
+        return torch.empty((0,), dtype=torch.long, device=device)
+    total_sp_tokens = local_sp_tokens * tp_size
+    sp_offset = tp_rank * local_sp_tokens
+    valid_tokens = total_sp_tokens
+    if tp_size > 1 and is_forward_context_available():
+        dp_metadata = get_forward_context().dp_metadata
+        num_tokens_across_dp = getattr(dp_metadata, "num_tokens_across_dp_cpu", None)
+        if num_tokens_across_dp is not None and len(num_tokens_across_dp) == 1:
+            valid_tokens = min(total_sp_tokens, int(num_tokens_across_dp[0]))
+    token_indices = lora_context.punica_wrapper.token_lora_indices
+    sliced = token_indices[:valid_tokens]
+    missing = total_sp_tokens - sliced.numel()
+    if missing > 0:
+        sliced = torch.nn.functional.pad(sliced, (0, missing), value=-1)
+    sliced = sliced.to(dtype=torch.long, device=device)
+    if tp_size > 1:
+        sliced = sliced[sp_offset : sp_offset + local_sp_tokens]
+    return sliced.contiguous()
 
 
 class PrepareAndFinalize(ABC):
@@ -157,7 +186,16 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         self.replace_allreduce = replace_allreduce
 
         padded_hidden_states_shape = hidden_states.shape
-        if not self.replace_allreduce:
+        if self.replace_allreduce:
+            if self.lora_context is not None:
+                self.lora_context.split_lora_indices = _slice_ep_sp_lora_indices(
+                    self.lora_context,
+                    hidden_states.shape[0],
+                    self.tp_size,
+                    self.tp_rank,
+                    hidden_states.device,
+                )
+        else:
             self.num_tokens, _ = hidden_states.shape
             pad_size = self.tp_size - self.num_tokens  # Pad to TP size (cyclic)
             if self.lora_context is not None:
@@ -523,20 +561,21 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
         pertoken_scale = None
-        if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-        elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states,
-                dst_type=torch.float8_e4m3fn,
-                scale_alg=self.dynamic_mx_quant_scale_alg,
-            )
-        elif quant_type == QuantType.W4A4MXFP:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states,
-                dst_type=torch_npu.float4_e2m1fn_x2,
-                round_mode="round",
-            )
+        if not has_lora(self.lora_context):
+            if quant_type == QuantType.W8A8:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+            elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states,
+                    dst_type=torch.float8_e4m3fn,
+                    scale_alg=self.dynamic_mx_quant_scale_alg,
+                )
+            elif quant_type == QuantType.W4A4MXFP:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states,
+                    dst_type=torch_npu.float4_e2m1fn_x2,
+                    round_mode="round",
+                )
 
         hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states)
         router_logits = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(router_logits)
