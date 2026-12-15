@@ -155,6 +155,14 @@ def verify_and_update_config(cls, vllm_config) -> None:
             )
     if cache_config.enable_prefix_caching and explicit_mamba_block_size is None:
         cache_config.mamba_block_size = cache_config.block_size
+    from vllm_ascend.ascend_config import is_statetier_enabled
+
+    if is_statetier_enabled(vllm_config) and cache_config.enable_prefix_caching:
+        logger.info_once(
+            "StateTier enabled: running active requests with 1 exact FP32 slot/req "
+            "and 4:1 INT8 resting checkpoints (block_size=%d).",
+            cache_config.block_size,
+        )
 
 
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config

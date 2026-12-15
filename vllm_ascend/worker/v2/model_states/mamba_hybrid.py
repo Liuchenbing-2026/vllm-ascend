@@ -144,6 +144,24 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        from vllm_ascend.ascend_config import is_statetier_enabled
+        from vllm_ascend.ops.triton.mamba.statetier import compute_statetier_slab_capacity
+
+        vllm_cfg = getattr(self, "vllm_config", None)
+        cache_cfg = getattr(self, "cache_config", None)
+        if (
+            is_statetier_enabled(vllm_cfg)
+            and cache_cfg is not None
+            and cache_cfg.enable_prefix_caching
+            and compute_statetier_slab_capacity(kv_cache_config) is not None
+        ):
+            # StateTier keeps 1 exact FP32 running slot per active request
+            # (block_table[:, 0]); disable upstream align-mode pre/post-copy
+            # when KV layout validation actually activates StateTier.
+            self.prefix_caching = False
+            self._mamba_ctx = None
+            self._mamba_state_copy_funcs = None
+            self._mamba_num_accepted_tokens_batch = None
         if kv_cache_config.hisparse_host_num_blocks is not None:
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             for layer in get_layers_from_vllm_config(self.vllm_config, MambaBase, layer_names).values():

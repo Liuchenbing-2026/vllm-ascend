@@ -961,6 +961,10 @@ def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
+    from vllm_ascend.ascend_config import is_statetier_enabled
+
+    if is_statetier_enabled():
+        return "none"
     return "align" if cache_config.enable_prefix_caching else "none"
 
 

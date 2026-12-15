@@ -8,9 +8,16 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.patch.platform.patch_statetier import _StateTierCoordinatorMixin
 
-class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
-    """Use native cache managers with Ascend's prefix lookup policy."""
+
+class AscendHybridKVCacheCoordinator(_StateTierCoordinatorMixin, upstream.HybridKVCacheCoordinator):
+    """Use native cache managers with Ascend's prefix lookup policy and StateTier."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        enable_caching = any(m.enable_caching for m in self.single_type_managers)
+        self._init_statetier_native(self.kv_cache_config, enable_caching, self.hash_block_size)
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
@@ -24,6 +31,20 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
             ),
         )
         return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
+
+    def find_longest_cache_hit(self, block_hashes, max_cache_hit_length: int, num_request_tokens: int | None = None):
+        if self.statetier_pool is not None:
+            return self._statetier_find_longest_cache_hit_native(block_hashes, max_cache_hit_length, num_request_tokens)
+        return super().find_longest_cache_hit(block_hashes, max_cache_hit_length, num_request_tokens)
+
+    def find_longest_cache_hit_per_group(
+        self, block_hashes, max_cache_hit_length: int, num_request_tokens: int | None = None
+    ):
+        if self.statetier_pool is not None:
+            return self._statetier_find_longest_cache_hit_per_group_native(
+                block_hashes, max_cache_hit_length, num_request_tokens
+            )
+        return super().find_longest_cache_hit_per_group(block_hashes, max_cache_hit_length, num_request_tokens)
 
 
 def get_kv_cache_coordinator(

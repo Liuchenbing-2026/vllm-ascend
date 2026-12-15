@@ -196,6 +196,7 @@ class NPUModelRunner(GPUModelRunner):
                     "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
                 )
         self.sparse_kv_offload_manager = None
+        self.statetier_ctx: Any = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
@@ -622,6 +623,18 @@ class NPUModelRunner(GPUModelRunner):
             is_last_pp_rank=self.is_last_pp_rank,
             max_requests=self.max_num_reqs,
         )
+        # Opt-in StateTier worker context: binds physical shared-slab backing
+        # pointers once at KV init. Remains None (no-op) unless enabled and eligible.
+        statetier_cfg = getattr(self.ascend_config, "statetier_config", None)
+        if statetier_cfg is not None and statetier_cfg.enabled and self.cache_config.enable_prefix_caching:
+            from vllm_ascend.ops.triton.mamba.statetier import StateTierWorkerContext
+
+            ctx = StateTierWorkerContext(
+                kv_cache_config=self.kv_cache_config,
+                static_forward_context=self.compilation_config.static_forward_context,
+                device=self.device,
+            )
+            self.statetier_ctx = ctx if ctx.enabled else None
         if sparse_cfg.enabled and self.speculator is not None:
             # Resident MLA DSpark has no host-pool LRU or LIM tail state.
             self.model_state._offload_draft_attn_groups = (
@@ -888,6 +901,12 @@ class NPUModelRunner(GPUModelRunner):
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
+            # Snapshot newly completed recurrent states into INT8 slabs after forward;
+            # no-op when StateTier is disabled (self.statetier_ctx is None).
+            statetier_snapshots = getattr(scheduler_output, "statetier_snapshots", None)
+            statetier_ctx = getattr(self, "statetier_ctx", None)
+            if statetier_snapshots and statetier_ctx is not None:
+                statetier_ctx.run_snapshots(statetier_snapshots)
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
@@ -980,15 +999,22 @@ class NPUModelRunner(GPUModelRunner):
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
-            return super().update_requests(scheduler_output)
-        with defer_grouped_kv_cache_copies(
-            scheduler_output,
-            getattr(self, "kv_cache_config", None),
-            getattr(self, "kv_caches_by_layer", None),
-            getattr(self, "replayssm_block_copy_tensors", None),
-            getattr(self, "_cow_page_views", None),
-        ):
             super().update_requests(scheduler_output)
+        else:
+            with defer_grouped_kv_cache_copies(
+                scheduler_output,
+                getattr(self, "kv_cache_config", None),
+                getattr(self, "kv_caches_by_layer", None),
+                getattr(self, "replayssm_block_copy_tensors", None),
+                getattr(self, "_cow_page_views", None),
+            ):
+                super().update_requests(scheduler_output)
+        # Restore cached INT8 checkpoints into active FP32 running slots before forward;
+        # no-op when StateTier is disabled (self.statetier_ctx is None).
+        statetier_restores = getattr(scheduler_output, "statetier_restores", None)
+        statetier_ctx = getattr(self, "statetier_ctx", None)
+        if statetier_restores and statetier_ctx is not None:
+            statetier_ctx.run_restores(statetier_restores)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
