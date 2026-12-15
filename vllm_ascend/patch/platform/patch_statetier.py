@@ -84,6 +84,18 @@ def _patch_mamba_sizing_main() -> None:
     MambaManager.max_num_blocks_per_req = _st_max_num_blocks_per_req  # type: ignore[assignment]
 
 
+def _patch_mamba_manager_init() -> None:
+    """Allow temporary MambaManager creation before StateTier swaps GDN/PLE managers."""
+    _orig_init = MambaManager.__init__
+
+    def _st_mamba_init(self, *args, **kwargs) -> None:
+        if kwargs.get("enable_caching") and is_statetier_enabled():
+            kwargs = {**kwargs, "enable_caching": False}
+        _orig_init(self, *args, **kwargs)
+
+    MambaManager.__init__ = _st_mamba_init  # type: ignore[method-assign]
+
+
 def _patch_block_pool() -> None:
     """Wrap BlockPool for elastic slab eviction and byte-feasible free accounting."""
     _orig_bp_init = BlockPool.__init__
@@ -307,6 +319,7 @@ def _install_statetier_patches() -> None:
     else:
         _patch_mamba_sizing_main()
 
+    _patch_mamba_manager_init()
     _patch_block_pool()
     if not hasattr(SchedulerOutput, "statetier_restores"):
         SchedulerOutput.statetier_restores = None  # type: ignore[attr-defined]

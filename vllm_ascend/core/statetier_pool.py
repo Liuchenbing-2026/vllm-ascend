@@ -390,7 +390,7 @@ class StateTierPool:
         blocks = self.block_pool.free_block_queue.popleft_n(needed)
         for blk in blocks:
             self.block_pool._maybe_evict_cached_block(blk)
-            blk.incr_ref()
+            blk.ref_cnt += 1
             blk.reset_hash()
 
         slab_id = self._next_slab_id
@@ -485,7 +485,7 @@ class StateTierPool:
                 newly_touched.append(blk)
             self.qsa_blk_to_unit[blk.block_id] = unit
         if newly_touched:
-            self.block_pool.touch((newly_touched,))
+            self.block_pool.touch(newly_touched)
 
         # Update prefix tree edges
         if parent is not None:

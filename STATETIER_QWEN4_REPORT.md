@@ -47,8 +47,9 @@ All version-divergent hooks explicitly branch on `vllm_version_is("0.34.0")` so 
 
 | Platform | Available KV HBM / Card | Baseline (`align`, FP32) KV Tokens (32K Conc.) | StateTier (`4:1` INT8 + 1 Exact Slot) KV Tokens (32K Conc.) | Immediate Capacity Gain | Resting Checkpoint Footprint |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **2× Ascend 910B4-1 (TP=2)** | `20.41 GiB` | `1,489,219` (`45.45×`) | **`1,664,421` (`50.79×`)** | **`+11.8%`** | `3.0 -> 0.75` pool blocks/ckpt (**4:1**) |
-| **1× Ascend 950PR A5 (TP=1)** | `44.63 GiB` | `1,686,689` (`51.47×`) | **`1,885,123` (`57.53×`)** | **`+11.8%`** | `3.0 -> 0.75` pool blocks/ckpt (**4:1**) |
+| **2× Ascend 910B4-1 (TP=2, BF16)** | `20.41 GiB` | `1,489,219` (`45.45×`) | **`1,664,421` (`50.79×`)** | **`+11.8%`** | `3.0 -> 0.75` pool blocks/ckpt (**4:1**) |
+| **2× Ascend 910B4-1 (TP=2, W4A8)** | `41.41 GiB` | `3,020,692` (`92.18×`) | **`3,376,067` (`103.03×`)** | **`+11.8%`** | `3.0 -> 0.75` pool blocks/ckpt (**4:1**) |
+| **1× Ascend 950PR A5 (TP=1, BF16)** | `44.63 GiB` | `1,686,689` (`51.47×`) | **`1,885,123` (`57.53×`)** | **`+11.8%`** | `3.0 -> 0.75` pool blocks/ckpt (**4:1**) |
 
 ### 2.2 Headline End-to-End Serving Gains (Zero Errors, Zero Preemptions)
 
@@ -59,9 +60,14 @@ All version-divergent hooks explicitly branch on `vllm_version_is("0.34.0")` so 
     - **`agent_n280xk3_c2304`** & **`agent_n360xk3_c2304`**: **`1.48×` / `1.46×`** throughput, **`2.67×` / `2.63×` faster TTFT P50**, prefix hit **`0.3% / 0.0% -> 63.16%`** (exact theoretical ceiling).
     - **`multiturn_g16xc4_s4608_t4`**: **`1.09×`** throughput (`580.1 -> 629.7` out tok/s, `35,383 -> 38,409` tot tok/s), prefix hit **`75.0% -> 78.8%`**.
     - **Non-spilling / 0%-reuse workloads** (`noreuse_n64_p1024_g128`, `agent_n36xk4_c5760`): **`1.00×`** (zero regression / zero overhead).
-- **Ascend 910B4-1 (`2× 910B4-1`, TP=2 — 7 workloads / 3,632 requests, `0` errors, `0` preemptions)**:
+- **Ascend 910B4-1 BF16 (`2× 910B4-1`, TP=2 — 7 workloads / 3,632 requests, `0` errors, `0` preemptions)**:
     - **Core Suite**: **`1.22×`** throughput on both `multiturn_g24xc4_s4608_t3` and `agent_n80xk4_c5760`, **`-27.5%` TTFT P95**, **`-27.7%` E2E P50**, and **`1.01×`** on `noreuse_n64_p1024_g128`.
     - **Isolated Pressure Suite**: **`1.72×`** throughput and **`6.11×` faster TTFT P50** on `agent_n240xk3_c3456` (`0.0% -> 64.29%` hit), **`1.50×`** throughput on `agent_n280xk3_c2304` (`0.0% -> 63.16%` hit), **`1.25×`** throughput & **`2.78×` TTFT P50** on `multiturn_g70xc4_s2304_t3`, **`1.34×`** throughput on `zipf_hot80x4_cold240_c3456`.
+- **Ascend 910B4-1 W4A8 (`Qwen4-35B-A3B-w4a8`, `2× 910B4-1`, TP=2, 3-PR refactored stack on `nightly-main` `339876b9e` — 7 workloads / 6,520 requests, `0` errors, `0` preemptions)**:
+    - **Boot KV Capacity**: **`41.41 GiB/card`** (`2.03×` BF16), **`3,020,692 -> 3,376,067` tokens** (`92.18× -> 103.03×`, **`+11.8%`**).
+    - **Accuracy**: `zero_shot` **8/8 (100%) bit-exact (`|ΔNLL| = 0.00000`)**; `restore_heavy` (`99.6%` hit) **12/12 (100%) identical math answers**, `6/12` verbatim match, **`mean |ΔNLL| = 0.01552`**.
+    - **Non-Spilling Core Suite**: **`1.21×`** (`+20.6%`) throughput & **`2.23×` faster TTFT P95 (`-55.3%`)** on `multiturn_g16xc4_s4608_t4` (`75.0% -> 78.8%` hit); **`1.14×`** (`+14.5%`) throughput & **`1.37×` faster TTFT P50 (`-26.8%`)** on `agent_n36xk4_c5760`.
+    - **2.03×-Scaled Isolated Pressure Suite**: **`1.36×`** throughput & **`6.24×` faster TTFT P50 (`-84.0%`)** on `agent_n490xk3_c3456` (`0.0% -> 64.29%` hit); **`1.36×`** throughput, **`5.24×` faster TTFT P95 (`-80.9%`)** & **`3.49×` faster TTFT mean (`-71.3%`)** on `multiturn_g144xc4_s2304_t3` (`33.1% -> 68.3%` hit); **`1.10×`** throughput & **`1.46×` faster TTFT P50** on `agent_n570xk3_c2304` (`0.0% -> 63.16%` hit).
 
 ---
 
@@ -174,7 +180,38 @@ All 7 workloads (`3,632` requests per run) completed with **`0` failed requests*
 
 ---
 
-## 8. Usage & Reproduction Guide
+## 8. End-to-End Serving & Accuracy Benchmark Results — W4A8 (`Qwen4-35B-A3B-w4a8`, `2× 910B4-1`, TP=2, `FULL_DECODE_ONLY`)
+
+Verified using the refactored 3-PR StateTier stack (`feat/statetier-1-kernels` + `feat/statetier-2-pool` + `feat/statetier-3-integration`) on **`quay.io/ascend/vllm-ascend:nightly-main`** (`95be4532f7a9`, `2026-12-14`), **`vllm 0.34.0`** (`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`, unmodified), **`vllm-ascend` `main`** (`339876b9ed72fad10d989fc0d7ff5521fcc40c08`).
+
+- **Quantization (`ascend` auto-detected)**: Routed MoE experts W4A8 (`W4A8_DYNAMIC`), QSA projections & indexer W8A8, PLE embedding INT8; GDN linear attention & KV cache remain BF16/FP32 (`kv_cache: False`).
+- **KV Cache Pool Sizing (`--gpu-memory-utilization 0.90`, `41.41 GiB/card`, `3,503` pool blocks = `2.03×` BF16)**:
+  - Baseline (`align`, FP32): `3,020,692` tokens (`92.18×` 32K concurrency)
+  - StateTier (`4:1` INT8 + 1 Exact Slot): **`3,376,067` tokens (`103.03×` 32K concurrency, `+11.76%`)**
+- **Accuracy Parity (Baseline W4A8 FP32 State vs StateTier W4A8 INT8 Resting State)**:
+  - `zero_shot` (8 prompts): **8/8 (100.0%) bit-exact**, `mean |ΔNLL| = 0.00000`, `max |ΔNLL| = 0.00000`
+  - `restore_heavy` (12 prompts, `99.6%` prefix hit): **12/12 (100%) identical math answers**, `6/12 (50.0%)` verbatim match, **`mean |ΔNLL| = 0.01552`**, `max |ΔNLL| = 0.15040`
+
+### 8.1 W4A8 Core Serving Suite (Non-Spilling, 464 requests/run, `0` errors, `0` preemptions)
+
+| Workload | Reqs | Out tok/s (B → ST) | Tot tok/s (B → ST) | TTFT P50 ms (B → ST) | TTFT P95 ms (B → ST) | TPOT P50 ms (B → ST) | E2E P50 s (B → ST) | Hit% (B → ST) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `multiturn_g16xc4_s4608_t4` | 256 | 308.2 → **371.6** (**1.21× / +20.6%**) | 18,798 → **22,666** (**1.21×**) | 1,672.6 → **1,497.2** (**1.12×**) | 12,041.5 → **5,388.2** (**2.23× / -55.3%**) | 85.1 → **71.7** (**-15.8%**) | 13.05 → **10.78** (**1.21× / -17.4%**) | 75.0% → **78.8%** |
+| `agent_n36xk4_c5760` | 144 | 228.5 → **261.6** (**1.14× / +14.5%**) | 10,739 → **12,294** (**1.14×**) | 811.9 → **594.5** (**1.37× / -26.8%**) | 16,383.2 → **16,224.1** (1.01×) | 114.4 → **91.9** (**-19.7%**) | 15.35 → **12.27** (**1.25× / -20.0%**) | 73.4% → 73.4% |
+| `noreuse_n64_p1024_g128` | 64 | 587.4 → 560.7 (0.95×) | 5,286 → 5,047 (0.95×) | 4,945.8 → **4,704.1** (**1.05×**) | 8,915.9 → **8,703.1** (**1.02×**) | 68.7 → 72.7 | 13.66 → 14.32 | 0.0% → 0.0% |
+
+### 8.2 W4A8 Isolated Cold-Cache Pressure Suite (2.03×-Scaled Working Sets, 6,056 requests/run, `0` errors, `0` preemptions)
+
+| Workload | Reqs | Out tok/s (B → ST) | Tot tok/s (B → ST) | TTFT P50 ms (B → ST) | TTFT P95 ms (B → ST) | TTFT Mean ms (B → ST) | E2E P50 s (B → ST) | Hit% (B → ST) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `agent_n570xk3_c2304` | 1,710 | 103.4 → **114.3** (**1.10×**) | 7,963 → **8,799** (**1.10×**) | 1,699.3 → **1,166.4** (**1.46× / -31.4%**) | 2,158.6 → **2,038.0** (**1.06×**) | 1,966.6 → **1,508.2** (**1.30×**) | 14.78 → **13.11** (**1.13×**) | 0.0% → **63.2%** |
+| `agent_n490xk3_c3456` | 1,470 | 75.6 → **102.9** (**1.36×**) | 8,540 → **11,623** (**1.36×**) | 7,138.8 → **1,144.6** (**6.24× / -84.0%**) | 8,103.3 → **6,926.4** (**1.17×**) | 7,306.4 → **3,168.9** (**2.31×**) | 20.16 → **12.91** (**1.56× / -36.0%**) | 0.0% → **64.3%** |
+| `multiturn_g144xc4_s2304_t3` | 1,728 | 79.5 → **108.0** (**1.36×**) | 11,611 → **15,770** (**1.36×**) | 3,691.3 → **1,614.9** (**2.29× / -56.3%**) | 18,602.9 → **3,550.7** (**5.24× / -80.9%**) | 6,717.2 → **1,927.0** (**3.49× / -71.3%**) | 16.26 → **14.12** (**1.15×**) | 33.1% → **68.3%** |
+| `zipf_hot164x4_cold492_c3456` | 1,148 | 89.6 → **94.0** (**1.05×**) | 10,126 → **10,626** (**1.05×**) | 5,919.4 → **5,662.7** (**1.05×**) | 8,089.2 → **6,982.0** (**1.16×**) | 4,592.6 → **4,356.5** (**1.05×**) | 18.91 → **17.86** (**1.06×**) | 41.3% → 41.3% |
+
+---
+
+## 9. Usage & Reproduction Guide
 
 ### 8.1 Enable StateTier via `--additional-config`
 
