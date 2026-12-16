@@ -946,3 +946,197 @@ def test_optd_decode_graph_triton_threshold_and_3d_flat_views() -> None:
     assert seen_b_ptrs == [b_flat.data_ptr()]
     guard_mock.assert_not_called()
 
+
+def _ascendc_bgmv_fused_sim(
+    inputs: torch.Tensor,
+    lora_a_weights: torch.Tensor,
+    lora_b_weights: torch.Tensor,
+    indices_a: torch.Tensor,
+    indices_b: torch.Tensor,
+    output_tensor: torch.Tensor,
+    routed_weights: torch.Tensor | None = None,
+    scaling: float = 1.0,
+    slice_offset: int = 0,
+    slice_size: int | None = None,
+    add_inputs: bool = True,
+) -> torch.Tensor:
+    """Exact CPU simulator of AscendC bgmv_fused_shrink_expand."""
+    actual_slice = output_tensor.size(1) if slice_size is None else slice_size
+    for row in range(inputs.size(0)):
+        ia = int(indices_a[row].item())
+        ib = int(indices_b[row].item())
+        if ia < 0 or ib < 0:
+            continue
+        wa = lora_a_weights[ia]
+        wb = lora_b_weights[ib]
+        if wa.ndim == 3:
+            wa = wa[0]
+        if wb.ndim == 3:
+            wb = wb[0]
+        eff_scale = scaling * (float(routed_weights[row].item()) if routed_weights is not None else 1.0)
+        shrink = (inputs[row].float() @ wa.float().T) * eff_scale
+        delta = (shrink @ wb[:actual_slice].float().T).to(output_tensor.dtype)
+        if add_inputs:
+            output_tensor[row, slice_offset : slice_offset + actual_slice] += delta
+        else:
+            output_tensor[row, slice_offset : slice_offset + actual_slice] = delta
+    return output_tensor
+
+
+def test_optd_fused_bgmv_moe_and_dense_dispatch_and_parity() -> None:
+    """optD P0: 1-launch fused BGMV handles MoE w13/w2 (+routed_weights), shared factors, and decode dense."""
+    torch.manual_seed(2026)
+    wrapper = _make_wrapper(max_num_batched_tokens=64, max_loras=1, max_lora_rank=8)
+    calls = Counter[str]()
+
+    def _sim_fused(*args, **kwargs):
+        calls["fused"] += 1
+        return _ascendc_bgmv_fused_sim(*args, **kwargs)
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("unfused path must not run when fused BGMV is eligible")
+
+    wrapper.bgmv_fused_shrink_expand = _sim_fused
+    wrapper.bgmv_shrink = _forbid
+    wrapper.bgmv_expand_slice = _forbid
+
+    # 1) 3D MoE w2 with mul_routed_weight=True and mixed active/inactive rows
+    num_rows, hidden, out_dim, rank, experts = 12, 32, 48, 8, 4
+    x = torch.randn(num_rows, hidden, dtype=torch.bfloat16)
+    y_base = torch.randn(num_rows, out_dim, dtype=torch.bfloat16)
+    y = y_base.clone()
+    w2_a = torch.randn(1, experts, rank, hidden, dtype=torch.bfloat16)
+    w2_b = torch.randn(1, experts, out_dim, rank, dtype=torch.bfloat16)
+    eids = torch.tensor([0, 2, 1, 3, 0, -1, 1, 2, 3, 0, 1, 2], dtype=torch.long)
+    mapping = torch.tensor([0, -1, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0], dtype=torch.long)
+    topk_w = torch.rand(num_rows, dtype=torch.float32)
+    enabled = torch.tensor([1], dtype=torch.int32)
+
+    with patch.object(wrapper, "_get_moe_lora_shrink_buffer", side_effect=_forbid):
+        wrapper.add_lora_fused_moe(
+            y,
+            x,
+            (w2_a,),
+            (w2_b,),
+            topk_weights=topk_w,
+            expert_ids=eids,
+            adapter_enabled=enabled,
+            mul_routed_weight=True,
+            token_lora_mapping=mapping,
+        )
+    assert calls["fused"] == 1
+    for r in range(num_rows):
+        if mapping[r].item() < 0 or eids[r].item() < 0:
+            torch.testing.assert_close(y[r], y_base[r], atol=0.0, rtol=0.0)
+        else:
+            e = int(eids[r].item())
+            w_scale = float(topk_w[r].item())
+            exp = y_base[r].float() + ((x[r].float() @ w2_a[0, e].float().T) * w_scale) @ w2_b[0, e].float().T
+            torch.testing.assert_close(y[r].float(), exp, atol=5e-2, rtol=5e-2)
+
+    # 2) Shared-factor MoE (a has shape[1]==1, b has shape[1]==experts) -> distinct indices_a & indices_b
+    y_sh = y_base.clone()
+    w_a_shared = torch.randn(1, 1, rank, hidden, dtype=torch.bfloat16)
+    wrapper.add_lora_fused_moe(
+        y_sh,
+        x,
+        (w_a_shared,),
+        (w2_b,),
+        expert_ids=eids,
+        adapter_enabled=enabled,
+        mul_routed_weight=False,
+        token_lora_mapping=mapping,
+    )
+    assert calls["fused"] == 2
+    for r in range(num_rows):
+        if mapping[r].item() < 0 or eids[r].item() < 0:
+            torch.testing.assert_close(y_sh[r], y_base[r], atol=0.0, rtol=0.0)
+        else:
+            e = int(eids[r].item())
+            exp = y_base[r].float() + (x[r].float() @ w_a_shared[0, 0].float().T) @ w2_b[0, e].float().T
+            torch.testing.assert_close(y_sh[r].float(), exp, atol=5e-2, rtol=5e-2)
+
+    # 3) Dense decode _lora_linear_kernel with 2 slices (slice_offset=0 and slice_offset=32)
+    wrapper._token_lora_indices[:6] = torch.tensor([0, -1, 0, 0, -1, 0], dtype=torch.long)
+    wrapper.indices_len[0] = 6
+    x_d = torch.randn(6, 32, dtype=torch.bfloat16)
+    y_d_base = torch.randn(6, 64, dtype=torch.bfloat16)
+    y_d = y_d_base.clone()
+    da0 = torch.randn(1, 1, 8, 32, dtype=torch.bfloat16)
+    da1 = torch.randn(1, 1, 8, 32, dtype=torch.bfloat16)
+    db0 = torch.randn(1, 1, 32, 8, dtype=torch.bfloat16)
+    db1 = torch.randn(1, 1, 32, 8, dtype=torch.bfloat16)
+    wrapper._lora_linear_kernel(y_d, x_d, (da0, da1), (db0, db1), 0.5, (32, 32))
+    assert calls["fused"] == 4
+    for r in range(6):
+        if wrapper._token_lora_indices[r].item() < 0:
+            torch.testing.assert_close(y_d[r], y_d_base[r], atol=0.0, rtol=0.0)
+        else:
+            d0 = ((x_d[r].float() @ da0[0, 0].float().T) * 0.5) @ db0[0, 0].float().T
+            d1 = ((x_d[r].float() @ da1[0, 0].float().T) * 0.5) @ db1[0, 0].float().T
+            torch.testing.assert_close(y_d[r].float(), y_d_base[r].float() + torch.cat((d0, d1)), atol=5e-2, rtol=5e-2)
+
+
+def test_optd_fused_bgmv_fallback_guards_and_contracts() -> None:
+    """optD P0: Contract validation rejects unsafe shapes/dtypes and falls back cleanly."""
+    x = torch.randn(8, 64, dtype=torch.bfloat16)
+    wa = torch.randn(4, 16, 64, dtype=torch.bfloat16)
+    wb = torch.randn(4, 32, 16, dtype=torch.bfloat16)
+    idx = torch.zeros(8, dtype=torch.long)
+    y = torch.randn(8, 64, dtype=torch.bfloat16)
+    rw = torch.ones(8, dtype=torch.float32)
+
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x, wa, wb, idx, idx, y, rw, 16, 32, True) is True
+    # Reject unsupported rank (12), unaligned hidden/slice/offset, add_inputs=False, fp32 x, bf16 rw, non-contig
+    bad_wa_r12 = torch.randn(4, 12, 64, dtype=torch.bfloat16)
+    bad_wb_r12 = torch.randn(4, 32, 12, dtype=torch.bfloat16)
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x, bad_wa_r12, bad_wb_r12, idx, idx, y, None, 0, 32, True) is False
+    bad_x_40 = torch.randn(8, 40, dtype=torch.bfloat16)
+    bad_wa_40 = torch.randn(4, 8, 40, dtype=torch.bfloat16)
+    bad_wb_40 = torch.randn(4, 32, 8, dtype=torch.bfloat16)
+    assert (
+        lora_ops.can_use_bgmv_fused_shrink_expand(bad_x_40, bad_wa_40, bad_wb_40, idx, idx, y, None, 0, 32, True)
+        is False
+    )
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x, wa, wb, idx, idx, y, None, 8, 32, True) is False
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x, wa, wb, idx, idx, y, None, 0, 24, True) is False
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x, wa, wb, idx, idx, y, None, 0, 32, False) is False
+    rw_bf16 = rw.to(torch.bfloat16)
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x, wa, wb, idx, idx, y, rw_bf16, 0, 32, True) is False
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x.t().t(), wa, wb, idx, idx, y, None, 0, 32, True) is True
+    wa_half_k = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+    assert lora_ops.can_use_bgmv_fused_shrink_expand(x[:, ::2], wa_half_k, wb, idx, idx, y, None, 0, 32, True) is False
+
+    # Non-fp32 topk_weights MUST fall back to unfused shrink + mul_ + expand (never drop weights!).
+    wrapper = _make_wrapper(max_num_batched_tokens=32, max_loras=1, max_lora_rank=8)
+    fused_called = False
+
+    def _should_not_fuse(*args, **kwargs):
+        nonlocal fused_called
+        fused_called = True
+
+    wrapper.bgmv_fused_shrink_expand = _should_not_fuse
+    wrapper.bgmv_shrink = _ascendc_bgmv_shrink_sim
+    wrapper.bgmv_expand_slice = _ascendc_bgmv_expand_slice_sim
+
+    x_m = torch.randn(4, 32, dtype=torch.bfloat16)
+    y_m = torch.zeros(4, 32, dtype=torch.bfloat16)
+    w_a = torch.randn(1, 2, 8, 32, dtype=torch.bfloat16)
+    w_b = torch.randn(1, 2, 32, 8, dtype=torch.bfloat16)
+    tw_bf16 = torch.tensor([0.25, 0.5, 0.75, 1.0], dtype=torch.bfloat16)
+    wrapper.add_lora_fused_moe(
+        y_m,
+        x_m,
+        (w_a,),
+        (w_b,),
+        topk_weights=tw_bf16,
+        expert_ids=torch.tensor([0, 1, 0, 1], dtype=torch.long),
+        adapter_enabled=torch.tensor([1], dtype=torch.int32),
+        mul_routed_weight=True,
+        token_lora_mapping=torch.zeros(4, dtype=torch.long),
+    )
+    assert fused_called is False
+    for r in range(4):
+        e = r % 2
+        exp = ((x_m[r].float() @ w_a[0, e].float().T) * float(tw_bf16[r].item())) @ w_b[0, e].float().T
+        torch.testing.assert_close(y_m[r].float(), exp, atol=5e-2, rtol=5e-2)
