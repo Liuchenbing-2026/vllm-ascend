@@ -159,6 +159,14 @@ def _apply_moe_activation(
         approximate = "tanh" if activation == MoEActivation.GELU_TANH else "none"
         return torch.nn.functional.gelu(gate, approximate=approximate) * up
     if swiglu_limit > 0:
+        if gate_up_out.is_contiguous():
+            return torch_npu.npu_clipped_swiglu(
+                gate_up_out,
+                interleaved=False,
+                alpha=1.0,
+                limit=swiglu_limit,
+                bias=0.0,
+            )
         gate, up = gate_up_out.chunk(2, dim=-1)
         gate = gate.clamp(max=swiglu_limit)
         up = up.clamp(min=-swiglu_limit, max=swiglu_limit)

@@ -1022,11 +1022,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
         self.bgmv_shrink(x_in, a_flat, shrink_packed, shrink_idx, 1.0)
 
-        delta = (
-            shrink_packed * topk_weights.view(-1, 1)
-            if (mul_routed_weight and topk_weights is not None)
-            else shrink_packed
-        )
+        if mul_routed_weight and topk_weights is not None:
+            shrink_packed.mul_(topk_weights.view(-1, 1))
+        delta = shrink_packed
         y_interleaved = y2d.view(2 * num_rows, out_size)
         delta_interleaved = delta.view(2 * num_rows, rank)
         _expand_with_dtype_guard(
@@ -1111,11 +1109,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
             x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
             self.bgmv_shrink(x_in, a_flat, shrink_out, shrink_idx, 1.0)
-            delta = (
-                shrink_out * topk_weights.view(-1, 1)
-                if (mul_routed_weight and topk_weights is not None)
-                else shrink_out
-            )
+            if mul_routed_weight and topk_weights is not None:
+                shrink_out.mul_(topk_weights.view(-1, 1))
+            delta = shrink_out
 
             def _run_expand_slice(
                 out: torch.Tensor,
