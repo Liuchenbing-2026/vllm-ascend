@@ -1,14 +1,67 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
+from contextlib import contextmanager
 
 import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
+from vllm_ascend.lora import lora_ops as _ascend_lora_ops
+from vllm_ascend.lora.lora_ops import (
+    _LORA_WRAPPER_IDS,
+    _LORA_WRAPPERS,
+    _MOE_LORA_META_SLOTS_PER_ROW,
+    compute_moe_lora_workspace_rows,
+    estimate_moe_lora_workspace_bytes,
+    lora_linear,
+)
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+_MAX_FUSED_MOE_SLICE_RANK = 64
+__all__ = ["PunicaWrapperNPU", "compute_moe_lora_workspace_rows", "estimate_moe_lora_workspace_bytes"]
+
+
+def _interleave_expand_indices_2x(indices: torch.Tensor) -> torch.Tensor:
+    """Expand per-row indices ``[N]`` to interleaved 2-slice indices ``[2*N]``."""
+    active = indices >= 0
+    doubled = indices * 2
+    even = torch.where(active, doubled, -1)
+    odd = torch.where(active, doubled + 1, -1)
+    return torch.stack((even, odd), dim=1).reshape(-1).contiguous()
+
+
+def _apply_matmul_lora_slice(
+    target: torch.Tensor,
+    x_in: torch.Tensor,
+    a_mat: torch.Tensor,
+    b_mat: torch.Tensor,
+    scale: float,
+    add_inputs: bool,
+    shrink_buf: torch.Tensor | None = None,
+) -> None:
+    """Apply one dense single-LoRA matmul slice using 2-op NPU in-place addmm/mm when eligible."""
+    if target.device.type == "npu" and shrink_buf is not None and shrink_buf.dtype == x_in.dtype:
+        shrink = torch.mm(x_in, a_mat.transpose(0, 1), out=shrink_buf)
+    else:
+        shrink = torch.matmul(x_in, a_mat.transpose(0, 1))
+    if scale != 1.0:
+        shrink.mul_(scale)
+    if target.device.type == "npu" and target.is_contiguous() and shrink.dtype == b_mat.dtype == target.dtype:
+        if add_inputs:
+            torch.addmm(target, shrink, b_mat, out=target)
+        else:
+            torch.mm(shrink, b_mat, out=target)
+        return
+    delta = torch.matmul(shrink, b_mat)
+    if delta.dtype != target.dtype:
+        delta = delta.to(target.dtype)
+    if add_inputs:
+        target.add_(delta)
+    else:
+        target.copy_(delta)
 
 
 def _expand_with_dtype_guard(
@@ -57,6 +110,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._lora_shrink_buffers: dict[tuple[int, int], torch.Tensor] = {}
         self._lora_delta_buffers: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
+        self._moe_lora_shrink_buffers: dict[torch.device, torch.Tensor] = {}
+        self._moe_lora_meta_buffers: dict[torch.device, torch.Tensor] = {}
+        self._dense_lora_shrink_buffers: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+        self._graph_pinned_buffers: set[int] = set()
+        self._single_lora_all_active_tokens: int = 0
+        self._replay_token_lora_indices: torch.Tensor | None = None
+        self._replay_single_lora_mask: torch.Tensor | None = None
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self._use_torch_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
@@ -109,6 +169,275 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 dtype=lora_dtype,
                 device=device,
             )
+            self._init_preallocated_dense_workspaces(torch.device(device), lora_dtype)
+
+    def _init_preallocated_dense_workspaces(self, device: torch.device, lora_dtype: torch.dtype) -> None:
+        """Preallocate fixed-address dense shrink and Triton split-K workspaces outside capture."""
+        if self.lora_config is None:
+            return
+        base_rank = getattr(self.lora_config, "max_lora_rank", 0)
+        if base_rank <= 0:
+            return
+        max_packed_rank = base_rank * 3
+        self._dense_lora_shrink_buffers[(device, lora_dtype)] = torch.empty(
+            (max(self._max_num_batched_tokens, 1) * max_packed_rank,),
+            dtype=lora_dtype,
+            device=device,
+        )
+        if self._single_lora_slot and base_rank in _ascend_lora_ops._LORA_TRITON_RANKS:
+            for packed_rank in (base_rank, base_rank * 2, base_rank * 3):
+                self._lora_triton_workspaces[packed_rank] = torch.empty(
+                    (_ascend_lora_ops._LORA_TRITON_K_SPLIT, _ascend_lora_ops._LORA_TRITON_MAX_TOKENS, packed_rank),
+                    dtype=torch.float32,
+                    device=device,
+                )
+
+    def _is_capturing(self) -> bool:
+        return self._in_graph_mode() or _ascend_lora_ops._lora_is_capturing()
+
+    def preallocate_moe_lora_workspace(
+        self,
+        *,
+        max_rows: int,
+        rank: int,
+        num_slices: int = 2,
+        device: torch.device | None = None,
+    ) -> tuple[int, int]:
+        """Preallocate fixed-address MoE shrink and metadata workspaces outside graph capture."""
+        if max_rows <= 0 or rank <= 0 or self._is_capturing():
+            return (0, 0)
+        dev = torch.device(device if device is not None else self.device)
+        pinned = getattr(self, "_graph_pinned_buffers", None)
+        if pinned is None:
+            pinned = set()
+            self._graph_pinned_buffers = pinned
+
+        shrink_buffers = getattr(self, "_moe_lora_shrink_buffers", None)
+        if shrink_buffers is None:
+            shrink_buffers = {}
+            self._moe_lora_shrink_buffers = shrink_buffers
+        shrink_elems = max_rows * rank * max(num_slices, 1)
+        cur_shrink = shrink_buffers.get(dev)
+        if cur_shrink is None or (cur_shrink.numel() < shrink_elems and id(cur_shrink) not in pinned):
+            shrink_buffers[dev] = torch.zeros((shrink_elems,), dtype=torch.float32, device=dev)
+
+        meta_buffers = getattr(self, "_moe_lora_meta_buffers", None)
+        if meta_buffers is None:
+            meta_buffers = {}
+            self._moe_lora_meta_buffers = meta_buffers
+        meta_elems = max_rows * _MOE_LORA_META_SLOTS_PER_ROW
+        cur_meta = meta_buffers.get(dev)
+        if cur_meta is None or (cur_meta.numel() < meta_elems and id(cur_meta) not in pinned):
+            meta_buffers[dev] = torch.full((meta_elems,), -1, dtype=torch.int64, device=dev)
+
+        return (
+            shrink_buffers[dev].numel() * shrink_buffers[dev].element_size(),
+            meta_buffers[dev].numel() * meta_buffers[dev].element_size(),
+        )
+
+    def _get_moe_lora_shrink_buffer(self, num_rows: int, cols: int, device: torch.device) -> torch.Tensor:
+        """Return a Graph-safe fixed-address fp32 shrink workspace ``[num_rows, cols]``."""
+        needed = num_rows * cols
+        is_ascend_shrink = self.bgmv_shrink is _ascend_lora_ops.bgmv_shrink
+        capturing = self._is_capturing()
+        buffers = getattr(self, "_moe_lora_shrink_buffers", None)
+        if buffers is None:
+            buffers = {}
+            self._moe_lora_shrink_buffers = buffers
+        pinned = getattr(self, "_graph_pinned_buffers", None)
+        if pinned is None:
+            pinned = set()
+            self._graph_pinned_buffers = pinned
+
+        buf = buffers.get(device)
+        if buf is not None and buf.numel() >= needed:
+            if capturing:
+                pinned.add(id(buf))
+            view = buf[:needed].view(num_rows, cols)
+            if not is_ascend_shrink:
+                view.zero_()
+            return view
+        if capturing:
+            # Capture-local allocation when workspace was not preallocated;
+            # never mutate the shared eager cache during capture.
+            alloc = torch.empty if is_ascend_shrink else torch.zeros
+            return alloc((num_rows, cols), dtype=torch.float32, device=device)
+        alloc_elems = max(needed, getattr(self, "_max_num_batched_tokens", num_rows) * cols)
+        new_buf = torch.zeros((alloc_elems,), dtype=torch.float32, device=device)
+        if buf is None or id(buf) not in pinned:
+            buffers[device] = new_buf
+        return new_buf[:needed].view(num_rows, cols)
+
+    def _get_moe_lora_meta_buffer(self, total_elems: int, device: torch.device) -> torch.Tensor:
+        """Return a Graph-safe fixed-address int64 metadata workspace ``[total_elems]``."""
+        capturing = self._is_capturing()
+        buffers = getattr(self, "_moe_lora_meta_buffers", None)
+        if buffers is None:
+            buffers = {}
+            self._moe_lora_meta_buffers = buffers
+        pinned = getattr(self, "_graph_pinned_buffers", None)
+        if pinned is None:
+            pinned = set()
+            self._graph_pinned_buffers = pinned
+
+        buf = buffers.get(device)
+        if buf is not None and buf.numel() >= total_elems:
+            if capturing:
+                pinned.add(id(buf))
+            return buf[:total_elems]
+        if capturing:
+            return torch.empty((total_elems,), dtype=torch.int64, device=device)
+        alloc_elems = max(total_elems, getattr(self, "_max_num_batched_tokens", 1) * _MOE_LORA_META_SLOTS_PER_ROW)
+        new_buf = torch.full((alloc_elems,), -1, dtype=torch.int64, device=device)
+        if buf is None or id(buf) not in pinned:
+            buffers[device] = new_buf
+        return new_buf[:total_elems]
+
+    def _get_dense_shrink_buffer(
+        self,
+        num_tokens: int,
+        cols: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return a fixed-address shrink buffer ``[num_tokens, cols]`` for dense LoRA matmul."""
+        needed = num_tokens * cols
+        capturing = self._is_capturing()
+        buffers = getattr(self, "_dense_lora_shrink_buffers", None)
+        if buffers is None:
+            buffers = {}
+            self._dense_lora_shrink_buffers = buffers
+        pinned = getattr(self, "_graph_pinned_buffers", None)
+        if pinned is None:
+            pinned = set()
+            self._graph_pinned_buffers = pinned
+
+        key = (device, dtype)
+        buf = buffers.get(key)
+        if buf is not None and buf.numel() >= needed:
+            if capturing:
+                pinned.add(id(buf))
+            return buf[:needed].view(num_tokens, cols)
+        if capturing:
+            return torch.empty((num_tokens, cols), dtype=dtype, device=device)
+        alloc_elems = max(needed, getattr(self, "_max_num_batched_tokens", num_tokens) * cols)
+        new_buf = torch.empty((alloc_elems,), dtype=dtype, device=device)
+        if buf is None or id(buf) not in pinned:
+            buffers[key] = new_buf
+        return new_buf[:needed].view(num_tokens, cols)
+
+    def _activate_replay_prefill_metadata(
+        self,
+        replay_token_lora: torch.Tensor,
+        total_rows: int,
+        all_active_kept: bool,
+    ) -> None:
+        """Align SGMV prefill metadata with the compacted replay sub-batch."""
+        if all_active_kept and total_rows > 0:
+            self._seq_start_locs[0] = 0
+            self._seq_lengths[0] = total_rows
+            self._lora_indices_per_batch[0] = 0
+            self.batch_size = 1
+            self.max_length = total_rows
+            self.token_nums = total_rows
+            self.no_lora = False
+            return
+        self._update_prefill_metadata(replay_token_lora[:total_rows])
+
+    @contextmanager
+    def compact_for_replay(
+        self,
+        rows: torch.Tensor,
+        *,
+        num_actual_rows: int,
+        num_padded_rows: int | None = None,
+    ):
+        """Temporarily align device-resident LoRA token mappings with a compacted replay sub-batch."""
+        total_rows = num_padded_rows if num_padded_rows is not None else int(rows.numel())
+        actual_rows = rows[:num_actual_rows]
+        if self.no_lora:
+            orig_len = self.indices_len[0]
+            self.indices_len[0] = total_rows
+            try:
+                yield
+            finally:
+                self.indices_len[0] = orig_len
+            return
+
+        self._token_lora_indices: torch.Tensor
+        orig_token_lora: torch.Tensor = self._token_lora_indices
+        orig_mask = self._single_lora_mask
+        orig_len = self.indices_len[0]
+        orig_all_active = getattr(self, "_single_lora_all_active_tokens", 0)
+        orig_is_prefill = self.is_prefill
+        orig_prefill_state = (
+            self._seq_start_locs.clone(),
+            self._seq_lengths.clone(),
+            self._lora_indices_per_batch.clone(),
+            self.batch_size,
+            self.max_length,
+            self.token_nums,
+            self.no_lora,
+        )
+
+        needed_rows = max(total_rows, orig_token_lora.shape[0])
+        if self._replay_token_lora_indices is None or self._replay_token_lora_indices.shape[0] < needed_rows:
+            self._replay_token_lora_indices = torch.full(
+                (needed_rows,), -1, dtype=orig_token_lora.dtype, device=orig_token_lora.device
+            )
+        replay_token_lora = self._replay_token_lora_indices
+        if num_actual_rows > 0:
+            replay_token_lora[:num_actual_rows].copy_(orig_token_lora.index_select(0, actual_rows))
+        if total_rows > num_actual_rows:
+            replay_token_lora[num_actual_rows:total_rows].fill_(-1)
+
+        if orig_mask is not None and (
+            self._replay_single_lora_mask is None or self._replay_single_lora_mask.shape[0] < needed_rows
+        ):
+            self._replay_single_lora_mask = torch.zeros(
+                (needed_rows, 1), dtype=orig_mask.dtype, device=orig_mask.device
+            )
+
+        try:
+            if orig_mask is not None:
+                replay_mask = self._replay_single_lora_mask
+                assert replay_mask is not None
+                if num_actual_rows > 0:
+                    replay_mask[:num_actual_rows].copy_(orig_mask.index_select(0, actual_rows))
+                if total_rows > num_actual_rows:
+                    replay_mask[num_actual_rows:total_rows].zero_()
+                self._single_lora_mask = replay_mask
+
+            self._token_lora_indices = replay_token_lora
+            self.indices_len[0] = total_rows
+            all_active_kept = (
+                orig_len is not None
+                and orig_all_active >= orig_len > 0
+                and total_rows == num_actual_rows
+                and total_rows > 0
+            )
+            self._single_lora_all_active_tokens = num_actual_rows if all_active_kept else 0
+            if orig_is_prefill:
+                self._activate_replay_prefill_metadata(replay_token_lora, total_rows, all_active_kept)
+            yield
+        finally:
+            self._token_lora_indices = orig_token_lora
+            self._single_lora_mask = orig_mask
+            self.indices_len[0] = orig_len
+            self._single_lora_all_active_tokens = orig_all_active
+            if orig_is_prefill:
+                (
+                    seq_start,
+                    seq_len,
+                    lora_per_batch,
+                    self.batch_size,
+                    self.max_length,
+                    self.token_nums,
+                    self.no_lora,
+                ) = orig_prefill_state
+                self._seq_start_locs.copy_(seq_start)
+                self._seq_lengths.copy_(seq_len)
+                self._lora_indices_per_batch.copy_(lora_per_batch)
 
     def update_metadata(
         self,
@@ -125,10 +454,24 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
+        self._single_lora_all_active_tokens = 0
         if self._single_lora_mask is not None:
             token_count = self.indices_len[0]
             assert token_count is not None
-            self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
+            slot0_id = lora_index_to_id[0] if lora_index_to_id else None
+            index_mapping = getattr(mapping, "index_mapping", ())
+            all_slot0 = (
+                slot0_id is not None
+                and slot0_id > 0
+                and token_count > 0
+                and len(index_mapping) == token_count
+                and all(lora_id == slot0_id for lora_id in index_mapping)
+            )
+            if all_slot0:
+                self._single_lora_mask[:token_count].fill_(1)
+                self._single_lora_all_active_tokens = token_count
+            else:
+                self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         # mapping.index_mapping holds request LoRA IDs (0 means base), not resolved slots.
@@ -507,16 +850,28 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         device: torch.device,
     ) -> tuple[torch.Tensor, ...]:
         key = (n_slices, rank)
+        capturing = self._is_capturing()
+        pinned = getattr(self, "_graph_pinned_buffers", None)
+        if pinned is None:
+            pinned = set()
+            self._graph_pinned_buffers = pinned
         buf = self._lora_shrink_buffers.get(key)
-        if buf is None or buf.shape[1] < num_tokens:
-            alloc_rows = max(num_tokens, self._max_num_batched_tokens)
-            buf = torch.zeros(
-                (n_slices, alloc_rows, rank),
-                dtype=torch.float32,
-                device=device,
-            )
-            self._lora_shrink_buffers[key] = buf
-        return tuple(buf[i][:num_tokens] for i in range(n_slices))
+        if buf is not None and buf.shape[1] >= num_tokens:
+            if capturing:
+                pinned.add(id(buf))
+            return tuple(buf[i][:num_tokens] for i in range(n_slices))
+        if capturing:
+            tmp = torch.zeros((n_slices, num_tokens, rank), dtype=torch.float32, device=device)
+            return tuple(tmp[i] for i in range(n_slices))
+        alloc_rows = max(num_tokens, self._max_num_batched_tokens)
+        new_buf = torch.zeros(
+            (n_slices, alloc_rows, rank),
+            dtype=torch.float32,
+            device=device,
+        )
+        if buf is None or id(buf) not in pinned:
+            self._lora_shrink_buffers[key] = new_buf
+        return tuple(new_buf[i][:num_tokens] for i in range(n_slices))
 
     def _lora_linear_matmul(
         self,
@@ -532,46 +887,259 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     ) -> None:
         x = x.view(-1, x.shape[-1])
         y = y.view(-1, y.shape[-1])
-        assert self._single_lora_mask is not None
-        active_mask = self._single_lora_mask[: x.size(0)].bool()
-        # Zero inactive rows before any cross-dtype cast and mask the full delta
-        # with boolean torch.where so overflowed/large base rows never form inf * 0 = NaN.
-        x_masked = torch.where(active_mask, x, x.new_zeros(()))
-
-        def _apply_matmul_slice(
-            target: torch.Tensor,
-            a_mat: torch.Tensor,
-            b_mat: torch.Tensor,
-        ) -> None:
-            x_in = x_masked if x_masked.dtype == a_mat.dtype else x_masked.to(a_mat.dtype)
-            shrink = torch.matmul(x_in, a_mat.transpose(0, 1))
-            if scale != 1.0:
-                shrink.mul_(scale)
-            delta = torch.matmul(shrink, b_mat)
-            delta = torch.where(active_mask, delta, delta.new_zeros(()))
-            if delta.dtype != target.dtype:
-                delta = delta.to(target.dtype)
-            if add_inputs:
-                target.add_(delta)
-            else:
-                target.copy_(delta)
+        num_tokens = x.size(0)
+        if num_tokens == 0:
+            return
+        all_active = not self._is_capturing() and getattr(self, "_single_lora_all_active_tokens", 0) >= num_tokens
+        if all_active:
+            x_masked = x
+        else:
+            assert self._single_lora_mask is not None
+            active_mask = self._single_lora_mask[:num_tokens].bool()
+            # Zero inactive rows once before any cross-dtype cast or matmul so
+            # overflowing base rows never form inf * 0 = NaN and every downstream
+            # slice sees exact zero rows without repeating [M, N] torch.where.
+            x_masked = torch.where(active_mask, x, x.new_zeros(()))
 
         if len(lora_b_stacked) == 1:
             a_mat = lora_a_stacked[0][0, 0]
-            b_mat = lora_b_stacked[0][0, 0, : output_slices[0]].transpose(0, 1)
-            _apply_matmul_slice(y, a_mat, b_mat)
+            if packed_lora_b is not None and packed_lora_b.shape[-1] == output_slices[0]:
+                b_mat = packed_lora_b[0, 0]
+            else:
+                b_mat = lora_b_stacked[0][0, 0, : output_slices[0]].transpose(0, 1)
+            x_in = x_masked if x_masked.dtype == a_mat.dtype else x_masked.to(a_mat.dtype)
+            shrink_buf = self._get_dense_shrink_buffer(num_tokens, a_mat.size(0), a_mat.dtype, x_in.device)
+            _apply_matmul_lora_slice(y, x_in, a_mat, b_mat, scale, add_inputs, shrink_buf)
             return
 
         if packed_lora_a is not None and packed_lora_b is not None:
-            _apply_matmul_slice(y, packed_lora_a[0, 0], packed_lora_b[0, 0])
+            a_mat = packed_lora_a[0, 0]
+            b_mat = packed_lora_b[0, 0]
+            x_in = x_masked if x_masked.dtype == a_mat.dtype else x_masked.to(a_mat.dtype)
+            shrink_buf = self._get_dense_shrink_buffer(num_tokens, a_mat.size(0), a_mat.dtype, x_in.device)
+            _apply_matmul_lora_slice(y, x_in, a_mat, b_mat, scale, add_inputs, shrink_buf)
             return
 
         offset = 0
         for slice_idx, out_size in enumerate(output_slices):
             a_mat = lora_a_stacked[slice_idx][0, 0]
             b_mat = lora_b_stacked[slice_idx][0, 0, :out_size].transpose(0, 1)
-            _apply_matmul_slice(y[:, offset : offset + out_size], a_mat, b_mat)
+            x_in = x_masked if x_masked.dtype == a_mat.dtype else x_masked.to(a_mat.dtype)
+            shrink_buf = self._get_dense_shrink_buffer(num_tokens, a_mat.size(0), a_mat.dtype, x_in.device)
+            _apply_matmul_lora_slice(
+                y[:, offset : offset + out_size], x_in, a_mat, b_mat, scale, add_inputs, shrink_buf
+            )
             offset += out_size
+
+    def _build_moe_lora_indices(
+        self,
+        lora_mapping: torch.Tensor,
+        expert_idx: torch.Tensor,
+        adapter_enabled: torch.Tensor,
+        num_experts: int,
+        *,
+        has_shared_factor: bool,
+        need_expand_2x: bool,
+        expand_2x_shared: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Build per-row combined, shared, and optional 2x interleaved expand indices."""
+        num_rows = lora_mapping.numel()
+        num_slots = adapter_enabled.numel()
+        if HAS_TRITON and lora_mapping.device.type == "npu":
+            import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
+
+            slots_needed = 1 + int(has_shared_factor) + (2 if need_expand_2x else 0)
+            meta_buf = self._get_moe_lora_meta_buffer(num_rows * slots_needed, lora_mapping.device)
+            per_expert_idx = meta_buf[:num_rows]
+            cursor = num_rows
+            if has_shared_factor:
+                shared_idx = meta_buf[cursor : cursor + num_rows]
+                cursor += num_rows
+            else:
+                shared_idx = per_expert_idx
+            if need_expand_2x:
+                expand_2x_idx: torch.Tensor | None = meta_buf[cursor : cursor + 2 * num_rows]
+                expand_2x_arg = expand_2x_idx
+            else:
+                expand_2x_idx = None
+                expand_2x_arg = per_expert_idx
+            torch.ops.vllm.build_moe_lora_indices_inplace(
+                lora_mapping,
+                expert_idx,
+                adapter_enabled,
+                per_expert_idx,
+                shared_idx,
+                expand_2x_arg,
+                num_experts,
+                has_shared_factor,
+                need_expand_2x,
+                expand_2x_shared,
+            )
+            return per_expert_idx, shared_idx, expand_2x_idx
+
+        valid_expert = (expert_idx >= 0) & (expert_idx < num_experts)
+        inactive = torch.full_like(lora_mapping, -1)
+        if num_slots == 1:
+            enabled = (lora_mapping == 0) & valid_expert & adapter_enabled[0].bool()
+            per_expert_idx = torch.where(enabled, expert_idx, inactive).contiguous()
+            shared_idx = (
+                torch.where(enabled, torch.zeros_like(lora_mapping), inactive).contiguous()
+                if has_shared_factor
+                else per_expert_idx
+            )
+        else:
+            lora_idx_safe = lora_mapping.clamp(min=0, max=num_slots - 1)
+            valid_slot = (lora_mapping >= 0) & (lora_mapping < num_slots)
+            enabled = valid_slot & valid_expert & adapter_enabled[lora_idx_safe].bool()
+            per_expert_idx = torch.where(enabled, lora_idx_safe * num_experts + expert_idx, inactive).contiguous()
+            shared_idx = (
+                torch.where(enabled, lora_idx_safe, inactive).contiguous() if has_shared_factor else per_expert_idx
+            )
+        expand_2x_idx = None
+        if need_expand_2x:
+            expand_2x_idx = _interleave_expand_indices_2x(shared_idx if expand_2x_shared else per_expert_idx)
+        return per_expert_idx, shared_idx, expand_2x_idx
+
+    def _apply_fused_moe_2slice_w13(
+        self,
+        y2d: torch.Tensor,
+        x2d: torch.Tensor,
+        lora_a_packed: torch.Tensor,
+        lora_b_packed: torch.Tensor,
+        shrink_idx: torch.Tensor,
+        expand_idx_2x: torch.Tensor,
+        topk_weights: torch.Tensor | None,
+        mul_routed_weight: bool,
+    ) -> None:
+        """Fuse 2-slice gated MoE w13 into 1 bgmv_shrink + 1 zero-copy interleaved bgmv_expand."""
+        num_rows = x2d.shape[0]
+        rank = lora_a_packed.shape[-2]
+        out_size = lora_b_packed.shape[-2]
+        a_flat = lora_a_packed.view(-1, 2 * rank, lora_a_packed.shape[-1])
+        b_flat = lora_b_packed.view(-1, out_size, lora_b_packed.shape[-1])
+
+        shrink_packed = self._get_moe_lora_shrink_buffer(num_rows, 2 * rank, x2d.device)
+        x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
+        self.bgmv_shrink(x_in, a_flat, shrink_packed, shrink_idx, 1.0)
+
+        delta = (
+            shrink_packed * topk_weights.view(-1, 1)
+            if (mul_routed_weight and topk_weights is not None)
+            else shrink_packed
+        )
+        y_interleaved = y2d.view(2 * num_rows, out_size)
+        delta_interleaved = delta.view(2 * num_rows, rank)
+        _expand_with_dtype_guard(
+            y_interleaved,
+            delta_interleaved,
+            b_flat,
+            0,
+            out_size,
+            True,
+            lambda out, inp, slice_off, add_in: self.bgmv_expand_slice(
+                inp,
+                b_flat,
+                out,
+                expand_idx_2x,
+                slice_off,
+                out_size,
+                add_inputs=add_in,
+            ),
+            token_indices=expand_idx_2x,
+        )
+
+    def _resolve_moe_lora_indices(
+        self,
+        num_rows: int,
+        token_lora_mapping: torch.Tensor,
+        expert_ids: torch.Tensor,
+        adapter_enabled: torch.Tensor,
+        num_experts: int,
+        *,
+        has_shared_factor: bool,
+        use_fused_2slice: bool,
+        expand_2x_shared: bool,
+        precomputed_indices: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Reuse valid precomputed MoE indices or build them via fused Triton / PyTorch."""
+        if precomputed_indices is not None and precomputed_indices[3] == num_experts:
+            cand_per_expert, cand_shared, cand_2x, _ = precomputed_indices
+            if cand_per_expert.numel() == num_rows and (not has_shared_factor or cand_shared is not None):
+                shared_idx = cand_shared if has_shared_factor else cand_per_expert
+                assert shared_idx is not None
+                expand_2x_idx = None
+                if use_fused_2slice:
+                    if cand_2x is not None and cand_2x.numel() == 2 * num_rows:
+                        expand_2x_idx = cand_2x
+                    else:
+                        expand_2x_idx = _interleave_expand_indices_2x(
+                            shared_idx if expand_2x_shared else cand_per_expert
+                        )
+                return cand_per_expert, shared_idx, expand_2x_idx
+        return self._build_moe_lora_indices(
+            token_lora_mapping.view(-1).to(torch.long),
+            expert_ids.view(-1).to(torch.long),
+            adapter_enabled,
+            num_experts,
+            has_shared_factor=has_shared_factor,
+            need_expand_2x=use_fused_2slice,
+            expand_2x_shared=expand_2x_shared,
+        )
+
+    def _apply_unfused_moe_slices(
+        self,
+        y2d: torch.Tensor,
+        x2d: torch.Tensor,
+        lora_a_stacked: tuple[torch.Tensor, ...],
+        lora_b_stacked: tuple[torch.Tensor, ...],
+        per_expert_idx: torch.Tensor,
+        shared_idx: torch.Tensor,
+        *,
+        offset: int,
+        topk_weights: torch.Tensor | None,
+        mul_routed_weight: bool,
+    ) -> None:
+        rank = lora_a_stacked[0].shape[-2]
+        shrink_out = self._get_moe_lora_shrink_buffer(x2d.shape[0], rank, x2d.device)
+        cur_offset = offset
+        for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True):
+            out_size = b.shape[-2]
+            a_flat = a.reshape(-1, a.shape[-2], a.shape[-1]).contiguous()
+            b_flat = b.reshape(-1, out_size, b.shape[-1]).contiguous()
+            shrink_idx = shared_idx if a.shape[1] == 1 else per_expert_idx
+            expand_idx = shared_idx if b.shape[1] == 1 else per_expert_idx
+
+            x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
+            self.bgmv_shrink(x_in, a_flat, shrink_out, shrink_idx, 1.0)
+            delta = (
+                shrink_out * topk_weights.view(-1, 1)
+                if (mul_routed_weight and topk_weights is not None)
+                else shrink_out
+            )
+
+            def _run_expand_slice(
+                out: torch.Tensor,
+                inp: torch.Tensor,
+                slice_off: int,
+                add_in: bool,
+                *,
+                b_w: torch.Tensor = b_flat,
+                e_idx: torch.Tensor = expand_idx,
+                slice_len: int = out_size,
+            ) -> None:
+                self.bgmv_expand_slice(inp, b_w, out, e_idx, slice_off, slice_len, add_inputs=add_in)
+
+            _expand_with_dtype_guard(
+                y2d,
+                delta,
+                b_flat,
+                cur_offset,
+                out_size,
+                True,
+                _run_expand_slice,
+                token_indices=expand_idx,
+            )
+            cur_offset += out_size
 
     def add_lora_fused_moe(
         self,
@@ -593,45 +1161,27 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         fully_sharded: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
-    ) -> None:
-        """
-        Ascend-native fused MoE LoRA (v2): static-shape per-row gather via the
-        same bgmv_shrink/bgmv_expand AscendC kernels (csrc/kernels/bgmv_*.cpp)
-        used by the dense Linear LoRA layers, instead of grouping rows by a
-        data-dependent ``torch.unique`` over active LoRA ids. The previous
-        ``torch.unique``/``nonzero`` version produced output whose *shape*
-        depended on tensor values, which ACL Graph capture cannot record
-        (it failed with an `aclnnUnique2` error as soon as `enforce_eager`
-        was turned off) -- every tensor below has a shape that depends only
-        on input shapes, never on values, so this stays graph-capturable.
-
-        Rows are already one-token-per-row (top_k_num=1). Each row needs the
-        LoRA slot for ``(lora_id, expert_id)``, so we fold both into a single
-        gather index into a ``[max_loras * num_experts, ...]`` view of the
-        per-(lora, expert) weight stacks:
-            combined_idx[row] = lora_id[row] * num_experts + expert_id[row]
-        or -1 when the row has no active adapter, mirroring the -1 sentinel
-        ``PunicaWrapperBase.token_lora_indices`` already uses. When
-        ``enable_moe_shared_loras=True`` collapses ``w13`` ``lora_A`` or
-        ``w2`` ``lora_B`` to a single shared slot (``shape[1] == 1``), those
-        shared factors index solely by ``lora_id[row]`` instead of multiplying
-        by ``num_experts``. bgmv_shrink/bgmv_expand skip any row whose index
-        is negative (leaving the zero-initialized shrink buffer / unmodified
-        ``y`` in place), so inactive rows get a zero delta for free -- no
-        Python-level branching needed.
-        """
+        lora_a_packed: torch.Tensor | None = None,
+        lora_b_packed: torch.Tensor | None = None,
+        precomputed_indices: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None:
+        """Apply Ascend MoE LoRA with fixed-address workspaces and fused 2-slice w13 BGMV."""
         del sorted_token_ids, num_tokens_post_padded, max_lora_rank
         del shrink_config, expand_config, fully_sharded
         assert top_k_num == 1, "Ascend MoE LoRA v1 expects pre-expanded rows (top_k_num=1)."
         if not lora_a_stacked or not lora_b_stacked:
-            return
+            return None
         assert len(lora_a_stacked) == len(lora_b_stacked)
         if token_lora_mapping is None:
+            if self.no_lora and not self._is_capturing():
+                return None
             token_lora_mapping = self.token_lora_indices
 
         x2d = x.view(-1, x.shape[-1])
         y2d = y.view(-1, y.shape[-1])
-        expert_idx = expert_ids.view(-1).to(torch.long)
+        num_rows = x2d.shape[0]
+        if num_rows == 0 or adapter_enabled.numel() == 0:
+            return None
         num_experts = max(max(a.shape[1], b.shape[1]) for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True))
         for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True):
             assert a.shape[1] in (1, num_experts) and b.shape[1] in (1, num_experts), (
@@ -639,76 +1189,54 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 f"b.shape[1]={b.shape[1]}, num_experts={num_experts}."
             )
 
-        num_slots = adapter_enabled.numel()
-        if num_slots == 0:
-            return
-
-        lora_mapping = token_lora_mapping.to(torch.long)
-        lora_idx_safe = lora_mapping.clamp(min=0, max=num_slots - 1)
-        valid_slot = (lora_mapping >= 0) & (lora_mapping < num_slots)
-        valid_expert = (expert_idx >= 0) & (expert_idx < num_experts)
-        enabled = valid_slot & valid_expert & adapter_enabled[lora_idx_safe].bool()
-        inactive = torch.full_like(lora_mapping, -1)
-        per_expert_idx = torch.where(enabled, lora_idx_safe * num_experts + expert_idx, inactive).contiguous()
         has_shared_factor = num_experts > 1 and any(
             a.shape[1] == 1 or b.shape[1] == 1 for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True)
         )
-        shared_idx = torch.where(enabled, lora_idx_safe, inactive).contiguous() if has_shared_factor else per_expert_idx
-
-        # bgmv_shrink writes fp32 (its Y_T); bgmv_expand reads fp32 (its X_T),
-        # so the shrink buffer is fp32.
         rank = lora_a_stacked[0].shape[-2]
-        shrink_out = torch.zeros((x2d.shape[0], rank), dtype=torch.float32, device=x2d.device)
-
-        cur_offset = offset
-        for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True):
-            # lora_a_stacked[s]/lora_b_stacked[s]: [max_loras, num_experts_or_1, rank/*, *].
-            # Flattening the leading two dims turns "gather by (lora, expert)"
-            # into "the plain per-row gather" to reuse bgmv_shrink/bgmv_expand.
-            out_size = b.shape[-2]
-            a_flat = a.view(-1, a.shape[-2], a.shape[-1])
-            b_flat = b.view(-1, out_size, b.shape[-1])
-            shrink_idx = shared_idx if a.shape[1] == 1 else per_expert_idx
-            expand_idx = shared_idx if b.shape[1] == 1 else per_expert_idx
-
-            x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
-            self.bgmv_shrink(x_in, a_flat, shrink_out, shrink_idx, 1.0)
-
-            delta = shrink_out
-            if mul_routed_weight and topk_weights is not None:
-                delta = shrink_out * topk_weights.view(-1, 1)
-
-            def _run_expand_slice(
-                out: torch.Tensor,
-                inp: torch.Tensor,
-                slice_off: int,
-                add_in: bool,
-                *,
-                b_w: torch.Tensor = b_flat,
-                e_idx: torch.Tensor = expand_idx,
-                slice_len: int = out_size,
-            ) -> None:
-                self.bgmv_expand_slice(
-                    inp,
-                    b_w,
-                    out,
-                    e_idx,
-                    slice_off,
-                    slice_len,
-                    add_inputs=add_in,
-                )
-
-            _expand_with_dtype_guard(
-                y2d,
-                delta,
-                b_flat,
-                cur_offset,
-                out_size,
-                True,
-                _run_expand_slice,
-                token_indices=expand_idx,
+        out_size_0 = lora_b_stacked[0].shape[-2]
+        use_fused_2slice = (
+            len(lora_a_stacked) == 2
+            and lora_a_packed is not None
+            and lora_b_packed is not None
+            and offset == 0
+            and y2d.is_contiguous()
+            and y2d.shape[1] == 2 * out_size_0
+            and lora_a_stacked[0].shape == lora_a_stacked[1].shape
+            and lora_b_stacked[0].shape == lora_b_stacked[1].shape
+            and x2d.shape[1] > 2 * rank
+            and rank <= _MAX_FUSED_MOE_SLICE_RANK
+            and y2d.dtype == lora_b_packed.dtype
+        )
+        per_expert_idx, shared_idx, expand_2x_idx = self._resolve_moe_lora_indices(
+            num_rows,
+            token_lora_mapping,
+            expert_ids,
+            adapter_enabled,
+            num_experts,
+            has_shared_factor=has_shared_factor,
+            use_fused_2slice=use_fused_2slice,
+            expand_2x_shared=use_fused_2slice and lora_b_stacked[0].shape[1] == 1,
+            precomputed_indices=precomputed_indices,
+        )
+        if use_fused_2slice:
+            assert lora_a_packed is not None and lora_b_packed is not None and expand_2x_idx is not None
+            shrink_idx = shared_idx if lora_a_stacked[0].shape[1] == 1 else per_expert_idx
+            self._apply_fused_moe_2slice_w13(
+                y2d, x2d, lora_a_packed, lora_b_packed, shrink_idx, expand_2x_idx, topk_weights, mul_routed_weight
             )
-            cur_offset += out_size
+        else:
+            self._apply_unfused_moe_slices(
+                y2d,
+                x2d,
+                lora_a_stacked,
+                lora_b_stacked,
+                per_expert_idx,
+                shared_idx,
+                offset=offset,
+                topk_weights=topk_weights,
+                mul_routed_weight=mul_routed_weight,
+            )
+        return (per_expert_idx, shared_idx if has_shared_factor else None, expand_2x_idx, num_experts)
 
     def add_lora_logits(
         self,
@@ -736,7 +1264,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             buffer (Optional[torch.Tensor]):Default to None.
         """
-        if self.no_lora:
+        if self.no_lora and not self._is_capturing():
             return
         y_org = y
         y = y.view(-1, y.shape[-1])
@@ -754,7 +1282,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             return
 
         if buffer is None:
-            buffer = torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device)
+            buffer = self._get_moe_lora_shrink_buffer(x.size(0), r, x.device)
 
         x_in = x
         if lora_a_stacked.is_floating_point() and x.dtype != lora_a_stacked.dtype:

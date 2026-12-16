@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""Fused 1D-DMA Triton metadata kernels for Ascend MoE LoRA routing."""
+
+from __future__ import annotations
+
+import torch
+from vllm.utils.torch_utils import direct_register_custom_op
+
+try:
+    import triton  # type: ignore[import-untyped]
+    import triton.language as tl  # type: ignore[import-untyped]
+
+    HAS_TRITON = True
+except ImportError:
+    HAS_TRITON = False
+
+# 256 int64 elements = 2 KiB per vector; total UB usage stays ~16 KiB (<< 192 KiB).
+MOE_LORA_META_BLOCK_SIZE = 256
+_VALID_INT_INDEX_DTYPES = (torch.int32, torch.int64)
+
+
+def _check_int_index_tensor(tensor: torch.Tensor, name: str) -> None:
+    if tensor.dtype not in _VALID_INT_INDEX_DTYPES:
+        raise ValueError(f"{name} must have int32 or int64 dtype, got {tensor.dtype}.")
+
+
+if HAS_TRITON:
+
+    @triton.jit(
+        do_not_specialize=[
+            "num_rows",
+            "top_k",
+            "num_token_lora",
+            "ep_offset",
+            "num_experts",
+            "num_slots",
+        ]
+    )
+    def _build_allgather_moe_lora_indices_kernel(
+        expanded_row_idx_ptr,
+        topk_ids_ptr,
+        token_lora_ptr,
+        adapter_enabled_ptr,
+        expert_out_ptr,
+        lora_out_ptr,
+        per_expert_out_ptr,
+        shared_out_ptr,
+        expand_2x_out_ptr,
+        num_rows,
+        top_k,
+        num_token_lora,
+        ep_offset,
+        num_experts,
+        num_slots,
+        WRITE_SHARED: tl.constexpr,
+        WRITE_EXPAND_2X: tl.constexpr,
+        EXPAND_2X_SHARED: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Scatter AllGather routing and build combined/shared/2x-expand indices in one launch."""
+        pid = tl.program_id(0)
+        flat_idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = flat_idx < num_rows
+
+        dst = tl.load(expanded_row_idx_ptr + flat_idx, mask=mask, other=-1).to(tl.int64)
+        valid_dst = mask & (dst >= 0) & (dst < num_rows)
+
+        expert_id = tl.load(topk_ids_ptr + flat_idx, mask=valid_dst, other=-1).to(tl.int64) - ep_offset
+        orig_tok = flat_idx // top_k
+        has_lora_table = num_token_lora > 0
+        safe_tok = tl.minimum(orig_tok, tl.maximum(num_token_lora - 1, 0))
+        lora_id = tl.load(token_lora_ptr + safe_tok, mask=valid_dst & has_lora_table, other=-1).to(tl.int64)
+        lora_id = tl.where(has_lora_table, lora_id, -1)
+
+        tl.store(expert_out_ptr + dst, expert_id.to(expert_out_ptr.dtype.element_ty), mask=valid_dst)
+        tl.store(lora_out_ptr + dst, lora_id.to(lora_out_ptr.dtype.element_ty), mask=valid_dst)
+
+        valid_slot = (lora_id >= 0) & (lora_id < num_slots)
+        valid_expert = (expert_id >= 0) & (expert_id < num_experts)
+        safe_slot = tl.where(valid_slot, lora_id, 0)
+        enabled = tl.load(adapter_enabled_ptr + safe_slot, mask=valid_dst & valid_slot, other=0) != 0
+        active = valid_slot & valid_expert & enabled
+
+        combined = tl.where(active, lora_id * num_experts + expert_id, -1)
+        tl.store(per_expert_out_ptr + dst, combined.to(per_expert_out_ptr.dtype.element_ty), mask=valid_dst)
+
+        if WRITE_SHARED:
+            shared = tl.where(active, lora_id, -1)
+            tl.store(shared_out_ptr + dst, shared.to(shared_out_ptr.dtype.element_ty), mask=valid_dst)
+
+        if WRITE_EXPAND_2X:
+            base_idx = lora_id if EXPAND_2X_SHARED else combined
+            even_idx = tl.where(active, base_idx * 2, -1)
+            odd_idx = tl.where(active, base_idx * 2 + 1, -1)
+            tl.store(expand_2x_out_ptr + dst * 2, even_idx.to(expand_2x_out_ptr.dtype.element_ty), mask=valid_dst)
+            tl.store(
+                expand_2x_out_ptr + dst * 2 + 1,
+                odd_idx.to(expand_2x_out_ptr.dtype.element_ty),
+                mask=valid_dst,
+            )
+
+    @triton.jit(do_not_specialize=["num_rows", "num_experts", "num_slots"])
+    def _build_moe_lora_indices_inplace_kernel(
+        token_lora_ptr,
+        expert_ids_ptr,
+        adapter_enabled_ptr,
+        per_expert_out_ptr,
+        shared_out_ptr,
+        expand_2x_out_ptr,
+        num_rows,
+        num_experts,
+        num_slots,
+        WRITE_SHARED: tl.constexpr,
+        WRITE_EXPAND_2X: tl.constexpr,
+        EXPAND_2X_SHARED: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Build per-row combined, shared, and 2x interleaved expand indices in one launch."""
+        pid = tl.program_id(0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < num_rows
+
+        lora_id = tl.load(token_lora_ptr + offsets, mask=mask, other=-1).to(tl.int64)
+        expert_id = tl.load(expert_ids_ptr + offsets, mask=mask, other=-1).to(tl.int64)
+
+        valid_slot = (lora_id >= 0) & (lora_id < num_slots)
+        valid_expert = (expert_id >= 0) & (expert_id < num_experts)
+        safe_slot = tl.where(valid_slot, lora_id, 0)
+        enabled = tl.load(adapter_enabled_ptr + safe_slot, mask=mask & valid_slot, other=0) != 0
+        active = valid_slot & valid_expert & enabled
+
+        combined = tl.where(active, lora_id * num_experts + expert_id, -1)
+        tl.store(per_expert_out_ptr + offsets, combined.to(per_expert_out_ptr.dtype.element_ty), mask=mask)
+
+        if WRITE_SHARED:
+            shared = tl.where(active, lora_id, -1)
+            tl.store(shared_out_ptr + offsets, shared.to(shared_out_ptr.dtype.element_ty), mask=mask)
+
+        if WRITE_EXPAND_2X:
+            base_idx = lora_id if EXPAND_2X_SHARED else combined
+            even_idx = tl.where(active, base_idx * 2, -1)
+            odd_idx = tl.where(active, base_idx * 2 + 1, -1)
+            tl.store(expand_2x_out_ptr + offsets * 2, even_idx.to(expand_2x_out_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                expand_2x_out_ptr + offsets * 2 + 1,
+                odd_idx.to(expand_2x_out_ptr.dtype.element_ty),
+                mask=mask,
+            )
+
+    @triton.jit(do_not_specialize=["num_rows", "top_k", "num_src"])
+    def _scatter_permute_lora_indices_kernel(
+        src_ptr,
+        rev_perm_ptr,
+        out_ptr,
+        num_rows,
+        top_k,
+        num_src,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        flat_idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = flat_idx < num_rows
+
+        dst = tl.load(rev_perm_ptr + flat_idx, mask=mask, other=-1).to(tl.int64)
+        valid = mask & (dst >= 0) & (dst < num_rows)
+        src_idx = flat_idx // top_k
+        has_src = num_src > 0
+        safe_src = tl.minimum(src_idx, tl.maximum(num_src - 1, 0))
+        val = tl.load(src_ptr + safe_src, mask=valid & has_src, other=-1)
+        tl.store(out_ptr + dst, val.to(out_ptr.dtype.element_ty), mask=valid)
+
+
+def build_allgather_moe_lora_indices(
+    expanded_row_idx: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_lora_indices: torch.Tensor,
+    adapter_enabled: torch.Tensor,
+    expert_out: torch.Tensor,
+    lora_out: torch.Tensor,
+    per_expert_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    expand_2x_out: torch.Tensor,
+    top_k: int,
+    ep_offset: int,
+    num_experts: int,
+    write_shared: bool,
+    write_expand_2x: bool,
+    expand_2x_shared: bool,
+) -> None:
+    """Fuse AllGather routing scatter and MoE LoRA index construction into preallocated buffers."""
+    expanded = expanded_row_idx.reshape(-1).contiguous()
+    topk_flat = topk_ids.reshape(-1).contiguous()
+    token_lora = token_lora_indices.reshape(-1).contiguous()
+    enabled_flat = adapter_enabled.reshape(-1).contiguous()
+    _check_int_index_tensor(expanded, "expanded_row_idx")
+    _check_int_index_tensor(topk_flat, "topk_ids")
+    _check_int_index_tensor(token_lora, "token_lora_indices")
+    num_rows = expanded.numel()
+    if topk_flat.numel() != num_rows:
+        raise ValueError(
+            f"expanded_row_idx ({num_rows}) and topk_ids ({topk_flat.numel()}) must have identical lengths."
+        )
+    if top_k <= 0:
+        raise ValueError(f"top_k must be positive, got {top_k}.")
+    if num_rows == 0:
+        return
+    if not HAS_TRITON:
+        raise RuntimeError("build_allgather_moe_lora_indices custom op requires Triton.")
+    grid = (triton.cdiv(num_rows, MOE_LORA_META_BLOCK_SIZE),)
+    _build_allgather_moe_lora_indices_kernel[grid](
+        expanded,
+        topk_flat,
+        token_lora,
+        enabled_flat,
+        expert_out,
+        lora_out,
+        per_expert_out,
+        shared_out,
+        expand_2x_out,
+        num_rows,
+        top_k,
+        token_lora.numel(),
+        ep_offset,
+        num_experts,
+        enabled_flat.numel(),
+        WRITE_SHARED=write_shared,
+        WRITE_EXPAND_2X=write_expand_2x,
+        EXPAND_2X_SHARED=expand_2x_shared,
+        BLOCK_SIZE=MOE_LORA_META_BLOCK_SIZE,
+    )
+
+
+def _build_allgather_moe_lora_indices_fake(
+    expanded_row_idx: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_lora_indices: torch.Tensor,
+    adapter_enabled: torch.Tensor,
+    expert_out: torch.Tensor,
+    lora_out: torch.Tensor,
+    per_expert_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    expand_2x_out: torch.Tensor,
+    top_k: int,
+    ep_offset: int,
+    num_experts: int,
+    write_shared: bool,
+    write_expand_2x: bool,
+    expand_2x_shared: bool,
+) -> None:
+    return None
+
+
+def build_moe_lora_indices_inplace(
+    token_lora_mapping: torch.Tensor,
+    expert_ids: torch.Tensor,
+    adapter_enabled: torch.Tensor,
+    per_expert_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    expand_2x_out: torch.Tensor,
+    num_experts: int,
+    write_shared: bool,
+    write_expand_2x: bool,
+    expand_2x_shared: bool,
+) -> None:
+    """Compute per-row combined, shared, and 2x interleaved expand indices in one launch."""
+    token_lora = token_lora_mapping.reshape(-1).contiguous()
+    expert_flat = expert_ids.reshape(-1).contiguous()
+    enabled_flat = adapter_enabled.reshape(-1).contiguous()
+    _check_int_index_tensor(token_lora, "token_lora_mapping")
+    _check_int_index_tensor(expert_flat, "expert_ids")
+    num_rows = token_lora.numel()
+    if expert_flat.numel() != num_rows:
+        raise ValueError(
+            f"token_lora_mapping ({num_rows}) and expert_ids ({expert_flat.numel()}) must have identical lengths."
+        )
+    if num_rows == 0:
+        return
+    if not HAS_TRITON:
+        raise RuntimeError("build_moe_lora_indices_inplace custom op requires Triton.")
+    grid = (triton.cdiv(num_rows, MOE_LORA_META_BLOCK_SIZE),)
+    _build_moe_lora_indices_inplace_kernel[grid](
+        token_lora,
+        expert_flat,
+        enabled_flat,
+        per_expert_out,
+        shared_out,
+        expand_2x_out,
+        num_rows,
+        num_experts,
+        enabled_flat.numel(),
+        WRITE_SHARED=write_shared,
+        WRITE_EXPAND_2X=write_expand_2x,
+        EXPAND_2X_SHARED=expand_2x_shared,
+        BLOCK_SIZE=MOE_LORA_META_BLOCK_SIZE,
+    )
+
+
+def _build_moe_lora_indices_inplace_fake(
+    token_lora_mapping: torch.Tensor,
+    expert_ids: torch.Tensor,
+    adapter_enabled: torch.Tensor,
+    per_expert_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    expand_2x_out: torch.Tensor,
+    num_experts: int,
+    write_shared: bool,
+    write_expand_2x: bool,
+    expand_2x_shared: bool,
+) -> None:
+    return None
+
+
+def scatter_permute_lora_indices(
+    src_indices: torch.Tensor,
+    reversed_permutation_mapping: torch.Tensor,
+    top_k: int = 1,
+) -> torch.Tensor:
+    """Permute (and optionally repeat by ``top_k``) LoRA indices in one O(N) scatter launch."""
+    src = src_indices.reshape(-1).contiguous()
+    rev_perm = reversed_permutation_mapping.reshape(-1).contiguous()
+    _check_int_index_tensor(src, "src_indices")
+    _check_int_index_tensor(rev_perm, "reversed_permutation_mapping")
+    num_rows = rev_perm.numel()
+    if top_k <= 0:
+        raise ValueError(f"top_k must be positive, got {top_k}.")
+    if num_rows == 0:
+        return torch.empty((0,), dtype=src.dtype, device=src.device)
+    if not HAS_TRITON:
+        raise RuntimeError("scatter_permute_lora_indices custom op requires Triton.")
+    out = torch.full((num_rows,), -1, dtype=src.dtype, device=src.device)
+    grid = (triton.cdiv(num_rows, MOE_LORA_META_BLOCK_SIZE),)
+    _scatter_permute_lora_indices_kernel[grid](
+        src,
+        rev_perm,
+        out,
+        num_rows,
+        top_k,
+        src.numel(),
+        BLOCK_SIZE=MOE_LORA_META_BLOCK_SIZE,
+    )
+    return out
+
+
+def _scatter_permute_lora_indices_fake(
+    src_indices: torch.Tensor,
+    reversed_permutation_mapping: torch.Tensor,
+    top_k: int = 1,
+) -> torch.Tensor:
+    return torch.empty((reversed_permutation_mapping.numel(),), dtype=src_indices.dtype, device=src_indices.device)
+
+
+direct_register_custom_op(
+    op_name="build_allgather_moe_lora_indices",
+    op_func=build_allgather_moe_lora_indices,
+    mutates_args=["expert_out", "lora_out", "per_expert_out", "shared_out", "expand_2x_out"],
+    fake_impl=_build_allgather_moe_lora_indices_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="build_moe_lora_indices_inplace",
+    op_func=build_moe_lora_indices_inplace,
+    mutates_args=["per_expert_out", "shared_out", "expand_2x_out"],
+    fake_impl=_build_moe_lora_indices_inplace_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="scatter_permute_lora_indices",
+    op_func=scatter_permute_lora_indices,
+    mutates_args=[],
+    fake_impl=_scatter_permute_lora_indices_fake,
+    dispatch_key="PrivateUse1",
+)

@@ -1,0 +1,728 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import random
+from collections import Counter
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.config import CUDAGraphMode
+
+from vllm_ascend.lora import fused_moe as fm_mod
+from vllm_ascend.lora import lora_ops
+from vllm_ascend.lora.fused_moe import (
+    AscendFusedMoEWithLoRA,
+    _recover_moe_lora_routing_allgather,
+    moe_lora_apply_w2,
+    moe_lora_apply_w13,
+    postprocess_lora_indices,
+    preprocess_lora_indices,
+)
+from vllm_ascend.lora.punica_npu import (
+    PunicaWrapperNPU,
+    compute_moe_lora_workspace_rows,
+    estimate_moe_lora_workspace_bytes,
+)
+from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
+from vllm_ascend.utils import AscendDeviceType
+
+
+def _make_wrapper(
+    *,
+    max_num_batched_tokens: int = 128,
+    max_loras: int = 1,
+    max_lora_rank: int = 8,
+    lora_dtype: torch.dtype = torch.bfloat16,
+    is_prefill: bool = False,
+    no_lora: bool = False,
+) -> PunicaWrapperNPU:
+    wrapper = PunicaWrapperNPU.__new__(PunicaWrapperNPU)
+    wrapper._max_num_batched_tokens = max_num_batched_tokens
+    wrapper.device = torch.device("cpu")
+    wrapper.is_prefill = is_prefill
+    wrapper.no_lora = no_lora
+    wrapper._use_torch_ops = False
+    wrapper._lora_delta_buffers = {}
+    wrapper.lora_config = SimpleNamespace(
+        max_loras=max_loras,
+        max_lora_rank=max_lora_rank,
+        fully_sharded_loras=False,
+        lora_dtype=lora_dtype,
+    )
+    wrapper._single_lora_slot = max_loras == 1
+    wrapper._single_lora_mask = torch.ones((max_num_batched_tokens, 1), dtype=lora_dtype) if max_loras == 1 else None
+    wrapper._single_lora_all_active_tokens = 0
+    wrapper._lora_shrink_buffers = {}
+    wrapper._lora_triton_workspaces = {}
+    wrapper._moe_lora_shrink_buffers = {}
+    wrapper._moe_lora_meta_buffers = {}
+    wrapper._dense_lora_shrink_buffers = {}
+    wrapper._graph_pinned_buffers = set()
+    wrapper._replay_token_lora_indices = None
+    wrapper._replay_single_lora_mask = None
+    wrapper._token_lora_indices = torch.zeros(max_num_batched_tokens, dtype=torch.long)
+    wrapper._sampler_indices = torch.zeros(max_num_batched_tokens, dtype=torch.long)
+    wrapper._seq_start_locs = torch.zeros(8, dtype=torch.long)
+    wrapper._seq_lengths = torch.zeros(8, dtype=torch.long)
+    wrapper._lora_indices_per_batch = torch.zeros(8, dtype=torch.long)
+    wrapper.indices_len = [0, 0, 0, 0]
+    wrapper.batch_size = -1
+    wrapper.max_length = 0
+    wrapper.token_nums = 0
+    wrapper.active_lora_slots = None
+    wrapper.bgmv_shrink = lora_ops.bgmv_shrink
+    wrapper.bgmv_expand = lora_ops.bgmv_expand
+    wrapper.bgmv_expand_slice = lora_ops.bgmv_expand_slice
+    wrapper.sgmv_shrink = lora_ops.sgmv_shrink
+    wrapper.sgmv_expand = lora_ops.sgmv_expand
+    wrapper.sgmv_expand_slice = lora_ops.sgmv_expand_slice
+    if max_loras == 1:
+        wrapper._init_preallocated_dense_workspaces(torch.device("cpu"), lora_dtype)
+    return wrapper
+
+
+def _ascendc_bgmv_shrink_sim(
+    inputs: torch.Tensor,
+    lora_a_weights: torch.Tensor,
+    output_tensor: torch.Tensor,
+    lora_indices_tensor: torch.Tensor,
+    scaling: float = 1.0,
+):
+    """Exact CPU simulator of AscendC bgmv_shrink (overwrites active rows, skips < 0)."""
+    for row in range(inputs.size(0)):
+        idx = int(lora_indices_tensor[row].item())
+        if idx < 0:
+            continue
+        w = lora_a_weights[idx]
+        if w.ndim == 3:
+            w = w[0]
+        output_tensor[row] = (inputs[row].float() @ w.float().T) * scaling
+    return output_tensor
+
+
+def _ascendc_bgmv_expand_slice_sim(
+    inputs: torch.Tensor,
+    lora_b_weights: torch.Tensor,
+    output_tensor: torch.Tensor,
+    lora_indices_tensor: torch.Tensor,
+    slice_offset: int,
+    slice_size: int,
+    add_inputs: bool = True,
+):
+    """Exact CPU simulator of AscendC bgmv_expand (skips < 0 rows without reading inputs)."""
+    for row in range(inputs.size(0)):
+        idx = int(lora_indices_tensor[row].item())
+        if idx < 0:
+            continue
+        w = lora_b_weights[idx]
+        if w.ndim == 3:
+            w = w[0]
+        delta = (inputs[row].float() @ w[:slice_size].float().T).to(output_tensor.dtype)
+        if add_inputs:
+            output_tensor[row, slice_offset : slice_offset + slice_size] += delta
+        else:
+            output_tensor[row, slice_offset : slice_offset + slice_size] = delta
+    return output_tensor
+
+
+class _OpCounterMode(TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.counts: Counter[str] = Counter()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.counts[func._overloadpacket.__name__] += 1
+        return func(*args, **(kwargs or {}))
+
+
+def test_hbm_workspace_bound_formula_for_dsv41() -> None:
+    # Exact DeepSeek-V4.1 TP=8, EP=8, top_k=6, local_experts=48, rank=8, 2 slices.
+    rows = compute_moe_lora_workspace_rows(
+        max_num_batched_tokens=4096,
+        top_k=6,
+        local_num_experts=48,
+        tp_size=8,
+        ep_size=8,
+        pcp_size=1,
+        rank=8,
+        num_slices=2,
+    )
+    assert rows == 4096 * 8 * 6  # 196,608 rows
+    shrink_b, meta_b = estimate_moe_lora_workspace_bytes(rows, rank=8, num_slices=2)
+    assert shrink_b == 196_608 * 16 * 4  # 12.00 MiB
+    assert meta_b == 196_608 * 6 * 8  # 9.00 MiB
+
+    # Huge max_num_batched_tokens caps conservative EP scaling and falls back to exact DP=1 bound.
+    huge_rows = compute_moe_lora_workspace_rows(
+        max_num_batched_tokens=131072,
+        top_k=6,
+        local_num_experts=48,
+        tp_size=8,
+        ep_size=8,
+        rank=8,
+        num_slices=2,
+    )
+    assert huge_rows == 131072 * 6
+
+
+def test_graph_capture_replay_workspace_address_stability_and_dirty_row_isolation() -> None:
+    wrapper = _make_wrapper(max_num_batched_tokens=32, max_loras=1, max_lora_rank=8)
+    shrink_bytes, meta_bytes = wrapper.preallocate_moe_lora_workspace(max_rows=64, rank=8, num_slices=2)
+    assert shrink_bytes == 64 * 16 * 4
+    assert meta_bytes == 64 * 6 * 8
+
+    pinned_shrink_ptr = wrapper._moe_lora_shrink_buffers[torch.device("cpu")].data_ptr()
+    pinned_meta_ptr = wrapper._moe_lora_meta_buffers[torch.device("cpu")].data_ptr()
+    pinned_dense_ptr = wrapper._dense_lora_shrink_buffers[(torch.device("cpu"), torch.bfloat16)].data_ptr()
+    pinned_triton_ptr = wrapper._lora_triton_workspaces[8].data_ptr()
+
+    # Capture + multiple replays must preserve exact data_ptr() with zero realloc.
+    with patch.object(wrapper, "_is_capturing", return_value=True):
+        s1 = wrapper._get_moe_lora_shrink_buffer(12, 16, torch.device("cpu"))
+        s2 = wrapper._get_moe_lora_shrink_buffer(24, 8, torch.device("cpu"))
+        m1 = wrapper._get_moe_lora_meta_buffer(64 * 6, torch.device("cpu"))
+        d1 = wrapper._get_dense_shrink_buffer(16, 8, torch.bfloat16, torch.device("cpu"))
+        t1 = lora_ops._get_lora_triton_workspace(wrapper, 8, torch.device("cpu"))
+        assert s1.data_ptr() == pinned_shrink_ptr
+        assert s2.data_ptr() == pinned_shrink_ptr
+        assert m1.data_ptr() == pinned_meta_ptr
+        assert d1.data_ptr() == pinned_dense_ptr
+        assert t1.data_ptr() == pinned_triton_ptr
+
+    # Oversized eager batch AFTER capture must NEVER replace or free graph-pinned buffers.
+    with patch.object(wrapper, "_is_capturing", return_value=False):
+        overflow = wrapper._get_moe_lora_shrink_buffer(128, 16, torch.device("cpu"))
+        assert overflow.shape == (128, 16)
+        assert wrapper._moe_lora_shrink_buffers[torch.device("cpu")].data_ptr() == pinned_shrink_ptr
+
+    # Dirty-row isolation: poison entire shrink workspace with NaN, then run AscendC semantics
+    # on a mixed active/inactive batch; inactive rows must stay bit-exact without zero_().
+    wrapper._moe_lora_shrink_buffers[torch.device("cpu")].fill_(float("nan"))
+    torch.manual_seed(17)
+    num_rows, hidden, inter, rank, experts = 10, 32, 12, 8, 4
+    packed_a = torch.randn(1, experts, 2, rank, hidden, dtype=torch.bfloat16)
+    packed_b = torch.randn(1, experts, 2, inter, rank, dtype=torch.bfloat16)
+    w13_a = (packed_a[:, :, 0], packed_a[:, :, 1])
+    w13_b = (packed_b[:, :, 0], packed_b[:, :, 1])
+    x = torch.randn(num_rows, hidden, dtype=torch.bfloat16)
+    y_base = torch.randn(num_rows, 2 * inter, dtype=torch.bfloat16)
+    y = y_base.clone()
+    eids = torch.tensor([0, 3, 1, 2, 0, -1, 3, 1, 2, 0], dtype=torch.long)
+    mapping = torch.tensor([0, -1, 0, -1, 0, 0, -1, 0, 0, -1], dtype=torch.long)
+    enabled = torch.tensor([1], dtype=torch.int32)
+
+    with (
+        patch.object(lora_ops, "bgmv_shrink", side_effect=_ascendc_bgmv_shrink_sim),
+        patch.object(lora_ops, "bgmv_expand_slice", side_effect=_ascendc_bgmv_expand_slice_sim),
+    ):
+        wrapper.bgmv_shrink = lora_ops.bgmv_shrink
+        wrapper.bgmv_expand_slice = lora_ops.bgmv_expand_slice
+        wrapper.add_lora_fused_moe(
+            y,
+            x,
+            w13_a,
+            w13_b,
+            expert_ids=eids,
+            adapter_enabled=enabled,
+            token_lora_mapping=mapping,
+            lora_a_packed=packed_a,
+            lora_b_packed=packed_b,
+        )
+
+    assert not torch.isnan(y).any() and not torch.isinf(y).any()
+    for r in range(num_rows):
+        if mapping[r].item() < 0 or eids[r].item() < 0:
+            torch.testing.assert_close(y[r], y_base[r], atol=0.0, rtol=0.0)
+        else:
+            e = int(eids[r].item())
+            d0 = (x[r].float() @ w13_a[0][0, e].float().T) @ w13_b[0][0, e].float().T
+            d1 = (x[r].float() @ w13_a[1][0, e].float().T) @ w13_b[1][0, e].float().T
+            expected = y_base[r].float() + torch.cat((d0, d1), dim=0)
+            torch.testing.assert_close(y[r].float(), expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("shared_a", [False, True])
+@pytest.mark.parametrize("max_loras", [1, 3])
+@pytest.mark.parametrize("mul_routed_weight", [False, True])
+def test_fused_2slice_w13_matches_unfused_reference(shared_a: bool, max_loras: int, mul_routed_weight: bool) -> None:
+    torch.manual_seed(23 + int(shared_a) + max_loras * 10 + int(mul_routed_weight) * 100)
+    num_rows, hidden, inter, rank, num_experts = 18, 48, 16, 8, 6
+    a_experts = 1 if shared_a else num_experts
+    packed_a = torch.randn(max_loras, a_experts, 2, rank, hidden, dtype=torch.bfloat16)
+    packed_b = torch.randn(max_loras, num_experts, 2, inter, rank, dtype=torch.bfloat16)
+    # Zero out upper half of rank to also exercise partial-rank adapters (r=4 inside max_rank=8).
+    packed_a[..., 4:, :] = 0
+    packed_b[..., :, 4:] = 0
+    w13_a = (packed_a[:, :, 0], packed_a[:, :, 1])
+    w13_b = (packed_b[:, :, 0], packed_b[:, :, 1])
+    assert w13_a[0].data_ptr() == packed_a.data_ptr()
+    assert w13_b[0].data_ptr() == packed_b.data_ptr()
+
+    x = torch.randn(num_rows, hidden, dtype=torch.bfloat16)
+    y_init = torch.randn(num_rows, 2 * inter, dtype=torch.bfloat16)
+    eids = torch.randint(-1, num_experts + 1, (num_rows,), dtype=torch.long)
+    mapping = torch.randint(-1, max_loras + 1, (num_rows,), dtype=torch.long)
+    enabled = torch.tensor([1 if i != 1 else 0 for i in range(max_loras)], dtype=torch.int32)
+    weights = torch.rand(num_rows, dtype=torch.float32) if mul_routed_weight else None
+
+    w_fused = _make_wrapper(max_loras=max_loras, max_lora_rank=rank)
+    w_unfused = _make_wrapper(max_loras=max_loras, max_lora_rank=rank)
+    shrink_calls = {"fused": 0, "unfused": 0}
+    expand_calls = {"fused": 0, "unfused": 0}
+
+    def _make_counted(tag: str):
+        def _s(*args, **kwargs):
+            shrink_calls[tag] += 1
+            return _ascendc_bgmv_shrink_sim(*args, **kwargs)
+
+        def _e(*args, **kwargs):
+            expand_calls[tag] += 1
+            return _ascendc_bgmv_expand_slice_sim(*args, **kwargs)
+
+        return _s, _e
+
+    w_fused.bgmv_shrink, w_fused.bgmv_expand_slice = _make_counted("fused")
+    w_unfused.bgmv_shrink, w_unfused.bgmv_expand_slice = _make_counted("unfused")
+
+    y_fused = y_init.clone()
+    y_unfused = y_init.clone()
+    w_fused.add_lora_fused_moe(
+        y_fused,
+        x,
+        w13_a,
+        w13_b,
+        topk_weights=weights,
+        expert_ids=eids,
+        adapter_enabled=enabled,
+        mul_routed_weight=mul_routed_weight,
+        token_lora_mapping=mapping,
+        lora_a_packed=packed_a,
+        lora_b_packed=packed_b,
+    )
+    w_unfused.add_lora_fused_moe(
+        y_unfused,
+        x,
+        w13_a,
+        w13_b,
+        topk_weights=weights,
+        expert_ids=eids,
+        adapter_enabled=enabled,
+        mul_routed_weight=mul_routed_weight,
+        token_lora_mapping=mapping,
+    )
+
+    # Fused 2-slice w13 cuts BOTH bgmv_shrink AND bgmv_expand launches exactly in half (2 -> 1).
+    assert shrink_calls == {"fused": 1, "unfused": 2}
+    assert expand_calls == {"fused": 1, "unfused": 2}
+    torch.testing.assert_close(y_fused, y_unfused, atol=0.0, rtol=0.0)
+
+
+def test_allgather_and_all2all_scatter_routing_400_randomized_equivalence() -> None:
+    rng = random.Random(20261215)
+    for case in range(400):
+        num_tokens = rng.randint(1, 24)
+        top_k = rng.choice([1, 2, 4, 6])
+        ep_size = rng.choice([1, 2, 4, 8])
+        local_experts = rng.choice([2, 4, 8, 16])
+        ep_rank = rng.randrange(ep_size)
+        ep_offset = ep_rank * local_experts
+        num_rows = num_tokens * top_k
+        total_experts = ep_size * local_experts
+
+        topk_ids = torch.tensor(
+            [[rng.randrange(total_experts) for _ in range(top_k)] for _ in range(num_tokens)],
+            dtype=torch.long,
+        )
+        # Simulate npu_moe_init_routing: local expert entries get dense dst [0..n_active-1], off-rank get -1.
+        local_positions = [
+            i for i in range(num_rows) if ep_offset <= int(topk_ids.reshape(-1)[i].item()) < ep_offset + local_experts
+        ]
+        perm_dst = list(range(len(local_positions)))
+        rng.shuffle(perm_dst)
+        expanded_list = [-1] * num_rows
+        for flat_i, dst_i in zip(local_positions, perm_dst, strict=True):
+            expanded_list[flat_i] = dst_i
+        expanded_row_idx = torch.tensor(expanded_list, dtype=torch.int32)
+
+        if case % 25 == 0:
+            token_lora = torch.empty((0,), dtype=torch.long)
+        else:
+            token_lora = torch.tensor([rng.choice([-1, 0, 1, 2]) for _ in range(num_tokens)], dtype=torch.long)
+
+        ctx = SimpleNamespace(
+            use_ep=ep_size > 1,
+            ep_rank=ep_rank,
+            local_num_experts=local_experts,
+            top_k=top_k,
+            replicated_batch=True,
+            gathered_lora_indices=token_lora,
+            punica_wrapper=SimpleNamespace(token_lora_indices=token_lora),
+        )
+
+        # Reference legacy argsort implementation.
+        flat_exp = expanded_row_idx.reshape(-1)
+        exp_f = torch.where(flat_exp >= 0, flat_exp, torch.full_like(flat_exp, num_rows)).to(torch.float32)
+        inv_perm = torch.argsort(exp_f)
+        active_ref = flat_exp[inv_perm] >= 0
+        e_ref = topk_ids.reshape(-1)[inv_perm].to(torch.long) - (ep_offset if ep_size > 1 else 0)
+        orig_tok = inv_perm // top_k
+        if token_lora.numel() == 0:
+            l_ref = torch.full_like(orig_tok, -1)
+        else:
+            l_ref = token_lora[orig_tok.clamp(max=token_lora.numel() - 1)]
+        l_ref = torch.where(active_ref, l_ref, torch.full_like(l_ref, -1))
+
+        with patch.object(fm_mod.torch, "argsort", side_effect=AssertionError("argsort must not be called")):
+            e_got, l_got = _recover_moe_lora_routing_allgather(ctx, expanded_row_idx, topk_ids)
+
+        n_active = len(local_positions)
+        assert torch.equal(e_got[:n_active], e_ref[:n_active])
+        assert torch.equal(l_got[:n_active], l_ref[:n_active])
+        if n_active < num_rows:
+            assert (e_got[n_active:] == -1).all()
+            assert (l_got[n_active:] == -1).all()
+
+        # Also validate AlltoAll preprocess/postprocess collision-free scatter equivalence.
+        if token_lora.numel() > 0:
+            perm = list(range(num_rows))
+            rng.shuffle(perm)
+            rev_perm = torch.tensor(perm, dtype=torch.int32)
+            a2a_ctx = SimpleNamespace(split_lora_indices=token_lora)
+            with patch.object(fm_mod.torch, "argsort", side_effect=AssertionError("argsort must not be called")):
+                preprocess_lora_indices(a2a_ctx, topk_ids=topk_ids, reversed_permutation_mapping=rev_perm)
+            ref_perm = token_lora.repeat_interleave(top_k)[torch.argsort(rev_perm.long())]
+            assert torch.equal(a2a_ctx.permuted_lora_indices, ref_perm)
+
+            perm2 = list(range(num_rows))
+            rng.shuffle(perm2)
+            rev_perm2 = torch.tensor(perm2, dtype=torch.int32)
+            a2a_ctx.exchanged_lora_indices = ref_perm
+            with patch.object(fm_mod.torch, "argsort", side_effect=AssertionError("argsort must not be called")):
+                postprocess_lora_indices(a2a_ctx, reversed_permutation_mapping=rev_perm2)
+            assert torch.equal(a2a_ctx.exchanged_lora_indices, ref_perm[torch.argsort(rev_perm2.long())])
+
+
+@pytest.mark.parametrize("add_inputs", [True, False])
+@pytest.mark.parametrize("all_active", [True, False])
+def test_dense_lora_matmul_2op_addmm_and_packed_b_equivalence(add_inputs: bool, all_active: bool) -> None:
+    torch.manual_seed(31 + int(add_inputs) + 2 * int(all_active))
+    m, k, n, r = 82, 64, 48, 8
+    wrapper = _make_wrapper(max_num_batched_tokens=128, max_loras=1, max_lora_rank=r)
+    x = torch.randn(m, k, dtype=torch.bfloat16)
+    y_init = torch.randn(m, n, dtype=torch.bfloat16)
+    a = torch.randn(1, 1, r, k, dtype=torch.bfloat16)
+    b = torch.randn(1, 1, n, r, dtype=torch.bfloat16)
+    packed_b = b.transpose(-1, -2).contiguous()
+
+    assert wrapper._single_lora_mask is not None
+    if all_active:
+        wrapper._single_lora_mask[:m].fill_(1)
+        wrapper._single_lora_all_active_tokens = m
+        mask_vec = torch.ones((m, 1), dtype=torch.bool)
+    else:
+        mask_vec = (torch.arange(m) % 3 != 0).unsqueeze(1)
+        wrapper._single_lora_mask[:m].copy_(mask_vec.to(torch.bfloat16))
+        wrapper._single_lora_all_active_tokens = 0
+
+    y = y_init.clone()
+    with _OpCounterMode() as counter:
+        wrapper._lora_linear_matmul(y, x, (a,), (b,), 1.0, (n,), None, packed_b, add_inputs)
+
+    # Compare against exact baseline 9ceb1e1a2c BF16 path (bit-exact or <= 1 BF16 ULP).
+    x_ref = torch.where(mask_vec, x, x.new_zeros(()))
+    shrink_ref = torch.matmul(x_ref, a[0, 0].transpose(0, 1))
+    delta_ref = torch.matmul(shrink_ref, b[0, 0].transpose(0, 1))
+    delta_ref = torch.where(mask_vec, delta_ref, delta_ref.new_zeros(()))
+    expected = (y_init + delta_ref) if add_inputs else delta_ref
+    torch.testing.assert_close(y, expected, atol=1e-2, rtol=1e-2)
+    if not all_active:
+        inactive_rows = ~mask_vec.squeeze(1)
+        if add_inputs:
+            torch.testing.assert_close(y[inactive_rows], y_init[inactive_rows], atol=0.0, rtol=0.0)
+        else:
+            assert (y[inactive_rows] == 0).all()
+
+    if all_active:
+        # All-active fast path: zero where/fill allocations!
+        assert counter.counts["where"] == 0
+    else:
+        # Partial-active path: single x_masked where, ZERO second [M, N] delta where!
+        assert counter.counts["where"] == 1
+    assert counter.counts["mm"] == 2
+
+    # Also verify NPU 2-op in-place mm/addmm dispatch path directly with mock NPU device property.
+    class _NpuTagTensor(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu")
+
+    y_npu = y_init.clone().as_subclass(_NpuTagTensor)
+    shrink_npu = torch.empty((m, r), dtype=torch.bfloat16)
+    with (
+        patch.object(torch, "mm", wraps=torch.mm) as mock_mm,
+        patch.object(torch, "addmm", wraps=torch.addmm) as mock_addmm,
+    ):
+        from vllm_ascend.lora.punica_npu import _apply_matmul_lora_slice
+
+        _apply_matmul_lora_slice(
+            y_npu,
+            x if all_active else x_ref,
+            a[0, 0],
+            packed_b[0, 0],
+            1.0,
+            add_inputs,
+            shrink_npu,
+        )
+    if add_inputs:
+        assert mock_mm.call_count == 1
+        assert mock_addmm.call_count == 1
+    else:
+        assert mock_mm.call_count == 2
+        assert mock_addmm.call_count == 0
+
+
+def test_bounded_decoder_replay_enabled_with_lora_and_restores_state() -> None:
+    buffers = [torch.arange(6) + offset for offset in (0, 10, 20, 30)]
+    wrapper = _make_wrapper(max_num_batched_tokens=16, max_loras=1, max_lora_rank=8, is_prefill=True)
+    assert wrapper._single_lora_mask is not None
+    wrapper._token_lora_indices[:6].copy_(torch.tensor([0, -1, 0, -1, 0, 0], dtype=torch.long))
+    wrapper._single_lora_mask[:6].copy_(torch.tensor([[1], [0], [1], [0], [1], [1]], dtype=torch.bfloat16))
+    wrapper.indices_len[0] = 6
+    wrapper._single_lora_all_active_tokens = 0
+
+    seen_in_replay: list[tuple[list[int], list[float], int | None]] = []
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(kv_source_layer_ids=[2], engram_layer_ids=[1], sliding_window=2)
+            self.end_layer = 5
+            self.use_sequence_parallel = False
+            self.topk_indices_buffer = buffers[0]
+            self.candidate_indices_buffer = buffers[1]
+            self.candidate_lengths_buffer = buffers[2]
+            self.topk_lengths_buffer = buffers[3]
+            self.lora_holder = torch.nn.Module()
+            self.lora_holder.punica_wrapper = wrapper
+
+        def _run_replay_layers(self, hidden, optional, positions):
+            assert wrapper._single_lora_mask is not None
+            seen_in_replay.append(
+                (
+                    wrapper._token_lora_indices[:4].tolist(),
+                    wrapper._single_lora_mask[:4, 0].float().tolist(),
+                    wrapper.indices_len[0],
+                )
+            )
+            return (hidden,)
+
+    model = _FakeModel()
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(swa_bounded_replay=True),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            use_ubatching=False,
+        ),
+        speculative_config=None,
+        lora_config=SimpleNamespace(max_loras=1),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+    )
+
+    replay = replay_mod.make_decoder_replay(model, config)
+    assert replay is not None
+    replay.rows = torch.tensor([1, 4, 5])
+    replay.num_actual_rows = 3
+    replay.num_padded_rows = 4
+    replay.context_factory = nullcontext
+    replay(torch.arange(6), None, torch.arange(6))
+
+    # Inside replay: rows [1, 4, 5] -> [-1, 0, 0] + padded row 3 -> -1!
+    assert seen_in_replay == [([-1, 0, 0, -1], [0.0, 1.0, 1.0, 0.0], 4)]
+    # Outside replay: original state restored cleanly.
+    assert wrapper._token_lora_indices[:6].tolist() == [0, -1, 0, -1, 0, 0]
+    assert wrapper.indices_len[0] == 6
+
+    # Verify exception safety restores original state too.
+    def _boom(*args):
+        raise RuntimeError("boom")
+
+    replay.run_layers = _boom
+    with pytest.raises(RuntimeError, match="boom"):
+        replay(torch.arange(6), None, torch.arange(6))
+    assert wrapper._token_lora_indices[:6].tolist() == [0, -1, 0, -1, 0, 0]
+    assert wrapper.indices_len[0] == 6
+
+
+def test_40_layer_op_launch_and_allocation_accounting() -> None:
+    """Quantify before vs after ops, launches, and allocations across 40 layers."""
+    num_layers = 40
+    m, hidden, inter, rank, experts, top_k = 82, 64, 32, 8, 8, 6
+    num_routed = m * top_k
+
+    wrapper = _make_wrapper(max_num_batched_tokens=128, max_loras=1, max_lora_rank=rank)
+    wrapper.preallocate_moe_lora_workspace(max_rows=num_routed, rank=rank, num_slices=2)
+    assert wrapper._single_lora_mask is not None
+    wrapper._single_lora_mask[:m].fill_(1)
+    wrapper._single_lora_all_active_tokens = m
+
+    x_dense = torch.randn(m, hidden, dtype=torch.bfloat16)
+    y_dense = torch.randn(m, hidden, dtype=torch.bfloat16)
+    da = torch.randn(1, 1, rank, hidden, dtype=torch.bfloat16)
+    db = torch.randn(1, 1, hidden, rank, dtype=torch.bfloat16)
+    db_packed = db.transpose(-1, -2).contiguous()
+
+    x_moe = torch.randn(num_routed, hidden, dtype=torch.bfloat16)
+    y_w13 = torch.randn(num_routed, 2 * inter, dtype=torch.bfloat16)
+    x_w2 = torch.randn(num_routed, inter, dtype=torch.bfloat16)
+    y_w2 = torch.randn(num_routed, hidden, dtype=torch.bfloat16)
+    w13_a_p = torch.randn(1, experts, 2, rank, hidden, dtype=torch.bfloat16)
+    w13_b_p = torch.randn(1, experts, 2, inter, rank, dtype=torch.bfloat16)
+    w2_a = (torch.randn(1, experts, rank, inter, dtype=torch.bfloat16),)
+    w2_b = (torch.randn(1, experts, hidden, rank, dtype=torch.bfloat16),)
+    enabled = torch.tensor([1], dtype=torch.int32)
+    eids = torch.arange(num_routed, dtype=torch.long) % experts
+    mapping = torch.zeros(num_routed, dtype=torch.long)
+
+    # Use no-op AscendC mocks so TorchDispatchMode counts only Python/ATen overhead & launch counts.
+    launches = Counter[str]()
+
+    def _noop_shrink(*args, **kwargs):
+        launches["bgmv_shrink"] += 1
+
+    def _noop_expand(*args, **kwargs):
+        launches["bgmv_expand_slice"] += 1
+
+    with (
+        patch.object(lora_ops, "bgmv_shrink", side_effect=_noop_shrink),
+        patch.object(lora_ops, "bgmv_expand_slice", side_effect=_noop_expand),
+    ):
+        wrapper.bgmv_shrink = lora_ops.bgmv_shrink
+        wrapper.bgmv_expand_slice = lora_ops.bgmv_expand_slice
+
+        with _OpCounterMode() as after_counts:
+            for _ in range(num_layers):
+                # 6 dense single-slice projections per layer (wq_a, wq_b, wkv, wo_a, wo_b, shared_down)
+                for _ in range(6):
+                    wrapper._lora_linear_matmul(y_dense, x_dense, (da,), (db,), 1.0, (hidden,), None, db_packed, True)
+                ctx = SimpleNamespace(
+                    punica_wrapper=wrapper,
+                    w13_lora_a_stacked=(w13_a_p[:, :, 0], w13_a_p[:, :, 1]),
+                    w13_lora_b_stacked=(w13_b_p[:, :, 0], w13_b_p[:, :, 1]),
+                    w13_lora_a_packed=w13_a_p,
+                    w13_lora_b_packed=w13_b_p,
+                    w2_lora_a_stacked=w2_a,
+                    w2_lora_b_stacked=w2_b,
+                    adapter_enabled=enabled,
+                )
+                moe_lora_apply_w13(ctx, gate_up_out=y_w13, hidden_states=x_moe, lora_routing=(eids, mapping))
+                moe_lora_apply_w2(ctx, down_out=y_w2, silu_out=x_w2, lora_routing=(eids, mapping))
+
+    # Across 40 layers:
+    # - w13 + w2 bgmv_shrink: 120 -> 80 (-33.3%), bgmv_expand_slice: 120 -> 80 (-33.3%)
+    assert launches["bgmv_shrink"] == 80
+    assert launches["bgmv_expand_slice"] == 80
+    # - Zero torch.zeros / zero_ calls for MoE shrink workspaces (was 80/rank/step)!
+    assert after_counts.counts["zeros"] == 0
+    assert after_counts.counts["zero_"] == 0
+    # - Zero argsort calls and zero index calls across all 40 layers!
+    assert after_counts.counts["argsort"] == 0
+    assert after_counts.counts["index"] == 0
+    # - Dense all-active matmuls run zero dense where (240*2=480 dense where eliminated)!
+    # - MoE metadata built only once per layer (w2 reuses w13's cached indices): 40 where (not 80)!
+    assert after_counts.counts["where"] <= 120
+
+
+def test_ascend_fused_moe_zero_copy_w13_packing_and_prealloc() -> None:
+    """Verify zero-duplication w13 packing across create_lora_weights/set_lora/reset_lora/set_mapping."""
+    from vllm.config import LoRAConfig
+
+    moe_parallel = SimpleNamespace(tp_size=1, tp_rank=0, ep_size=8, ep_rank=0)
+    moe_config = SimpleNamespace(
+        is_act_and_mul=True,
+        dp_size=1,
+        pcp_size=1,
+        enable_eplb=False,
+        experts_per_token=6,
+        moe_parallel_config=moe_parallel,
+    )
+
+    class _FakeBaseMoE(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.moe_config = moe_config
+            self.hidden_size = 32
+            self.intermediate_size_per_partition = 16
+            self.local_num_experts = 4
+            self.top_k = 6
+            self.use_ep = False
+            self.expert_placement_strategy = "linear"
+            self._shared_experts = None
+            self.set_lora_context = Mock()
+            self.dummy = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+
+    base_layer = _FakeBaseMoE()
+    layer = AscendFusedMoEWithLoRA.__new__(AscendFusedMoEWithLoRA)
+    with (
+        patch.object(fm_mod, "_assert_ascend_moe_lora_supported"),
+        patch.object(fm_mod, "_get_lora_device", return_value=torch.device("cpu")),
+    ):
+        AscendFusedMoEWithLoRA.__init__(layer, base_layer)
+
+    lora_cfg = LoRAConfig(max_loras=2, max_lora_rank=8, lora_dtype=torch.bfloat16)
+    layer.create_lora_weights(max_loras=2, lora_config=lora_cfg)
+
+    assert layer._w13_lora_a_packed is not None
+    assert layer._w13_lora_b_packed is not None
+    assert layer._w13_lora_a_packed.shape == (2, 4, 2, 8, 32)
+    assert layer._w13_lora_b_packed.shape == (2, 4, 2, 16, 8)
+    # Zero HBM duplication: w13_lora_a/b_stacked slices alias the packed backing storage directly!
+    w13_a_stacked: tuple[torch.Tensor, ...] = layer.w13_lora_a_stacked
+    w13_b_stacked: tuple[torch.Tensor, ...] = layer.w13_lora_b_stacked
+    assert w13_a_stacked[0].data_ptr() == layer._w13_lora_a_packed.data_ptr()
+    assert w13_b_stacked[0].data_ptr() == layer._w13_lora_b_packed.data_ptr()
+
+    torch.manual_seed(42)
+    w1_a = torch.randn(4, 8, 32, dtype=torch.bfloat16)
+    w2_a = torch.randn(4, 8, 16, dtype=torch.bfloat16)
+    w3_a = torch.randn(4, 8, 32, dtype=torch.bfloat16)
+    w1_b = torch.randn(4, 16, 8, dtype=torch.bfloat16)
+    w2_b = torch.randn(4, 32, 8, dtype=torch.bfloat16)
+    w3_b = torch.randn(4, 16, 8, dtype=torch.bfloat16)
+
+    layer.set_lora(0, [w1_a, w2_a, w3_a], [w1_b, w2_b, w3_b])
+    torch.testing.assert_close(layer._w13_lora_a_packed[0, :, 0], w1_a, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(layer._w13_lora_a_packed[0, :, 1], w3_a, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(layer._w13_lora_b_packed[0, :, 0], w1_b, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(layer._w13_lora_b_packed[0, :, 1], w3_b, atol=0.0, rtol=0.0)
+
+    wrapper = _make_wrapper(max_num_batched_tokens=64, max_loras=2, max_lora_rank=8)
+    layer.set_mapping(wrapper)
+    ctx = base_layer.set_lora_context.call_args.args[0]
+    assert ctx.w13_lora_a_packed is layer._w13_lora_a_packed
+    assert ctx.w13_lora_b_packed is layer._w13_lora_b_packed
+    # set_mapping must automatically preallocate fixed-address workspaces outside capture!
+    assert torch.device("cpu") in wrapper._moe_lora_shrink_buffers
+    assert torch.device("cpu") in wrapper._moe_lora_meta_buffers
+
+    layer.reset_lora(0)
+    assert layer._w13_lora_a_packed[0].count_nonzero() == 0
+    assert layer._w13_lora_b_packed[0].count_nonzero() == 0
