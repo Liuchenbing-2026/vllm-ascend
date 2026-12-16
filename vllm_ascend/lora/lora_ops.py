@@ -509,7 +509,7 @@ def _try_lora_linear_triton(
     output_size = y.size(1)
     if slice_rank not in _LORA_TRITON_RANKS or a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
         return False
-    if output_size >= 8192 and token_count > (32 if slice_rank <= 16 else 64):
+    if output_size >= 8192 and token_count > 64:
         return False
     if output_size >= 5120 and slice_rank >= 16 and token_count > 64:
         return False

@@ -185,6 +185,8 @@ def slice_local_lora_indices(
     missing = total_tokens - sliced.numel()
     if missing > 0:
         sliced = torch.nn.functional.pad(sliced, (0, missing), value=-1)
+    if sliced.dtype == torch.long and sliced.device == target_device:
+        return sliced
     return sliced.to(dtype=torch.long, device=target_device)
 
 
@@ -388,6 +390,8 @@ def _try_fused_allgather_moe_lora_indices(
     topk_flat: torch.Tensor,
     token_lora_indices: torch.Tensor,
     ep_offset: int,
+    *,
+    need_raw_routing: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fuse AllGather scatter + MoE combined/shared/2x-expand indices into 1 Triton launch on NPU."""
     if not (HAS_TRITON and flat_expanded.device.type == "npu"):
@@ -412,8 +416,15 @@ def _try_fused_allgather_moe_lora_indices(
     num_rows = flat_expanded.numel()
     w2_a = getattr(lora_context, "w2_lora_a_stacked", ()) or ()
     w2_b = getattr(lora_context, "w2_lora_b_stacked", ()) or ()
-    all_weights = (*w13_a, *w13_b, *w2_a, *w2_b)
+    w13_weights = (*w13_a, *w13_b)
+    w2_weights = (*w2_a, *w2_b)
+    all_weights = (*w13_weights, *w2_weights)
     num_experts = max(w.shape[1] for w in all_weights)
+    w13_experts = max(w.shape[1] for w in w13_weights)
+    w2_experts = max(w.shape[1] for w in w2_weights) if w2_weights else num_experts
+    # When w13 and w2 share num_experts, both consume precomputed_moe_lora_indices
+    # directly and never read raw expert_out/lora_out, saving 2xN fill+scatter GM traffic.
+    write_expert_lora = need_raw_routing or w13_experts != num_experts or w2_experts != num_experts
     write_shared = num_experts > 1 and any(w.shape[1] == 1 for w in all_weights)
     write_expand_2x = (
         len(w13_a) == 2
@@ -422,13 +433,20 @@ def _try_fused_allgather_moe_lora_indices(
     )
     expand_2x_shared = write_expand_2x and w13_b[0].shape[1] == 1
 
-    slots_needed = 3 + int(write_shared) + (2 if write_expand_2x else 0)
+    slots_needed = (2 if write_expert_lora else 0) + 1 + int(write_shared) + (2 if write_expand_2x else 0)
     meta_buf = punica_wrapper._get_moe_lora_meta_buffer(num_rows * slots_needed, flat_expanded.device)
     meta_buf.fill_(-1)
-    expert_out = meta_buf[:num_rows]
-    lora_out = meta_buf[num_rows : 2 * num_rows]
-    per_expert_out = meta_buf[2 * num_rows : 3 * num_rows]
-    cursor = 3 * num_rows
+    cursor = 0
+    if write_expert_lora:
+        expert_out = meta_buf[cursor : cursor + num_rows]
+        cursor += num_rows
+        lora_out = meta_buf[cursor : cursor + num_rows]
+        cursor += num_rows
+    per_expert_out = meta_buf[cursor : cursor + num_rows]
+    cursor += num_rows
+    if not write_expert_lora:
+        expert_out = per_expert_out
+        lora_out = per_expert_out
     if write_shared:
         shared_out: torch.Tensor | None = meta_buf[cursor : cursor + num_rows]
         shared_arg = shared_out
@@ -443,6 +461,18 @@ def _try_fused_allgather_moe_lora_indices(
         expand_2x_out = None
         expand_2x_arg = per_expert_out
 
+    top_k = int(lora_context.top_k)
+    num_tokens = (num_rows + top_k - 1) // top_k
+    is_capturing = punica_wrapper._is_capturing() if hasattr(punica_wrapper, "_is_capturing") else False
+    all_slot0_active = (
+        not is_capturing
+        and not getattr(punica_wrapper, "no_lora", False)
+        and getattr(lora_context, "replicated_batch", True)
+        and adapter_enabled.numel() == 1
+        and getattr(punica_wrapper, "_single_lora_all_active_tokens", 0) >= num_tokens
+        and token_lora_indices.numel() >= num_tokens
+    )
+
     torch.ops.vllm.build_allgather_moe_lora_indices(
         flat_expanded,
         topk_flat,
@@ -453,18 +483,26 @@ def _try_fused_allgather_moe_lora_indices(
         per_expert_out,
         shared_arg,
         expand_2x_arg,
-        int(lora_context.top_k),
+        top_k,
         ep_offset,
         num_experts,
         write_shared,
         write_expand_2x,
         expand_2x_shared,
+        write_expert_lora,
+        all_slot0_active,
     )
     lora_context.precomputed_moe_lora_indices = (per_expert_out, shared_out, expand_2x_out, num_experts)
     return expert_out, lora_out
 
 
-def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids):
+def _recover_moe_lora_routing_allgather(
+    lora_context,
+    expanded_row_idx,
+    topk_ids,
+    *,
+    need_raw_routing: bool = False,
+):
     """Recover per-permuted-row (expert_id, lora_slot) for AllGather dispatched rows.
 
     Uses a single-launch fused Triton scatter+index kernel on NPU when full LoRA
@@ -485,9 +523,11 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
         else 0
     )
     gathered = getattr(lora_context, "gathered_lora_indices", None)
-    token_lora_indices = (
-        gathered.reshape(-1).to(torch.long) if gathered is not None else lora_context.punica_wrapper.token_lora_indices
-    )
+    if gathered is not None:
+        flat_gathered = gathered.reshape(-1)
+        token_lora_indices = flat_gathered if flat_gathered.dtype == torch.long else flat_gathered.to(torch.long)
+    else:
+        token_lora_indices = lora_context.punica_wrapper.token_lora_indices
     topk_flat = topk_ids.reshape(-1)
 
     fused = _try_fused_allgather_moe_lora_indices(
@@ -496,6 +536,7 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
         topk_flat,
         token_lora_indices,
         ep_offset,
+        need_raw_routing=need_raw_routing,
     )
     if fused is not None:
         return fused
@@ -579,6 +620,11 @@ def moe_lora_apply_w13(lora_context, *, gate_up_out, hidden_states, lora_routing
     if isinstance(w13_a_packed, torch.Tensor) and isinstance(w13_b_packed, torch.Tensor):
         extra_kwargs["lora_a_packed"] = w13_a_packed
         extra_kwargs["lora_b_packed"] = w13_b_packed
+    w13_a_flat = getattr(lora_context, "w13_lora_a_flat", None)
+    w13_b_flat = getattr(lora_context, "w13_lora_b_flat", None)
+    if isinstance(w13_a_flat, tuple) and isinstance(w13_b_flat, tuple):
+        extra_kwargs["lora_a_flat"] = w13_a_flat
+        extra_kwargs["lora_b_flat"] = w13_b_flat
     precomputed = getattr(lora_context, "precomputed_moe_lora_indices", None)
     if precomputed is not None:
         extra_kwargs["precomputed_indices"] = precomputed
@@ -610,7 +656,12 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
         if expert_per_row.numel() == 0:
             return
         precomputed = getattr(lora_context, "precomputed_moe_lora_indices", None)
-        extra_kwargs = {"precomputed_indices": precomputed} if precomputed is not None else {}
+        extra_kwargs: dict[str, object] = {"precomputed_indices": precomputed} if precomputed is not None else {}
+        w2_a_flat = getattr(lora_context, "w2_lora_a_flat", None)
+        w2_b_flat = getattr(lora_context, "w2_lora_b_flat", None)
+        if isinstance(w2_a_flat, tuple) and isinstance(w2_b_flat, tuple):
+            extra_kwargs["lora_a_flat"] = w2_a_flat
+            extra_kwargs["lora_b_flat"] = w2_b_flat
         lora_context.punica_wrapper.add_lora_fused_moe(
             y=down_out,
             x=silu_out,
@@ -641,6 +692,10 @@ class AscendMoELoRAContext(MoELoRAContext):
     gathered_lora_indices: torch.Tensor | None = None
     w13_lora_a_packed: torch.Tensor | None = None
     w13_lora_b_packed: torch.Tensor | None = None
+    w13_lora_a_flat: tuple[torch.Tensor, ...] | None = None
+    w13_lora_b_flat: tuple[torch.Tensor, ...] | None = None
+    w2_lora_a_flat: tuple[torch.Tensor, ...] | None = None
+    w2_lora_b_flat: tuple[torch.Tensor, ...] | None = None
     precomputed_moe_lora_indices: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None = None
 
 
@@ -833,6 +888,16 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
 
     def _build_lora_context(self):
         lora_context = super()._build_lora_context()
+
+        def _flat_contiguous(tensors: object, *, single_only: bool = False) -> tuple[torch.Tensor, ...] | None:
+            if not isinstance(tensors, tuple) or not tensors:
+                return None
+            if single_only and len(tensors) != 1:
+                return None
+            if not all(isinstance(t, torch.Tensor) and t.ndim >= 3 and t.is_contiguous() for t in tensors):
+                return None
+            return tuple(t.view(-1, t.shape[-2], t.shape[-1]) for t in tensors)
+
         extra = {
             "use_ep": self.use_ep,
             "ep_rank": self.moe_config.moe_parallel_config.ep_rank,
@@ -841,6 +906,10 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
             "replicated_batch": self.moe_config.dp_size == 1,
             "w13_lora_a_packed": getattr(self, "_w13_lora_a_packed", None),
             "w13_lora_b_packed": getattr(self, "_w13_lora_b_packed", None),
+            "w13_lora_a_flat": _flat_contiguous(lora_context.w13_lora_a_stacked, single_only=True),
+            "w13_lora_b_flat": _flat_contiguous(lora_context.w13_lora_b_stacked, single_only=True),
+            "w2_lora_a_flat": _flat_contiguous(lora_context.w2_lora_a_stacked),
+            "w2_lora_b_flat": _flat_contiguous(lora_context.w2_lora_b_stacked),
         }
         # Keep the LoRA weight tensors and Punica wrapper shared with the upstream
         # context. dataclasses.asdict() would deep-copy them.

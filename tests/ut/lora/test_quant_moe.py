@@ -392,11 +392,16 @@ def test_apply_moe_activation_dispatches_known_kernels() -> None:
     tanh_out = _apply_moe_activation(torch.ones(2, 4), MoEActivation.GELU_TANH, 0.0, 1.0, 0.0)
     assert tanh_out.shape == (2, 2)
 
-    clamped = torch.tensor([[10.0, 10.0, -10.0, 10.0]])
+    clamped_non_contig = torch.tensor([[10.0, 0.0, 10.0, 0.0, -10.0, 0.0, 10.0, 0.0]])[:, ::2]
+    assert not clamped_non_contig.is_contiguous()
     with patch(f"{QUANT_MOE}.torch_npu.npu_swiglu", side_effect=lambda x: x, create=True) as swiglu:
-        out = _apply_moe_activation(clamped, "silu", 2.0, 1.0, 0.0)
+        out = _apply_moe_activation(clamped_non_contig, "silu", 2.0, 1.0, 0.0)
     swiglu.assert_called_once()
     torch.testing.assert_close(out, torch.tensor([[2.0, 2.0, -2.0, 2.0]]))
+    clamped = torch.tensor([[10.0, 10.0, -10.0, 10.0]])
+    with patch(f"{QUANT_MOE}.torch_npu.npu_clipped_swiglu", return_value="clipped", create=True) as clipped_silu:
+        assert _apply_moe_activation(clamped, "silu", 2.0, 1.0, 0.0) == "clipped"
+    clipped_silu.assert_called_once()
 
 
 def test_mc2_comm_type_is_unsupported() -> None:
