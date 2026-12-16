@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""MTP must load a local embedding when the target's PP stage has none."""
+"""MTP shares the target embedding under PP unless the checkpoint ships its own."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -14,6 +14,8 @@ from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 from vllm_ascend.models.glm5next import mtp as mtp_module
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.spec_decode import target_embed_utils
+from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
 
 def _draft_pp_context(pp_size):
@@ -48,23 +50,46 @@ def _mtp_weight():
 def test_loads_checkpoint_embedding_on_last_pp_stage(mtp, prefix):
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
     loaded = mtp.load_weights([(prefix + "embed_tokens.weight", embedding), _mtp_weight()])
-    assert "model.embed_tokens.weight" in loaded
-    assert mtp.has_own_embed_tokens
-    torch.testing.assert_close(mtp.model.embed_tokens.weight, embedding)
-    local_embedding = mtp.model.embed_tokens
-    target = SimpleNamespace(embed_tokens=PPMissingLayer())
+    assert "model.embed_tokens.weight" not in loaded
+    assert not mtp.has_own_embed_tokens
+    assert mtp.model.embed_tokens is None
+    assert "model.embed_tokens.weight" not in dict(mtp.named_parameters())
+    target_embed = nn.Embedding.from_pretrained(embedding)
+    target = SimpleNamespace(embed_tokens=target_embed)
     with _draft_pp_context(2):
         eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
-    assert mtp.model.embed_tokens is local_embedding
+    assert mtp.model.embed_tokens is target_embed
+    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    spec.model = mtp
+    spec.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=False)),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+    )
+    spec._target_pp_group = SimpleNamespace(world_size=2, is_last_rank=True, is_first_rank=False)
+    with patch.object(target_embed_utils, "in_single_pp_stage", return_value=True):
+        spec.free_unused_weights(SimpleNamespace(model=target, lm_head=nn.Linear(4, 8, bias=False)))
+    assert target.embed_tokens is target_embed
+    assert mtp.model.embed_tokens is target_embed
 
 
 def test_no_pp_reuses_equal_target_embedding(mtp):
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
-    mtp.load_weights([("model.embed_tokens.weight", embedding), _mtp_weight()])
-    target = SimpleNamespace(embed_tokens=nn.Embedding.from_pretrained(embedding))
+    loaded = mtp.load_weights([("model.embed_tokens.weight", embedding), _mtp_weight()])
+    assert loaded == set(dict(mtp.named_parameters()))
+    target_embed = nn.Embedding.from_pretrained(embedding)
+    target = SimpleNamespace(embed_tokens=target_embed)
     with _draft_pp_context(1):
         eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
-    assert mtp.model.embed_tokens is target.embed_tokens
+    assert mtp.model.embed_tokens is target_embed
+    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    spec.model = mtp
+    spec.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=False)),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    spec._target_pp_group = None
+    spec.free_unused_weights(SimpleNamespace(model=target, lm_head=nn.Linear(4, 8, bias=False)))
+    assert target.embed_tokens is target_embed
 
 
 def test_missing_checkpoint_embedding_is_rejected_without_target_copy(mtp):
@@ -86,6 +111,21 @@ def test_mtp_specific_embedding_takes_precedence(mtp, shared_first):
     mtp.load_weights([*weights, _mtp_weight()])
     torch.testing.assert_close(mtp.model.embed_tokens.weight, own[1])
     assert mtp.has_own_embed_tokens
+    # Under PP > 1 last stage, free_unused_weights releases the unused target copy
+    # even while running inside single_pp_stage().
+    target_inner = SimpleNamespace(embed_tokens=nn.Embedding.from_pretrained(shared[1]))
+    target_model = SimpleNamespace(model=target_inner, lm_head=nn.Linear(4, 8, bias=False))
+    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    spec.model = mtp
+    spec.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=False)),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+    )
+    spec._target_pp_group = SimpleNamespace(world_size=2, is_last_rank=True, is_first_rank=False)
+    with patch.object(target_embed_utils, "in_single_pp_stage", return_value=True):
+        spec.free_unused_weights(target_model)
+    assert isinstance(target_inner.embed_tokens, PPMissingLayer)
+    torch.testing.assert_close(mtp.model.embed_tokens.weight, own[1])
 
 
 def test_embedding_does_not_hide_missing_mtp_layer(mtp):
