@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
+from functools import wraps
 from typing import Any
 
 from vllm.logger import logger
@@ -536,10 +537,13 @@ def _patch_scheduler() -> None:
     _orig_sched = Scheduler.schedule
     _orig_update = Scheduler.update_from_output
 
+    @wraps(_orig_init)
     def _sched_init(self, *args, **kwargs) -> None:
         _orig_init(self, *args, **kwargs)
+        if not is_statetier_enabled(self.vllm_config) or not self.cache_config.enable_prefix_caching:
+            return
         self.deferred_statetier_unpins = deque()
-        if self.has_mamba_layers and is_statetier_enabled(self.vllm_config) and self.cache_config.enable_prefix_caching:
+        if self.has_mamba_layers:
             from vllm_ascend.core.statetier_pool import StateTierGDNManager, StateTierPLEManager
 
             self.need_mamba_block_aligned_split = True
@@ -552,8 +556,11 @@ def _patch_scheduler() -> None:
                 if not isinstance(m, (MambaManager, StateTierGDNManager, StateTierPLEManager))
             )
 
+    @wraps(_orig_sched)
     def _sched_schedule(self, *args, **kwargs):
         out = _orig_sched(self, *args, **kwargs)
+        if not hasattr(self, "deferred_statetier_unpins"):
+            return out
         take_fn = getattr(self.kv_cache_manager, "take_statetier_ops", None)
         if take_fn is not None:
             restores, snapshots, pinned = take_fn()
@@ -566,6 +573,7 @@ def _patch_scheduler() -> None:
                 out.statetier_snapshots = snapshots
         return out
 
+    @wraps(_orig_update)
     def _sched_update(self, *args, **kwargs):
         res = _orig_update(self, *args, **kwargs)
         while getattr(self, "deferred_statetier_unpins", None):
