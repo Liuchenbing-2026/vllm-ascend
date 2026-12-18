@@ -151,41 +151,29 @@ def test_qwen4_adapter_declares_r5_ple_compatibility() -> None:
         resolve_qwen4_statetier_backing,
     )
 
-    per_block_owners: Any = (
-        SimpleNamespace(
-            layer_name="l0.compressed_key_cache", role=QSA_COMPRESSED, spec=SimpleNamespace(dtype=torch.bfloat16)
-        ),
-        SimpleNamespace(layer_name="l0.ple", role=PLE, spec=SimpleNamespace(dtype=torch.bfloat16)),
-    )
-    per_block_layout = Qwen4KVCacheLayout(
-        regions=(),
-        owners=per_block_owners,
-        slot_count=2,
-        slot_backing_size=1024,
-        alignment=64,
-        num_blocks=4,
-        private_qsa_regions={},
-        backing_size=2048,
-    )
+    def make_layout(qsa_dtype: torch.dtype) -> Qwen4KVCacheLayout:
+        owners: Any = (
+            SimpleNamespace(
+                layer_name="l0.compressed_key_cache", role=QSA_COMPRESSED, spec=SimpleNamespace(dtype=qsa_dtype)
+            ),
+            SimpleNamespace(layer_name="l0.ple", role=PLE, spec=SimpleNamespace(dtype=torch.bfloat16)),
+        )
+        return Qwen4KVCacheLayout(
+            regions=(),
+            owners=owners,
+            slot_count=2,
+            slot_backing_size=1024,
+            alignment=64,
+            num_blocks=4,
+            private_qsa_regions={},
+            backing_size=2048,
+        )
+
+    per_block_layout = make_layout(torch.bfloat16)
     assert per_block_layout.supports_per_block_r5 is True
     assert per_block_layout.supports_r5_ple_checkpoint is True
 
-    planar_fp8_owners: Any = (
-        SimpleNamespace(
-            layer_name="l0.compressed_key_cache", role=QSA_COMPRESSED, spec=SimpleNamespace(dtype=torch.uint8)
-        ),
-        SimpleNamespace(layer_name="l0.ple", role=PLE, spec=SimpleNamespace(dtype=torch.bfloat16)),
-    )
-    planar_fp8_layout = Qwen4KVCacheLayout(
-        regions=(),
-        owners=planar_fp8_owners,
-        slot_count=2,
-        slot_backing_size=1024,
-        alignment=64,
-        num_blocks=4,
-        private_qsa_regions={},
-        backing_size=2048,
-    )
+    planar_fp8_layout = make_layout(torch.uint8)
     assert planar_fp8_layout.supports_per_block_r5 is False
     assert planar_fp8_layout.supports_r5_ple_checkpoint is False
     dummy_cfg = SimpleNamespace(kv_cache_groups=[], num_blocks=4)

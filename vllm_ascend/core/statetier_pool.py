@@ -30,6 +30,7 @@ from __future__ import annotations
 import heapq
 import math
 import weakref
+from abc import abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -526,19 +527,12 @@ class _StateTierBaseManager(SingleTypeKVCacheManager):
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         return 0
 
+    _owns_running_block: bool
 
-class StateTierGDNManager(_StateTierBaseManager):
-    """Manages 1 exact FP32 running block per active request for one GDN group."""
-
+    @abstractmethod
     def _claim_running_block(self, request_id: str, record_for_zeroing: bool = True) -> list[KVCacheBlock]:
-        req_blocks = self.req_to_blocks[request_id]
-        if req_blocks:
-            return []
-        new_blocks = self.block_pool.get_new_blocks(1)
-        req_blocks.extend(new_blocks)
-        if self._record_new_block_ids and record_for_zeroing:
-            self.new_block_ids.extend(b.block_id for b in new_blocks)
-        return new_blocks
+        """Claim the one running slot or alias the owning group."""
+        ...
 
     def get_num_blocks_to_allocate(
         self,
@@ -553,7 +547,7 @@ class StateTierGDNManager(_StateTierBaseManager):
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
     ) -> int:
-        return 0 if self.req_to_blocks.get(request_id) else 1
+        return int(self._owns_running_block and not self.req_to_blocks.get(request_id))
 
     def allocate_external_computed_blocks(
         self,
@@ -574,8 +568,26 @@ class StateTierGDNManager(_StateTierBaseManager):
         return self._claim_running_block(request_id)
 
 
+class StateTierGDNManager(_StateTierBaseManager):
+    """Manages 1 exact FP32 running block per active request for one GDN group."""
+
+    _owns_running_block = True
+
+    def _claim_running_block(self, request_id: str, record_for_zeroing: bool = True) -> list[KVCacheBlock]:
+        req_blocks = self.req_to_blocks[request_id]
+        if req_blocks:
+            return []
+        new_blocks = self.block_pool.get_new_blocks(1)
+        req_blocks.extend(new_blocks)
+        if self._record_new_block_ids and record_for_zeroing:
+            self.new_block_ids.extend(b.block_id for b in new_blocks)
+        return new_blocks
+
+
 class StateTierPLEManager(_StateTierBaseManager):
     """Zero-block PLE manager that aliases GDN group 0's running ``block_id``."""
+
+    _owns_running_block = False
 
     def __init__(
         self,
@@ -587,22 +599,7 @@ class StateTierPLEManager(_StateTierBaseManager):
         super().__init__(kv_cache_spec_or_group, block_pool, **kwargs)
         self.gdn0_manager = gdn0_manager
 
-    def get_num_blocks_to_allocate(
-        self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
-        retention_interval: int | None = None,
-    ) -> int:
-        return 0
-
-    def _mirror_gdn0_block(self, request_id: str) -> list[KVCacheBlock]:
+    def _claim_running_block(self, request_id: str, record_for_zeroing: bool = True) -> list[KVCacheBlock]:
         req_blocks = self.req_to_blocks[request_id]
         if req_blocks:
             return []
@@ -611,24 +608,6 @@ class StateTierPLEManager(_StateTierBaseManager):
         mirrored = [gdn0_blocks[0]]
         req_blocks.extend(mirrored)
         return mirrored
-
-    def allocate_external_computed_blocks(
-        self,
-        request_id: str,
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        record_for_zeroing: bool = True,
-        num_tokens_main_model: int = 0,
-    ) -> None:
-        self._mirror_gdn0_block(request_id)
-
-    def allocate_new_blocks(
-        self,
-        request_id: str,
-        num_tokens: int,
-        num_tokens_main_model: int,
-    ) -> list[KVCacheBlock]:
-        return self._mirror_gdn0_block(request_id)
 
     def free(self, request_id: str) -> None:
         self.req_to_blocks.pop(request_id, None)

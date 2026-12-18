@@ -41,7 +41,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, PrefixLookupGroup
 
 from vllm_ascend.ascend_config import is_statetier_enabled
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
@@ -200,6 +200,22 @@ class _StateTierCoordinatorMixin:
                 return (idx + 1) * st_bs
         return 0
 
+    def _lookup_kv_group(
+        self, group: PrefixLookupGroup, block_hashes: BlockHashList, max_length: int, num_request_tokens: int
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        manager = self.single_type_managers[group.group_ids[0]]
+        return group.manager_cls.find_longest_cache_hit(
+            block_hashes=block_hashes,
+            max_length=max_length,
+            kv_cache_group_ids=group.group_ids,
+            block_pool=manager.block_pool,
+            block_size=group.block_size,
+            manager_config=group.manager_config,
+            alignment_tokens=self._cache_hit_alignment_tokens,  # type: ignore[attr-defined]
+            dcp_world_size=manager.dcp_world_size,
+            num_request_tokens=num_request_tokens,
+        )
+
     def _statetier_find_longest_cache_hit_native(
         self,
         block_hashes: list[BlockHash],
@@ -216,7 +232,8 @@ class _StateTierCoordinatorMixin:
 
         while True:
             curr_hit_length = hit_length
-            for manager_config, block_size, group_ids in self.attention_groups:
+            for group in self.attention_groups:
+                group_ids = group.group_ids
                 if all(gid in ple_set for gid in group_ids):
                     for gid in group_ids:
                         hit_blocks_by_group[gid] = []
@@ -225,20 +242,12 @@ class _StateTierCoordinatorMixin:
                     _new_hit_length = self._lookup_statetier_hit_length(block_hashes, curr_hit_length)
                     hit_blocks: tuple[list[KVCacheBlock], ...] = tuple([] for _ in group_ids)
                 else:
-                    manager_cls = manager_config.manager_cls
+                    manager_cls = group.manager_cls
                     first_gid = group_ids[0]
                     if issubclass(manager_cls, FullAttentionManager) and hit_blocks_by_group[first_gid] is not None:
                         continue
-                    hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
-                        block_hashes=block_hashes,
-                        max_length=curr_hit_length,
-                        kv_cache_group_ids=group_ids,
-                        block_pool=self.single_type_managers[first_gid].block_pool,
-                        block_size=block_size,
-                        manager_config=manager_config,
-                        alignment_tokens=self._cache_hit_alignment_tokens,  # type: ignore[attr-defined]
-                        dcp_world_size=self.single_type_managers[first_gid].dcp_world_size,
-                        num_request_tokens=num_request_tokens,
+                    hit_blocks, _new_hit_length = self._lookup_kv_group(
+                        group, block_hashes, curr_hit_length, num_request_tokens
                     )
                 curr_hit_length = _new_hit_length
                 for gid, blks in zip(group_ids, hit_blocks):
@@ -276,25 +285,15 @@ class _StateTierCoordinatorMixin:
         st_gids = set(self._statetier_gdn_gids) | set(self._statetier_ple_gids)
         st_hit: int | None = None
 
-        for manager_config, block_size, group_ids in self.attention_groups:
+        for group in self.attention_groups:
+            group_ids = group.group_ids
             if any(gid in st_gids for gid in group_ids):
                 if st_hit is None:
                     st_hit = self._lookup_statetier_hit_length(block_hashes, max_cache_hit_length)
                 for gid in group_ids:
                     hit_lengths[gid] = st_hit
                 continue
-            manager = self.single_type_managers[group_ids[0]]
-            blocks, group_hit = manager_config.manager_cls.find_longest_cache_hit(
-                block_hashes=block_hashes,
-                max_length=max_cache_hit_length,
-                kv_cache_group_ids=group_ids,
-                block_pool=manager.block_pool,
-                block_size=block_size,
-                manager_config=manager_config,
-                alignment_tokens=self._cache_hit_alignment_tokens,  # type: ignore[attr-defined]
-                dcp_world_size=manager.dcp_world_size,
-                num_request_tokens=num_request_tokens,
-            )
+            blocks, group_hit = self._lookup_kv_group(group, block_hashes, max_cache_hit_length, num_request_tokens)
             for gid, blks in zip(group_ids, blocks):
                 hit_blocks[gid] = blks
                 hit_lengths[gid] = group_hit
@@ -412,20 +411,22 @@ def _patch_block_pool() -> None:
     _orig_free_blocks = BlockPool.free_blocks
     _orig_unpin_blocks = BlockPool.unpin_blocks
 
-    def _get_ref_pool(bp: BlockPool):
+    def _update_block_refs(bp: BlockPool, op, blocks, /, *args, **kwargs) -> None:
         ref = getattr(bp, "_statetier_ref_pool", None)
-        if ref is None:
-            return None
-        pool = ref()
-        return pool if (pool is not None and pool.qsa_blk_to_unit) else None
-
-    def _snapshot_owned(pool, blocks) -> dict[int, tuple[KVCacheBlock, bool]]:
+        pool = ref() if ref is not None else None
+        if pool is None or not pool.qsa_blk_to_unit:
+            return op(bp, blocks, *args, **kwargs)
+        # Only touch takes a reusable Sequence. Free and unpin may consume generators.
+        if op is not _orig_touch:
+            blocks = list(blocks)
         owned = pool.qsa_blk_to_unit
         before: dict[int, tuple[KVCacheBlock, bool]] = {}
         for blk in blocks:
             if not blk.is_null and blk.block_id in owned and blk.block_id not in before:
                 before[blk.block_id] = (blk, blk.ref_cnt == 1)
-        return before
+        op(bp, blocks, *args, **kwargs)
+        if before:
+            pool.on_qsa_blocks_ref_delta(before)
 
     def _bp_init(self, *args, **kwargs) -> None:
         _orig_init(self, *args, **kwargs)
@@ -452,33 +453,13 @@ def _patch_block_pool() -> None:
         return _orig_reset(self)
 
     def _bp_touch(self, blocks) -> None:
-        pool = _get_ref_pool(self)
-        if pool is None:
-            return _orig_touch(self, blocks)
-        before = _snapshot_owned(pool, blocks)
-        _orig_touch(self, blocks)
-        if before:
-            pool.on_qsa_blocks_ref_delta(before)
+        return _update_block_refs(self, _orig_touch, blocks)
 
     def _bp_free_blocks(self, ordered_blocks, *args, **kwargs) -> None:
-        pool = _get_ref_pool(self)
-        if pool is None:
-            return _orig_free_blocks(self, ordered_blocks, *args, **kwargs)
-        blocks = list(ordered_blocks)
-        before = _snapshot_owned(pool, blocks)
-        _orig_free_blocks(self, blocks, *args, **kwargs)
-        if before:
-            pool.on_qsa_blocks_ref_delta(before)
+        return _update_block_refs(self, _orig_free_blocks, ordered_blocks, *args, **kwargs)
 
     def _bp_unpin_blocks(self, blocks, *args, **kwargs) -> None:
-        pool = _get_ref_pool(self)
-        if pool is None:
-            return _orig_unpin_blocks(self, blocks, *args, **kwargs)
-        block_list = list(blocks)
-        before = _snapshot_owned(pool, block_list)
-        _orig_unpin_blocks(self, block_list, *args, **kwargs)
-        if before:
-            pool.on_qsa_blocks_ref_delta(before)
+        return _update_block_refs(self, _orig_unpin_blocks, blocks, *args, **kwargs)
 
     BlockPool.__init__ = _bp_init  # type: ignore[method-assign]
     BlockPool.get_num_free_blocks = _bp_free  # type: ignore[method-assign]
