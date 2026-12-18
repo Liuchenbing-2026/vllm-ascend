@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -34,15 +35,14 @@ def _fake_tensor(
     return t
 
 
-def test_init_routing_guards_dual_chip_and_quant_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def _set_routing_profile(monkeypatch: pytest.MonkeyPatch, chip: AscendDeviceType, *, invariant: bool = False) -> None:
     monkeypatch.setattr(mod, "HAS_TRITON", True)
     monkeypatch.setattr(mod, "_is_super_kernel_enabled", lambda: False)
-    monkeypatch.setattr(mod.envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(mod.envs, "VLLM_BATCH_INVARIANT", invariant)
+    monkeypatch.setattr(mod, "get_current_hardware_profile", partial(get_hardware_profile, chip))
 
-    x16 = _fake_tensor((16, 2048), dtype=torch.bfloat16)
-    ids16 = _fake_tensor((16, 8), dtype=torch.int32)
-    ids16.device = x16.device
+
+def test_init_routing_guards_dual_chip_and_quant_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     base_kwargs = {
         "expert_map": None,
         "global_redundant_expert_num": 0,
@@ -53,49 +53,36 @@ def test_init_routing_guards_dual_chip_and_quant_mode(monkeypatch: pytest.Monkey
         "dynamic_scale": None,
         "has_lora_active": False,
     }
-    assert mod.can_use_small_m_moe_init_routing(x16, ids16, **base_kwargs) is True
-    assert mod.can_use_small_m_moe_init_routing(x16, ids16, **{**base_kwargs, "quant_mode": 1}) is True
-
-    # Rejects unsupported quant_mode=3, hidden_size > 2048 for quant_mode=1, LoRA, EP > 1
-    assert mod.can_use_small_m_moe_init_routing(x16, ids16, **{**base_kwargs, "quant_mode": 3}) is False
-    x_wide = _fake_tensor((4, 4096), dtype=torch.bfloat16)
-    ids_wide = _fake_tensor((4, 8), dtype=torch.int32)
-    ids_wide.device = x_wide.device
-    assert mod.can_use_small_m_moe_init_routing(x_wide, ids_wide, **{**base_kwargs, "quant_mode": 1}) is False
-    assert mod.can_use_small_m_moe_init_routing(x_wide, ids_wide, **{**base_kwargs, "quant_mode": -1}) is True
-    assert mod.can_use_small_m_moe_init_routing(x16, ids16, **{**base_kwargs, "has_lora_active": True}) is False
-    assert mod.can_use_small_m_moe_init_routing(x16, ids16, **{**base_kwargs, "num_local_experts": 128}) is False
-
-    # A2 profile: init cap is M <= 8 (supports both quant_mode=-1 and quant_mode=1)
-    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
-    assert mod.can_use_small_m_moe_init_routing(x16, ids16, **base_kwargs) is False
-    x8 = _fake_tensor((8, 2048), dtype=torch.bfloat16)
-    ids8 = _fake_tensor((8, 8), dtype=torch.int32)
-    ids8.device = x8.device
-    assert mod.can_use_small_m_moe_init_routing(x8, ids8, **base_kwargs) is True
-    assert mod.can_use_small_m_moe_init_routing(x8, ids8, **{**base_kwargs, "quant_mode": 1}) is True
-
-    # Atlas 300I DUO & VLLM_BATCH_INVARIANT must disable fast path
-    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType._310P))
-    assert mod.can_use_small_m_moe_init_routing(x8, ids8, **base_kwargs) is False
-
-    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
-    monkeypatch.setattr(mod.envs, "VLLM_BATCH_INVARIANT", True)
-    assert mod.can_use_small_m_moe_init_routing(x8, ids8, **base_kwargs) is False
+    for chip, tokens, width, overrides, invariant, expected in (
+        (AscendDeviceType.A5, 16, 2048, {}, False, True),
+        (AscendDeviceType.A5, 16, 2048, {"quant_mode": 1}, False, True),
+        (AscendDeviceType.A5, 16, 2048, {"quant_mode": 3}, False, False),
+        (AscendDeviceType.A5, 4, 4096, {"quant_mode": 1}, False, False),
+        (AscendDeviceType.A5, 4, 4096, {"quant_mode": -1}, False, True),
+        (AscendDeviceType.A5, 16, 2048, {"has_lora_active": True}, False, False),
+        (AscendDeviceType.A5, 16, 2048, {"num_local_experts": 128}, False, False),
+        (AscendDeviceType.A2, 16, 2048, {}, False, False),
+        (AscendDeviceType.A2, 8, 2048, {}, False, True),
+        (AscendDeviceType.A2, 8, 2048, {"quant_mode": 1}, False, True),
+        (AscendDeviceType._310P, 8, 2048, {}, False, False),
+        (AscendDeviceType.A2, 8, 2048, {}, True, False),
+    ):
+        _set_routing_profile(monkeypatch, chip, invariant=invariant)
+        x = _fake_tensor((tokens, width))
+        ids = _fake_tensor((tokens, 8), dtype=torch.int32)
+        ids.device = x.device
+        eligible = mod.can_use_small_m_moe_init_routing(x, ids, **{**base_kwargs, **overrides})
+        assert eligible is expected, (chip, tokens, width, overrides, invariant)
 
 
 def test_unpermute_guards_a5_m8_and_disabled_on_a2(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mod, "HAS_TRITON", True)
-    monkeypatch.setattr(mod, "_is_super_kernel_enabled", lambda: False)
-    monkeypatch.setattr(mod.envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-
-    perm8 = _fake_tensor((64, 2048), dtype=torch.bfloat16)
+    perm8 = _fake_tensor((64, 2048))
     idx8 = _fake_tensor((64,), dtype=torch.int32)
-    probs8 = _fake_tensor((8, 8), dtype=torch.bfloat16)
+    probs8 = _fake_tensor((8, 8))
     idx8.device = probs8.device = perm8.device
-    assert (
-        mod.can_use_small_m_moe_token_unpermute(
+    for chip, expected in ((AscendDeviceType.A5, True), (AscendDeviceType.A2, False)):
+        _set_routing_profile(monkeypatch, chip)
+        eligible = mod.can_use_small_m_moe_token_unpermute(
             perm8,
             idx8,
             probs8,
@@ -104,23 +91,7 @@ def test_unpermute_guards_a5_m8_and_disabled_on_a2(monkeypatch: pytest.MonkeyPat
             restore_shape=torch.Size((8, 2048)),
             has_lora_active=False,
         )
-        is True
-    )
-
-    # Disabled on A2 (aclnnMoeTokenUnpermute is faster at M >= 2 on A2)
-    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
-    assert (
-        mod.can_use_small_m_moe_token_unpermute(
-            perm8,
-            idx8,
-            probs8,
-            num_experts=256,
-            num_local_experts=256,
-            restore_shape=torch.Size((8, 2048)),
-            has_lora_active=False,
-        )
-        is False
-    )
+        assert eligible is expected, chip
 
 
 def test_allgather_token_combine_routes_to_small_m_triton_when_eligible() -> None:

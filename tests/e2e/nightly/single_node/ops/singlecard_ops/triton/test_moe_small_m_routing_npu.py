@@ -25,6 +25,19 @@ def _kernel_cache_count(kernel) -> int:
     return sum(len(cache) for cache in getattr(kernel, "cache", {}).values())
 
 
+def _aclnn_init_routing(hidden, topk_ids, active_num: int, num_experts: int, *, quant_mode: int):
+    return torch_npu.npu_moe_init_routing_v2(
+        hidden,
+        topk_ids,
+        active_num=active_num,
+        expert_num=num_experts,
+        expert_tokens_num_type=1,
+        expert_tokens_num_flag=True,
+        active_expert_range=[0, num_experts],
+        quant_mode=quant_mode,
+    )
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A5),
     reason="Requires Atlas A2 or Atlas A5",
@@ -48,16 +61,7 @@ def test_small_m_moe_routing_matches_aclnn_bit_exact(num_tokens: int, pattern: s
         device=dev, dtype=torch.bfloat16
     )
 
-    ref_x, ref_idx, ref_cnt, _ = torch_npu.npu_moe_init_routing_v2(
-        hidden,
-        topk_ids,
-        active_num=num_tokens * top_k,
-        expert_num=num_experts,
-        expert_tokens_num_type=1,
-        expert_tokens_num_flag=True,
-        active_expert_range=[0, num_experts],
-        quant_mode=-1,
-    )
+    ref_x, ref_idx, ref_cnt, _ = _aclnn_init_routing(hidden, topk_ids, num_tokens * top_k, num_experts, quant_mode=-1)
     ref_cnt = ref_cnt.to(torch.int64)
     got_x, got_idx, got_cnt, got_scale = small_m_moe_init_routing(
         hidden, topk_ids, num_experts=num_experts, quant_mode=-1
@@ -92,15 +96,8 @@ def test_small_m_moe_init_routing_quant_mode1_parity(num_tokens: int) -> None:
         hidden[2].zero_()
     topk_ids = torch.randint(0, num_experts, (num_tokens, top_k), generator=gen, dtype=torch.int32).to(dev)
 
-    ref_x, ref_idx, ref_cnt, ref_scale = torch_npu.npu_moe_init_routing_v2(
-        hidden,
-        topk_ids,
-        active_num=num_tokens * top_k,
-        expert_num=num_experts,
-        expert_tokens_num_type=1,
-        expert_tokens_num_flag=True,
-        active_expert_range=[0, num_experts],
-        quant_mode=1,
+    ref_x, ref_idx, ref_cnt, ref_scale = _aclnn_init_routing(
+        hidden, topk_ids, num_tokens * top_k, num_experts, quant_mode=1
     )
     got_x, got_idx, got_cnt, got_scale = small_m_moe_init_routing(
         hidden, topk_ids, num_experts=num_experts, quant_mode=1

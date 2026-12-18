@@ -70,12 +70,8 @@ def _is_super_kernel_enabled() -> bool:
         return False
 
 
-def _is_valid_positive_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _is_valid_non_negative_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+def _is_int_at_least(value: object, minimum: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
 
 
 if HAS_TRITON:
@@ -254,13 +250,13 @@ def can_use_small_m_moe_init_routing(
         return False
     if has_lora_active or expert_map is not None or dynamic_scale is not None:
         return False
-    if not _is_valid_non_negative_int(global_redundant_expert_num) or global_redundant_expert_num != 0:
+    if not _is_int_at_least(global_redundant_expert_num, 0) or global_redundant_expert_num != 0:
         return False
-    if not _is_valid_positive_int(num_experts) or not _is_valid_positive_int(num_local_experts):
+    if not _is_int_at_least(num_experts, 1) or not _is_int_at_least(num_local_experts, 1):
         return False
     if num_local_experts != num_experts or num_local_experts > SMALL_M_MAX_EXPERTS:
         return False
-    if not _is_valid_positive_int(expected_top_k) or expected_top_k > SMALL_M_MAX_TOPK:
+    if not _is_int_at_least(expected_top_k, 1) or expected_top_k > SMALL_M_MAX_TOPK:
         return False
     if isinstance(quant_mode, bool) or quant_mode not in _SUPPORTED_QUANT_MODES:
         return False
@@ -305,7 +301,7 @@ def can_use_small_m_moe_token_unpermute(
         return False
     if has_lora_active or bias is not None or len(restore_shape) != 2:
         return False
-    if not _is_valid_positive_int(num_experts) or not _is_valid_positive_int(num_local_experts):
+    if not _is_int_at_least(num_experts, 1) or not _is_int_at_least(num_local_experts, 1):
         return False
     if num_local_experts != num_experts or num_experts > SMALL_M_MAX_EXPERTS:
         return False
@@ -338,12 +334,27 @@ def can_use_small_m_moe_token_unpermute(
     return restore_shape == (num_tokens, hidden_size)
 
 
+def _validate_routing_shape(num_tokens: int, hidden_size: int, top_k: int) -> int:
+    if hidden_size <= 0:
+        raise ValueError(f"hidden_size must be positive, got {hidden_size}")
+    if top_k <= 0 or top_k > SMALL_M_MAX_TOPK:
+        raise ValueError(f"top_k must be in [1, {SMALL_M_MAX_TOPK}], got {top_k}")
+    if num_tokens > SMALL_M_MAX_TOKENS:
+        raise ValueError(f"num_tokens ({num_tokens}) exceeds SMALL_M_MAX_TOKENS ({SMALL_M_MAX_TOKENS})")
+    num_pairs = num_tokens * top_k
+    if num_pairs > SMALL_M_MAX_EXPANDED_ROWS:
+        raise ValueError(
+            f"num_tokens * top_k ({num_pairs}) exceeds SMALL_M_MAX_EXPANDED_ROWS ({SMALL_M_MAX_EXPANDED_ROWS})"
+        )
+    return num_pairs
+
+
 def _validate_init_routing_inputs(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
     num_experts: int,
 ) -> tuple[int, int, int]:
-    if not _is_valid_positive_int(num_experts):
+    if not _is_int_at_least(num_experts, 1):
         raise ValueError(f"num_experts must be a positive int, got {num_experts!r}")
     if num_experts > SMALL_M_MAX_EXPERTS:
         raise ValueError(f"num_experts ({num_experts}) exceeds SMALL_M_MAX_EXPERTS ({SMALL_M_MAX_EXPERTS})")
@@ -368,17 +379,7 @@ def _validate_init_routing_inputs(
     ids_tokens, top_k = topk_ids.shape
     if ids_tokens != num_tokens:
         raise ValueError(f"topk_ids rows ({ids_tokens}) must match hidden_states rows ({num_tokens})")
-    if hidden_size <= 0:
-        raise ValueError(f"hidden_size must be positive, got {hidden_size}")
-    if top_k <= 0 or top_k > SMALL_M_MAX_TOPK:
-        raise ValueError(f"top_k must be in [1, {SMALL_M_MAX_TOPK}], got {top_k}")
-    if num_tokens > SMALL_M_MAX_TOKENS:
-        raise ValueError(f"num_tokens ({num_tokens}) exceeds SMALL_M_MAX_TOKENS ({SMALL_M_MAX_TOKENS})")
-    num_pairs = num_tokens * top_k
-    if num_pairs > SMALL_M_MAX_EXPANDED_ROWS:
-        raise ValueError(
-            f"num_tokens * top_k ({num_pairs}) exceeds SMALL_M_MAX_EXPANDED_ROWS ({SMALL_M_MAX_EXPANDED_ROWS})"
-        )
+    _validate_routing_shape(num_tokens, hidden_size, top_k)
     return num_tokens, hidden_size, top_k
 
 
@@ -410,17 +411,7 @@ def _validate_unpermute_inputs(
 
     num_permuted_rows, hidden_size = permuted_tokens.shape
     num_tokens, top_k = probs.shape
-    if hidden_size <= 0:
-        raise ValueError(f"hidden_size must be positive, got {hidden_size}")
-    if top_k <= 0 or top_k > SMALL_M_MAX_TOPK:
-        raise ValueError(f"top_k must be in [1, {SMALL_M_MAX_TOPK}], got {top_k}")
-    if num_tokens > SMALL_M_MAX_TOKENS:
-        raise ValueError(f"num_tokens ({num_tokens}) exceeds SMALL_M_MAX_TOKENS ({SMALL_M_MAX_TOKENS})")
-    num_pairs = num_tokens * top_k
-    if num_pairs > SMALL_M_MAX_EXPANDED_ROWS:
-        raise ValueError(
-            f"num_tokens * top_k ({num_pairs}) exceeds SMALL_M_MAX_EXPANDED_ROWS ({SMALL_M_MAX_EXPANDED_ROWS})"
-        )
+    num_pairs = _validate_routing_shape(num_tokens, hidden_size, top_k)
     if sorted_indices.shape[0] != num_pairs:
         raise ValueError(f"sorted_indices length ({sorted_indices.shape[0]}) must equal M * top_k ({num_pairs})")
     if num_tokens > 0 and num_permuted_rows <= 0:
