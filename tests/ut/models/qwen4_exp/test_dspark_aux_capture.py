@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Regression tests for Qwen4Exp DSpark block_input capture and config patch."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+from torch import nn
+from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
+
+from vllm_ascend.patch.platform.patch_speculative_config import _install_qwen4_exp_speculative_patch
+from vllm_ascend.utils import vllm_version_is
+
+
+def _import_qwen4_model():
+    try:
+        from vllm_ascend.models.qwen4_exp import model as qwen4_model
+    except ModuleNotFoundError as exc:
+        if exc.name == "vllm.models.qwen4_exp" or (exc.name or "").startswith("vllm.models.qwen4_exp."):
+            pytest.skip("This vLLM version does not provide Qwen4Exp.")
+        raise
+    return qwen4_model
+
+
+class _RecordingAttn(nn.Module):
+    def __init__(self, delta: float) -> None:
+        super().__init__()
+        self.delta = delta
+        self.seen: list[torch.Tensor] = []
+
+    def forward(self, *, hidden_states: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
+        del positions
+        self.seen.append(hidden_states)
+        return hidden_states + self.delta
+
+
+class _MiniLayer(nn.Module):
+    def __init__(self, layer_type: str, delta: float) -> None:
+        super().__init__()
+        self.layer_type = layer_type
+        if layer_type == "linear_attention":
+            self.linear_attn = _RecordingAttn(delta)
+        else:
+            self.self_attn = _RecordingAttn(delta)
+
+    def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        attn = self.linear_attn if self.layer_type == "linear_attention" else self.self_attn
+        return attn(hidden_states=hidden_states, positions=positions)
+
+
+def _make_backbone(qwen4_model, *, dspark_block_input: bool):
+    backbone = object.__new__(qwen4_model.AscendQwen4ExpModel)
+    nn.Module.__init__(backbone)
+    backbone.config = SimpleNamespace(num_hidden_layers=4, hc_num_streams=2)
+    backbone.start_layer = 0
+    backbone.end_layer = 4
+    backbone.use_hc_sequence_parallel = False
+    backbone._mtp_hidden_buffer = None
+    backbone._dspark_block_input = dspark_block_input
+    backbone._dspark_handles = []
+    backbone._dspark_inputs = None
+    backbone.aux_hidden_state_layers = ()
+    backbone.layers = nn.ModuleList(
+        [
+            _MiniLayer("linear_attention", 1.0),
+            _MiniLayer("linear_attention", 2.0),
+            _MiniLayer("indexed_attention", 3.0),
+            _MiniLayer("linear_attention", 4.0),
+        ]
+    )
+    return backbone
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        (
+            SimpleNamespace(
+                method="dspark",
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(aux_hidden_state="block_input")),
+            ),
+            True,
+        ),
+        (
+            SimpleNamespace(
+                method="dspark",
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(aux_hidden_state="hc_mean")),
+            ),
+            False,
+        ),
+        (
+            SimpleNamespace(
+                method="dflash2",
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(aux_hidden_state="block_input")),
+            ),
+            False,
+        ),
+        (SimpleNamespace(method="dspark", draft_model_config=None), False),
+        (None, False),
+    ],
+)
+def test_dspark_block_input_activation_predicate(spec, expected) -> None:
+    qwen4_model = _import_qwen4_model()
+    assert qwen4_model._is_dspark_block_input_config(SimpleNamespace(speculative_config=spec)) is expected
+    assert qwen4_model._is_dspark_block_input_config(SimpleNamespace()) is False
+
+
+def test_dspark_block_input_hooks_capture_exact_inputs_and_cleanup(monkeypatch) -> None:
+    qwen4_model = _import_qwen4_model()
+    backbone = _make_backbone(qwen4_model, dspark_block_input=True)
+    monkeypatch.setattr(qwen4_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+
+    def fake_super_forward(self, input_ids, positions, **_kwargs):
+        hidden = input_ids.to(torch.float32)
+        for layer in self.layers:
+            hidden = layer(hidden, positions)
+        return hidden * 10.0
+
+    # Run through real AscendQwen4ExpModel.forward -> super().forward by patching the direct upstream base.
+    base_cls = next(cls for cls in qwen4_model.AscendQwen4ExpModel.__mro__[1:] if cls.__name__ == "Qwen4ExpModel")
+    monkeypatch.setattr(base_cls, "forward", fake_super_forward)
+
+    # Repeated calls must replace old hooks cleanly without duplicate captures,
+    # and invalid layer indices must not mutate existing aux layers or hooks.
+    backbone._set_aux_hidden_state_layers((1, 2))
+    with pytest.raises(ValueError, match="Invalid Qwen4 DSpark block input index"):
+        backbone._set_aux_hidden_state_layers((1, 0))
+    assert backbone.aux_hidden_state_layers == (1, 2)
+    assert len(backbone._dspark_handles) == 2
+
+    backbone._set_aux_hidden_state_layers((1, 2, 4))
+    assert len(backbone._dspark_handles) == 2
+
+    x = torch.tensor([[1.0, 2.0]], dtype=torch.float32)
+    positions = torch.tensor([0])
+    sample, captured = backbone.forward(x, positions)
+
+    assert backbone._dspark_inputs is None
+    assert len(captured) == 3
+    torch.testing.assert_close(captured[0], x + 1.0)
+    torch.testing.assert_close(captured[1], x + 3.0)
+    torch.testing.assert_close(captured[2], sample)
+    torch.testing.assert_close(sample, (x + 10.0) * 10.0)
+
+    # Calling an attention submodule outside forward() must not crash or leak state.
+    backbone.layers[1].linear_attn(hidden_states=x)
+    assert backbone._dspark_inputs is None
+
+    # Clearing aux layers removes all forward pre-hooks.
+    backbone._set_aux_hidden_state_layers(())
+    assert backbone._dspark_handles == []
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="mono_forward exists only on vLLM main")
+def test_mono_forward_bypasses_when_aux_layers_requested(monkeypatch) -> None:
+    qwen4_model = _import_qwen4_model()
+    backbone = _make_backbone(qwen4_model, dspark_block_input=True)
+    base_cls = next(cls for cls in qwen4_model.AscendQwen4ExpModel.__mro__[1:] if cls.__name__ == "Qwen4ExpModel")
+    sentinel = torch.ones(1, 2)
+    monkeypatch.setattr(base_cls, "mono_forward", lambda self, *a, **kw: sentinel)
+
+    assert backbone.mono_forward(torch.zeros(1), torch.zeros(1), None, None, None, None) is sentinel
+    backbone._set_aux_hidden_state_layers((1,))
+    assert backbone.mono_forward(torch.zeros(1), torch.zeros(1), None, None, None, None) is None
+
+
+@pytest.mark.parametrize(
+    ("arch", "aux_hidden_state", "pp_size", "allowed"),
+    [
+        ("Qwen3DSparkModel", "block_input", 1, True),
+        ("Qwen3DSparkModel", "hc_mean", 1, False),
+        ("Qwen3DSparkModel", "block_input", 2, False),
+        ("OtherDraftModel", "block_input", 1, False),
+    ],
+)
+def test_qwen4_speculative_config_patch_guards_dspark_scope(
+    arch: str,
+    aux_hidden_state: str | None,
+    pp_size: int,
+    allowed: bool,
+) -> None:
+    _install_qwen4_exp_speculative_patch()
+
+    def make_config(*, enable_dbo: bool = False):
+        return SimpleNamespace(
+            cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(
+                    hc_count=2,
+                    ple_layer_ids=[1],
+                    indexer_n_heads=4,
+                    mamba_ssm_dtype=None,
+                ),
+                multimodal_config=None,
+            ),
+            parallel_config=SimpleNamespace(
+                use_sequence_parallel_moe=False,
+                pipeline_parallel_size=pp_size,
+                enable_dbo=enable_dbo,
+                ubatch_size=1,
+            ),
+            speculative_config=SimpleNamespace(
+                method="dspark",
+                draft_model_config=SimpleNamespace(
+                    architectures=[arch],
+                    hf_config=SimpleNamespace(aux_hidden_state=aux_hidden_state),
+                ),
+            ),
+        )
+
+    config = make_config()
+    if allowed:
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
+        # Unrelated upstream errors (e.g. DBO) must still propagate unchanged.
+        with (
+            patch("vllm.model_executor.models.config.logger"),
+            pytest.raises(NotImplementedError, match="dual-batch overlap"),
+        ):
+            Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(make_config(enable_dbo=True))
+    else:
+        with pytest.raises(NotImplementedError, match="speculative decoding"):
+            Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
