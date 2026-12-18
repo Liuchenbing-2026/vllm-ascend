@@ -535,6 +535,14 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
 
 
+def _make_expand_wrapper(*, is_prefill=False, no_lora=False) -> PunicaWrapperNPU:
+    wrapper = _make_wrapper(is_prefill=is_prefill, no_lora=no_lora)
+    wrapper._uses_ascend_lora_ops = True
+    if not no_lora:
+        wrapper._token_lora_indices = torch.tensor([0, -1], dtype=torch.int64)
+    return wrapper
+
+
 @pytest.mark.parametrize(
     ("output_slices", "rank", "expect_fallback_slices"),
     [
@@ -551,9 +559,7 @@ def test_apply_expand_falls_back_for_small_and_unaligned_slices(
     expect_fallback_slices: list[bool],
     is_prefill: bool,
 ) -> None:
-    wrapper = _make_wrapper(is_prefill=is_prefill, no_lora=False)
-    wrapper._uses_ascend_lora_ops = True
-    wrapper._token_lora_indices = torch.tensor([0, -1], dtype=torch.int64)
+    wrapper = _make_expand_wrapper(is_prefill=is_prefill)
     wrapper._seq_start_locs = torch.tensor([0, 1], dtype=torch.int64)
     wrapper._seq_lengths = torch.tensor([1, 1], dtype=torch.int64)
     wrapper._lora_indices_per_batch = torch.tensor([0, -1], dtype=torch.int64)
@@ -586,13 +592,11 @@ def test_apply_expand_fallback_preserves_decode_graph_under_no_lora() -> None:
     w_t_all = torch.randn((1, 1, 8), dtype=torch.bfloat16)
 
     with patch.object(PunicaWrapperNPU, "_expand_slice_fallback") as mock_fallback:
-        prefill = _make_wrapper(is_prefill=True, no_lora=True)
-        prefill._uses_ascend_lora_ops = True
+        prefill = _make_expand_wrapper(is_prefill=True, no_lora=True)
         prefill._apply_expand(y, x, w_t_all, 0, 1, add_inputs=True)
         mock_fallback.assert_not_called()
 
-        decode = _make_wrapper(is_prefill=False, no_lora=True)
-        decode._uses_ascend_lora_ops = True
+        decode = _make_expand_wrapper(no_lora=True)
         decode._apply_expand(y, x, w_t_all, 0, 1, add_inputs=True)
         mock_fallback.assert_called_once()
 
@@ -607,19 +611,15 @@ def test_apply_expand_fallback_preserves_decode_graph_under_no_lora() -> None:
     ["valid", "x_bf16", "w_dtype_mismatch", "y_non_contig", "x_non_contig", "w_non_contig"],
 )
 def test_apply_expand_guards_dtype_and_contiguity(case: str) -> None:
-    wrapper = _make_wrapper(is_prefill=False, no_lora=False)
-    wrapper._uses_ascend_lora_ops = True
-    wrapper._token_lora_indices = torch.tensor([0, -1], dtype=torch.int64)
+    wrapper = _make_expand_wrapper()
 
     full_y = torch.full((2, 32), 2.0, dtype=torch.bfloat16)
     y = full_y[:, :16] if case == "y_non_contig" else torch.full((2, 16), 2.0, dtype=torch.bfloat16)
-    full_x = torch.randn((2, 16), dtype=torch.float32)
-    if case == "x_non_contig":
-        x = full_x[:, :8]
-    elif case == "x_bf16":
-        x = full_x[:, :8].to(torch.bfloat16).contiguous()
-    else:
-        x = full_x[:, :8].contiguous()
+    x = torch.randn((2, 16), dtype=torch.float32)[:, :8]
+    if case == "x_bf16":
+        x = x.to(torch.bfloat16)
+    if case != "x_non_contig":
+        x = x.contiguous()
     w_dtype = torch.float16 if case == "w_dtype_mismatch" else torch.bfloat16
     full_w = torch.randn((2, 32, 8), dtype=w_dtype)
     w_t_all = full_w[:, :16, :] if case == "w_non_contig" else full_w[:, :16, :].contiguous()
@@ -641,9 +641,7 @@ def test_apply_expand_guards_dtype_and_contiguity(case: str) -> None:
 
 
 def test_apply_expand_fallback_preserves_fp32_cancellation_and_inactive_rows() -> None:
-    wrapper = _make_wrapper(is_prefill=False, no_lora=False)
-    wrapper._uses_ascend_lora_ops = True
-    wrapper._token_lora_indices = torch.tensor([0, -1], dtype=torch.int64)
+    wrapper = _make_expand_wrapper()
 
     # Row 0 exercises BF16 cancellation: casting x to BF16 before matmul would
     # round 1.001953125 to 1.0 and collapse the dot product to 0.0.
@@ -655,19 +653,13 @@ def test_apply_expand_fallback_preserves_fp32_cancellation_and_inactive_rows() -
     w_t_all[0, 0, 0, 0] = 1.0
     w_t_all[0, 0, 0, 1] = -1.0
 
-    y_add = torch.tensor([[0.0, 5.0], [7.0, 9.0]], dtype=torch.bfloat16)
-    wrapper._apply_expand(y_add, x, w_t_all, 0, 1, add_inputs=True)
-    wrapper.bgmv_expand_slice.assert_not_called()
-    assert y_add[0, 0].item() == pytest.approx(0.001953125, abs=0.0)
-    assert y_add[0, 1].item() == 5.0
-    assert torch.equal(y_add[1], torch.tensor([7.0, 9.0], dtype=torch.bfloat16))
-
-    y_overwrite = torch.tensor([[11.0, 5.0], [7.0, 9.0]], dtype=torch.bfloat16)
-    wrapper._apply_expand(y_overwrite, x, w_t_all, 0, 1, add_inputs=False)
-    wrapper.bgmv_expand_slice.assert_not_called()
-    assert y_overwrite[0, 0].item() == pytest.approx(0.001953125, abs=0.0)
-    assert y_overwrite[0, 1].item() == 5.0
-    assert torch.equal(y_overwrite[1], torch.tensor([7.0, 9.0], dtype=torch.bfloat16))
+    for add_inputs, initial in ((True, 0.0), (False, 11.0)):
+        y = torch.tensor([[initial, 5.0], [7.0, 9.0]], dtype=torch.bfloat16)
+        wrapper._apply_expand(y, x, w_t_all, 0, 1, add_inputs=add_inputs)
+        wrapper.bgmv_expand_slice.assert_not_called()
+        assert y[0, 0].item() == pytest.approx(0.001953125, abs=0.0)
+        assert y[0, 1].item() == 5.0
+        assert torch.equal(y[1], torch.tensor([7.0, 9.0], dtype=torch.bfloat16))
 
 
 def test_lora_linear_matmul_fp16_overflow_avoids_inactive_and_cross_slice_nan() -> None:
@@ -749,23 +741,18 @@ def test_expand_slice_fallback_chunks_large_batches_for_memory_bound(monkeypatch
 
     monkeypatch.setattr(torch, "bmm", _recording_bmm)
 
-    y_overwrite = torch.full((6, 6), 5.0, dtype=torch.bfloat16)
-    wrapper._expand_slice_fallback(y_overwrite, x, w_t_all, y_offset=1, y_slice_size=4, add_inputs=False)
-    assert bmm_batch_sizes == [2, 2, 2]
-    assert torch.equal(y_overwrite[1], torch.full((6,), 5.0, dtype=torch.bfloat16))
-    assert torch.equal(y_overwrite[4], torch.full((6,), 5.0, dtype=torch.bfloat16))
-    assert torch.equal(y_overwrite[0, 1:5], torch.full((4,), 3.0, dtype=torch.bfloat16))
-    assert torch.equal(y_overwrite[2, 1:5], torch.full((4,), 22.0, dtype=torch.bfloat16))
-    assert torch.equal(y_overwrite[:, 0], torch.full((6,), 5.0, dtype=torch.bfloat16))
-    assert torch.equal(y_overwrite[:, 5], torch.full((6,), 5.0, dtype=torch.bfloat16))
-
-    bmm_batch_sizes.clear()
-    y_add = torch.full((6, 6), 5.0, dtype=torch.bfloat16)
-    wrapper._expand_slice_fallback(y_add, x, w_t_all, y_offset=1, y_slice_size=4, add_inputs=True)
-    assert bmm_batch_sizes == [2, 2, 2]
-    assert torch.equal(y_add[0, 1:5], torch.full((4,), 8.0, dtype=torch.bfloat16))
-    assert torch.equal(y_add[2, 1:5], torch.full((4,), 27.0, dtype=torch.bfloat16))
-    assert torch.equal(y_add[1], torch.full((6,), 5.0, dtype=torch.bfloat16))
+    sentinel = torch.full((6,), 5.0, dtype=torch.bfloat16)
+    for add_inputs, row0, row2 in ((False, 3.0, 22.0), (True, 8.0, 27.0)):
+        bmm_batch_sizes.clear()
+        y = torch.full((6, 6), 5.0, dtype=torch.bfloat16)
+        wrapper._expand_slice_fallback(y, x, w_t_all, y_offset=1, y_slice_size=4, add_inputs=add_inputs)
+        assert bmm_batch_sizes == [2, 2, 2]
+        assert torch.equal(y[1], sentinel)
+        assert torch.equal(y[4], sentinel)
+        assert torch.equal(y[0, 1:5], torch.full((4,), row0, dtype=torch.bfloat16))
+        assert torch.equal(y[2, 1:5], torch.full((4,), row2, dtype=torch.bfloat16))
+        assert torch.equal(y[:, 0], sentinel)
+        assert torch.equal(y[:, 5], sentinel)
 
 
 def test_add_lora_linear_torch_ops_fp16_high_rank_and_zero_tokens() -> None:
@@ -807,17 +794,9 @@ def test_add_lora_linear_torch_ops_fp16_high_rank_and_zero_tokens() -> None:
     # Zero-token early return prevents empty batches from invoking custom-op shrink/expand.
     empty_wrapper = _make_wrapper(is_prefill=False, no_lora=False, use_torch_ops=False)
     empty_wrapper._uses_ascend_lora_ops = True
-    empty_wrapper.add_shrink(
-        (torch.empty((0, 8), dtype=torch.float32),),
-        torch.empty((0, 16), dtype=torch.bfloat16),
-        (torch.empty((1, 1, 8, 16), dtype=torch.bfloat16),),
-        1.0,
-    )
-    empty_wrapper.add_expand(
-        torch.empty((0, 16), dtype=torch.bfloat16),
-        (torch.empty((0, 8), dtype=torch.float32),),
-        (torch.empty((1, 1, 16, 8), dtype=torch.bfloat16),),
-        (16,),
-    )
+    empty_input = torch.empty((0, 16), dtype=torch.bfloat16)
+    empty_buffer = (torch.empty((0, 8), dtype=torch.float32),)
+    empty_wrapper.add_shrink(empty_buffer, empty_input, (torch.empty((1, 1, 8, 16), dtype=torch.bfloat16),), 1.0)
+    empty_wrapper.add_expand(empty_input, empty_buffer, (torch.empty((1, 1, 16, 8), dtype=torch.bfloat16),), (16,))
     empty_wrapper.bgmv_shrink.assert_not_called()
     empty_wrapper.bgmv_expand_slice.assert_not_called()

@@ -282,10 +282,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             ).squeeze(1)
             y_slice = y_slice_full[start:end]
             if add_inputs:
-                updated = (y_slice.to(torch.float32) + outputs).to(y.dtype)
-            else:
-                updated = outputs.to(y.dtype)
-            y_slice.copy_(torch.where(no_lora_mask, y_slice, updated))
+                outputs = y_slice.to(torch.float32) + outputs
+            y_slice.copy_(torch.where(no_lora_mask, y_slice, outputs.to(y.dtype)))
 
     def _apply_expand(
         self,
@@ -565,28 +563,18 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # rows whose intermediate shrink exceeds FP16 max (65504) stay finite when
         # the final delta fits in FP16, and zero inactive rows via masked_fill_.
         use_fp32 = torch.float16 in (x.dtype, a_mat.dtype, b_mat.dtype) or x.dtype != a_mat.dtype
-        if use_fp32:
-            shrink = torch.matmul(x.to(torch.float32), a_mat.to(torch.float32).transpose(0, 1))
-            shrink.masked_fill_(inactive_mask, 0.0)
-            if scale != 1.0:
-                shrink.mul_(scale)
-            delta = torch.matmul(shrink, b_mat.to(torch.float32))
-            if add_inputs:
-                target.copy_((target.to(torch.float32) + delta).to(target.dtype))
-            else:
-                target.copy_(delta.to(target.dtype))
-            return
-
-        shrink = torch.matmul(x, a_mat.transpose(0, 1)).masked_fill_(inactive_mask, 0.0)
+        dtype = torch.float32 if use_fp32 else x.dtype
+        shrink = torch.matmul(x.to(dtype), a_mat.to(dtype).transpose(0, 1))
+        shrink.masked_fill_(inactive_mask, 0.0)
         if scale != 1.0:
             shrink.mul_(scale)
-        delta = torch.matmul(shrink, b_mat)
-        if delta.dtype != target.dtype:
-            delta = delta.to(target.dtype)
-        if add_inputs:
-            target.add_(delta)
+        delta = torch.matmul(shrink, b_mat.to(torch.float32) if use_fp32 else b_mat)
+        if not add_inputs:
+            target.copy_(delta.to(target.dtype))
+        elif use_fp32:
+            target.copy_((target.to(torch.float32) + delta).to(target.dtype))
         else:
-            target.copy_(delta)
+            target.add_(delta.to(target.dtype))
 
     def _lora_linear_matmul(
         self,

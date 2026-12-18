@@ -68,46 +68,21 @@ def test_variable_slice_wrapper_selection() -> None:
         layer.tp_size = tp_size
         return layer
 
-    layer = _make_merged(tp_size=1)
     packed = ["slice_a", "slice_b", "slice_c"]
 
-    cfg_single = SimpleNamespace(max_loras=1, fully_sharded_loras=False, lora_dtype=torch.bfloat16)
-    assert AscendMergedColumnParallelLinearVariableSliceWithLoRA.can_replace_layer(
-        source_layer=layer,
-        lora_config=cfg_single,  # type: ignore[arg-type]
-        packed_modules_list=packed,
-        model_config=None,
-    )
-    cfg_single_fp16 = SimpleNamespace(max_loras=1, fully_sharded_loras=False, lora_dtype=torch.float16)
-    assert not AscendMergedColumnParallelLinearVariableSliceWithLoRA.can_replace_layer(
-        source_layer=layer,
-        lora_config=cfg_single_fp16,  # type: ignore[arg-type]
-        packed_modules_list=packed,
-        model_config=None,
-    )
-    assert not AscendReplicatedMergedVariableSliceWithLoRA.can_replace_layer(
-        source_layer=layer,
-        lora_config=cfg_single,  # type: ignore[arg-type]
-        packed_modules_list=packed,
-        model_config=None,
-    )
+    def _can_replace(wrapper, layer, config):
+        return wrapper.can_replace_layer(
+            source_layer=layer, lora_config=config, packed_modules_list=packed, model_config=None
+        )
 
+    layer = _make_merged(tp_size=1)
+    cfg_single = SimpleNamespace(max_loras=1, fully_sharded_loras=False, lora_dtype=torch.bfloat16)
+    cfg_single_fp16 = SimpleNamespace(max_loras=1, fully_sharded_loras=False, lora_dtype=torch.float16)
     cfg_sharded = SimpleNamespace(max_loras=2, fully_sharded_loras=True)
-    assert not AscendMergedColumnParallelLinearVariableSliceWithLoRA.can_replace_layer(
-        source_layer=layer,
-        lora_config=cfg_sharded,  # type: ignore[arg-type]
-        packed_modules_list=packed,
-        model_config=None,
-    )
-    assert AscendReplicatedMergedVariableSliceWithLoRA.can_replace_layer(
-        source_layer=layer,
-        lora_config=cfg_sharded,  # type: ignore[arg-type]
-        packed_modules_list=packed,
-        model_config=None,
-    )
-    assert not AscendReplicatedMergedVariableSliceWithLoRA.can_replace_layer(
-        source_layer=_make_merged(tp_size=4),
-        lora_config=cfg_sharded,  # type: ignore[arg-type]
-        packed_modules_list=packed,
-        model_config=None,
-    )
+
+    assert _can_replace(AscendMergedColumnParallelLinearVariableSliceWithLoRA, layer, cfg_single)
+    assert not _can_replace(AscendMergedColumnParallelLinearVariableSliceWithLoRA, layer, cfg_single_fp16)
+    assert not _can_replace(AscendReplicatedMergedVariableSliceWithLoRA, layer, cfg_single)
+    assert not _can_replace(AscendMergedColumnParallelLinearVariableSliceWithLoRA, layer, cfg_sharded)
+    assert _can_replace(AscendReplicatedMergedVariableSliceWithLoRA, layer, cfg_sharded)
+    assert not _can_replace(AscendReplicatedMergedVariableSliceWithLoRA, _make_merged(tp_size=4), cfg_sharded)
