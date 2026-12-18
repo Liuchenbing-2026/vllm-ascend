@@ -224,6 +224,8 @@ class HardwareCapability(Enum):
     SUPPORT_TILELANG = auto()
     # Use the Triton batch-memcpy kernel for Mamba state copies.
     TRITON_BATCH_MEMCPY = auto()
+    # Use small-M UB-resident Triton kernels for AllGather MoE routing on A2/A5.
+    TRITON_SMALL_M_MOE_ROUTING = auto()
     # Native TurboQuant 4-bit non-causal MLA cache and SFA kernels.
     TURBOQUANT_4BIT_NC_CACHE = auto()
     # Honor MLAPO enablement on any pipeline role; other profiles limit it to decode consumers.
@@ -372,6 +374,10 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Maximum decode token counts where small-M UB-resident Triton MoE kernels
+    # beat native CANN ops on this hardware family (0 disables the kernel).
+    small_m_moe_init_routing_max_tokens: int = 8
+    small_m_moe_unpermute_max_tokens: int = 0
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -483,6 +489,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 # not implement.
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
+                HardwareCapability.TRITON_SMALL_M_MOE_ROUTING,
             },
         ),
         AscendDeviceType.A3: HardwareProfile(
@@ -547,6 +554,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # once CANN supports Step5 and the integration is validated.
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
+            small_m_moe_init_routing_max_tokens=16,
+            small_m_moe_unpermute_max_tokens=8,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
             requires_2d_nz_linear_input=True,
             minimax_m3_gbsa_bf16_softmax_precision=1,
@@ -610,6 +619,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SWIGLU_OAI_MX_QUANT,
                     HardwareCapability.SUPPORT_TILELANG,
                     HardwareCapability.TRITON_BATCH_MEMCPY,
+                    HardwareCapability.TRITON_SMALL_M_MOE_ROUTING,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,
                 }
