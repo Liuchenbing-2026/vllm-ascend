@@ -341,17 +341,19 @@ class TestPrepareAndFinalize(unittest.TestCase):
         self.assertEqual(final_result.shape[0], 2)
 
     def test_all2all_prepare_populates_split_lora_indices_when_replace_allreduce_true(self):
-        pf_mod, self.moe_config.dp_size, tokens = "vllm_ascend.ops.fused_moe.prepare_finalize", 1, [0, -1, 0, 1, -1]
-        for tp_rank, n_tok, ctx, expected in (
-            (0, 3, _pf_lctx(active={0, 1}, loaded={0, 1}, ep_slots={0, 1}, tokens=tokens), [0, -1, 0]),
-            (1, 3, _pf_lctx(active={0, 1}, loaded={0, 1}, ep_slots={0, 1}, tokens=tokens), [1, -1, -1]),
-            (1, 0, _pf_lctx(active={0}, loaded={0}, ep_slots={0}, tokens=tokens), []),
-            (1, 3, _pf_lctx(no_lora=True, ep_slots=set(), tokens=tokens), None),
+        self.moe_config.dp_size = 1
+        tokens = [0, -1, 0, 1, -1]
+        for tp_rank, n_tok, slots, expected in (
+            (0, 3, {0, 1}, [0, -1, 0]),
+            (1, 3, {0, 1}, [1, -1, -1]),
+            (1, 0, {0}, []),
+            (1, 3, set(), None),
         ):
+            ctx = _pf_lctx(no_lora=not slots, active=slots.copy(), loaded=slots.copy(), ep_slots=slots, tokens=tokens)
             with (
-                patch(f"{pf_mod}.get_tensor_model_parallel_world_size", return_value=2),
-                patch(f"{pf_mod}.get_tensor_model_parallel_rank", return_value=tp_rank),
-                patch(f"{pf_mod}.is_forward_context_available", return_value=False),
+                patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2),
+                patch.object(pf, "get_tensor_model_parallel_rank", return_value=tp_rank),
+                patch.object(pf, "is_forward_context_available", return_value=False),
             ):
                 layer = PrepareAndFinalizeWithAll2All(self.moe_config)
                 layer.set_lora_context(ctx)
@@ -449,7 +451,6 @@ class TestPrepareAndFinalize(unittest.TestCase):
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     def test_allgather_lora_rejects_dp_gt1_and_gathers_pcp_indices(self, mock_get_forward_context):
-        pf_mod = "vllm_ascend.ops.fused_moe.prepare_finalize"
         mock_get_forward_context.return_value = MagicMock(
             capturing=False,
             additional_kwargs={"max_tokens_across_dp": 3, "max_tokens_across_pcp": 3, "capturing": False},
@@ -460,8 +461,8 @@ class TestPrepareAndFinalize(unittest.TestCase):
         active_ctx = _pf_lctx(active={0}, loaded={0}, tokens=[-1, 0])
 
         with (
-            patch(f"{pf_mod}.get_tensor_model_parallel_world_size", return_value=1),
-            patch(f"{pf_mod}.get_tensor_model_parallel_rank", return_value=0),
+            patch.object(pf, "get_tensor_model_parallel_world_size", return_value=1),
+            patch.object(pf, "get_tensor_model_parallel_rank", return_value=0),
         ):
             for layer in (
                 PrepareAndFinalizeWithAllGather(self.moe_config),
@@ -480,8 +481,8 @@ class TestPrepareAndFinalize(unittest.TestCase):
             mock_pcp.reset_mock()
             pcp_layer.set_lora_context(ctx)
             with (
-                patch(f"{pf_mod}.get_pcp_group", return_value=mock_pcp),
-                patch(f"{pf_mod}._EXTRA_CTX", SimpleNamespace(max_tokens_across_pcp=3)),
+                patch.object(pf, "get_pcp_group", return_value=mock_pcp),
+                patch.object(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_pcp=3)),
             ):
                 pcp_layer.prepare(hidden, logits)
             self.assertEqual(
@@ -494,17 +495,17 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 )
 
 
-def _pf_lctx(*, no_lora=False, active=None, loaded=None, ep_slots=None, tokens=None, rep=True, **kw):
+def _pf_lctx(*, tokens, no_lora=False, active=None, loaded=None, ep_slots=None, **kw):
     pw = SimpleNamespace(
         no_lora=no_lora,
         active_lora_slots=set() if active is None else active,
-        token_lora_indices=torch.tensor([] if tokens is None else tokens, dtype=torch.long),
+        token_lora_indices=torch.tensor(tokens, dtype=torch.long),
     )
     return SimpleNamespace(
         punica_wrapper=pw,
         layer_lora_slots=set() if loaded is None else loaded,
         ep_lora_slots=ep_slots,
-        replicated_batch=rep,
+        replicated_batch=True,
         **kw,
     )
 
@@ -602,31 +603,30 @@ class TestSequenceParallelPCP(unittest.TestCase):
             pcp_group.assert_not_called()
 
     def test_ep_path_lora_quant_skip_partial_rank_and_uneven_sp_slicing(self):
-        pf_mod = "vllm_ascend.ops.fused_moe.prepare_finalize"
         inputs, logits = torch.randn(2, 4, dtype=torch.bfloat16), torch.randn(2, 2, dtype=torch.bfloat16)
+
+        def _prepare(ctx, pcp_size, gathered, **kwargs):
+            config = MagicMock(is_sequence_parallel=True, pcp_size=pcp_size, dp_size=1)
+            with (
+                patch.object(pf, "get_dynamic_mx_quant_scale_alg", return_value=0),
+                patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2),
+                patch.object(pf, "get_tensor_model_parallel_rank", return_value=1),
+                patch("torch.ops.vllm.maybe_all_gather_and_maybe_unpad", side_effect=gathered) as gather,
+            ):
+                layer = PrepareAndFinalizeWithAllGather(config)
+                layer.set_lora_context(ctx)
+                return layer.prepare(inputs, logits, **kwargs), gather
+
         g_scale, g_lora = torch.ones(4), torch.tensor([-1, -1, 0, 0], dtype=torch.long)
         for ep_s, no_l, toks, third_out, exp_q in (
             ({0}, False, [-1, -1, 0, 0], g_lora, False),
             (None, True, [-1, -1, -1, -1], g_scale, True),
         ):
             ctx = _pf_lctx(no_lora=no_l, active=set() if no_l else {0}, ep_slots=ep_s, tokens=toks, use_ep=True)
-            with (
-                patch(f"{pf_mod}.get_dynamic_mx_quant_scale_alg", return_value=0),
-                patch(f"{pf_mod}.get_tensor_model_parallel_world_size", return_value=2),
-                patch(f"{pf_mod}.get_tensor_model_parallel_rank", return_value=1),
-                patch(
-                    f"{pf_mod}.torch_npu.npu_dynamic_quant",
-                    return_value=(torch.ones(2, 4, dtype=torch.int8), torch.ones(2)),
-                    create=True,
-                ) as mock_q,
-                patch(
-                    "torch.ops.vllm.maybe_all_gather_and_maybe_unpad",
-                    side_effect=[inputs.repeat(2, 1), logits.repeat(2, 1), third_out],
-                ) as gather,
-            ):
-                layer = PrepareAndFinalizeWithAllGather(MagicMock(is_sequence_parallel=True, pcp_size=1, dp_size=1))
-                layer.set_lora_context(ctx)
-                res = layer.prepare(inputs, logits, quant_type=QuantType.W8A8)
+            quantized = torch.ones(2, 4, dtype=torch.int8), torch.ones(2)
+            with patch.object(pf.torch_npu, "npu_dynamic_quant", return_value=quantized, create=True) as mock_q:
+                gathered = [inputs.repeat(2, 1), logits.repeat(2, 1), third_out]
+                res, gather = _prepare(ctx, 1, gathered, quant_type=QuantType.W8A8)
             self.assertEqual((mock_q.call_count, res.pertoken_scale is g_scale), (int(exp_q), exp_q))
             if not exp_q:
                 self.assertEqual(
@@ -639,21 +639,12 @@ class TestSequenceParallelPCP(unittest.TestCase):
         ctx = _pf_lctx(active={10}, loaded={10}, ep_slots={10}, tokens=g_toks, use_ep=True)
         g_all = torch.tensor(g_toks, dtype=torch.long).repeat(2)
         with (
-            patch(f"{pf_mod}.get_dynamic_mx_quant_scale_alg", return_value=0),
-            patch(f"{pf_mod}.get_tensor_model_parallel_world_size", return_value=2),
-            patch(f"{pf_mod}.get_tensor_model_parallel_rank", return_value=1),
-            patch(f"{pf_mod}.is_forward_context_available", return_value=True),
-            patch(f"{pf_mod}.get_forward_context", return_value=SimpleNamespace(dp_metadata=object())),
-            patch(f"{pf_mod}.get_ep_group", return_value=SimpleNamespace(world_size=4, rank_in_group=3)),
+            patch.object(pf, "is_forward_context_available", return_value=True),
+            patch.object(pf, "get_forward_context", return_value=SimpleNamespace(dp_metadata=object())),
+            patch.object(pf, "get_ep_group", return_value=SimpleNamespace(world_size=4, rank_in_group=3)),
             patch("vllm_ascend.ops.register_custom_ops._get_ep_local_sizes", return_value=[3, 2, 3, 2]),
-            patch(
-                "torch.ops.vllm.maybe_all_gather_and_maybe_unpad",
-                side_effect=[torch.randn(10, 4), torch.randn(10, 2), g_all],
-            ) as gather,
         ):
-            layer = PrepareAndFinalizeWithAllGather(MagicMock(is_sequence_parallel=True, pcp_size=2, dp_size=1))
-            layer.set_lora_context(ctx)
-            layer.prepare(inputs, logits)
+            _, gather = _prepare(ctx, 2, [torch.randn(10, 4), torch.randn(10, 2), g_all])
         self.assertEqual(
             (gather.call_args_list[2].args[0].tolist(), ctx.gathered_lora_indices.tolist()), ([30, 40], g_all.tolist())
         )

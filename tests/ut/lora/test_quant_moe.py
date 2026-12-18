@@ -1,4 +1,4 @@
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -428,35 +428,41 @@ def _make_w4a8_method(**weight_overrides) -> Mock:
 
 
 @contextmanager
-def _patch_quant_moe_runtime(*, comm_type=MoECommType.ALLGATHER, overlap=True):
-    q_in, s_in = torch.ones(2, 4, dtype=torch.int8), torch.ones(2)
-    q_act, s_act = torch.ones(2, 3, dtype=torch.int8), torch.ones(2)
+def _patch_quant_moe_runtime(*, overlap: bool, activation=None):
+    quantized = [(torch.ones(2, width, dtype=torch.int8), torch.ones(2)) for width in (4, 3)]
     gate_up = torch.randn(2, 6, dtype=torch.bfloat16)
     act, down = torch.randn(2, 3, dtype=torch.bfloat16), torch.randn(2, 4, dtype=torch.bfloat16)
     routing, event = (torch.tensor([0, 1]), torch.tensor([0, 1])), object()
     stream = Mock(record_event=Mock(return_value=event))
-    with ExitStack() as stack:
-        stack.enter_context(patch(f"{QUANT_MOE}._EXTRA_CTX", SimpleNamespace(moe_comm_type=comm_type)))
-        dq = stack.enter_context(
-            patch.object(DeviceOperator, "npu_dynamic_quant", side_effect=[(q_in, s_in), (q_act, s_act)])
-        )
-        gmm = stack.enter_context(
-            patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", side_effect=[[gate_up], [down]], create=True)
-        )
-        stack.enter_context(patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down))
-        stack.enter_context(patch(f"{QUANT_MOE}._apply_moe_activation", return_value=act))
-        stack.enter_context(patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=routing))
-        w13 = stack.enter_context(patch(f"{QUANT_MOE}.moe_lora_apply_w13"))
-        w2 = stack.enter_context(patch(f"{QUANT_MOE}.moe_lora_apply_w2"))
-        stack.enter_context(
-            patch(
-                f"{MOE_MLP}.get_ascend_config", return_value=SimpleNamespace(multistream_overlap_shared_expert=overlap)
-            )
-        )
-        stack.enter_context(patch(f"{MOE_MLP}.torch.npu.current_stream", return_value=stream))
+    config = SimpleNamespace(multistream_overlap_shared_expert=overlap)
+    with (
+        patch(f"{QUANT_MOE}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+        patch.object(DeviceOperator, "npu_dynamic_quant", side_effect=quantized) as dq,
+        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", side_effect=[[gate_up], [down]], create=True) as gmm,
+        patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down) as gmm2,
+        patch(f"{QUANT_MOE}._apply_moe_activation", return_value=act, side_effect=activation),
+        patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=routing),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13") as w13,
+        patch(f"{QUANT_MOE}.moe_lora_apply_w2") as w2,
+        patch(f"{MOE_MLP}.get_ascend_config", return_value=config),
+        patch(f"{MOE_MLP}.torch.npu.current_stream", return_value=stream) as current_stream,
+    ):
         yield SimpleNamespace(
             gate_up=gate_up, act=act, down=down, routing=routing, event=event, dq=dq, gmm=gmm, w13=w13, w2=w2
         )
+        gmm2.assert_not_called()
+        if not overlap:
+            current_stream.assert_not_called()
+
+
+def _check_empty_rank(qm, dtype):
+    ctx = SimpleNamespace(use_ep=True, gathered_lora_indices=torch.tensor([0]))
+    empty = _make_w4a8_input(hidden_states=torch.empty(0, 4, dtype=dtype), lora_context=ctx)
+    with _patch_quant_moe_runtime(overlap=False) as rt:
+        out, event = quant_apply_mlp_with_moe_lora(mlp_compute_input=empty, quant_method=qm)
+    assert out.shape == (0, 4) and out.dtype == torch.bfloat16
+    assert event is None and rt.dq.call_count == 0 and not hasattr(ctx, "gathered_lora_indices")
+    rt.gmm.assert_not_called()
 
 
 def test_w4a8_lora_boundaries_situ_and_method_apply() -> None:
@@ -473,11 +479,7 @@ def test_w4a8_lora_boundaries_situ_and_method_apply() -> None:
     rt.w2.assert_called_once_with(mlp_input.lora_context, down_out=rt.down, silu_out=rt.act, lora_routing=rt.routing)
 
     # Empty EP rank resets indices and honors multistream_overlap_shared_expert=False.
-    empty_ctx = SimpleNamespace(use_ep=True, gathered_lora_indices=torch.tensor([0]))
-    empty_in = _make_w4a8_input(hidden_states=torch.empty(0, 4, dtype=torch.bfloat16), lora_context=empty_ctx)
-    with _patch_quant_moe_runtime(overlap=False) as rt:
-        _, out_evt = quant_apply_mlp_with_moe_lora(mlp_compute_input=empty_in, quant_method=qm)
-    assert out_evt is None and rt.dq.call_count == 0 and not hasattr(empty_ctx, "gathered_lora_indices")
+    _check_empty_rank(qm, torch.bfloat16)
 
     # SITU activation and AscendW4A8DynamicFusedMoEMethod.apply lora_context forwarding.
     gate_up = torch.randn(2, 8)
@@ -547,8 +549,7 @@ def test_w4a8_lora_uses_bf16_gmm_boundaries_for_fp16_inputs_and_empty_rank() -> 
 
     def _gmm_overflow_fp16(**kwargs):
         # 65536 is representable in BF16 but overflows FP16 to +inf.
-        val = 65536.0 if kwargs["weight"] is qm.get_mlp_weights.return_value.w1 else 1.5
-        cols = 6 if kwargs["weight"] is qm.get_mlp_weights.return_value.w1 else 4
+        val, cols = (65536.0, 6) if kwargs["weight"] is qm.get_mlp_weights.return_value.w1 else (1.5, 4)
         return [torch.full((2, cols), val, dtype=kwargs["output_dtype"])]
 
     seen_act_dtypes: list[torch.dtype] = []
@@ -558,26 +559,9 @@ def test_w4a8_lora_uses_bf16_gmm_boundaries_for_fp16_inputs_and_empty_rank() -> 
         assert not torch.isinf(gate_up).any() and not torch.isnan(gate_up).any()
         return torch.ones((2, 3), dtype=gate_up.dtype)
 
-    with (
-        patch(f"{QUANT_MOE}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
-        patch.object(
-            DeviceOperator,
-            "npu_dynamic_quant",
-            side_effect=[
-                (torch.ones(2, 4, dtype=torch.int8), torch.ones(2)),
-                (torch.ones(2, 3, dtype=torch.int8), torch.ones(2)),
-            ],
-        ),
-        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", side_effect=_gmm_overflow_fp16, create=True) as gmm,
-        patch(f"{QUANT_MOE}._apply_moe_activation", side_effect=_capture_act),
-        patch(
-            f"{QUANT_MOE}._recover_moe_lora_routing_allgather",
-            return_value=(torch.tensor([0, 1]), torch.tensor([0, 1])),
-        ),
-        patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
-        patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
-        patch(f"{MOE_MLP}.get_ascend_config", return_value=SimpleNamespace(multistream_overlap_shared_expert=False)),
-    ):
+    with _patch_quant_moe_runtime(overlap=False, activation=_capture_act) as rt:
+        gmm = rt.gmm
+        gmm.side_effect = _gmm_overflow_fp16
         output, _ = quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input, quant_method=qm)
 
     assert gmm.call_count == 2
@@ -586,8 +570,4 @@ def test_w4a8_lora_uses_bf16_gmm_boundaries_for_fp16_inputs_and_empty_rank() -> 
     assert seen_act_dtypes == [torch.bfloat16]
     assert output.dtype == torch.bfloat16 and torch.isfinite(output).all()
 
-    empty_ctx = SimpleNamespace(use_ep=True, gathered_lora_indices=torch.tensor([0]))
-    empty_in = _make_w4a8_input(hidden_states=torch.empty(0, 4, dtype=torch.float16), lora_context=empty_ctx)
-    with _patch_quant_moe_runtime(overlap=False):
-        empty_out, _ = quant_apply_mlp_with_moe_lora(mlp_compute_input=empty_in, quant_method=qm)
-    assert empty_out.shape == (0, 4) and empty_out.dtype == torch.bfloat16
+    _check_empty_rank(qm, torch.float16)

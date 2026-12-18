@@ -1,3 +1,7 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
 import torch
 import vllm
 from torch import nn
@@ -277,22 +281,18 @@ class AscendReplicatedLinearWithLoRA(_SingleLinearLoRAWrapper, ReplicatedLinearW
 
 def _expand_skipped_module_names(model: nn.Module, adapter_manager, name: str) -> set[str]:
     """Collect module key variants (direct, stripped model., and text-backbone mm aliases)."""
-    candidates = {name, name.removeprefix("model.")}
+    names = {name}
     get_text_names = getattr(adapter_manager, "_get_text_lora_names", None)
     if callable(get_text_names):
-        for text_name in get_text_names(name):
-            candidates.add(text_name)
-            candidates.add(text_name.removeprefix("model."))
+        names.update(get_text_names(name))
+    # Upstream expands only the first language-model prefix.
     get_mm_mapping = getattr(model, "get_mm_mapping", None)
     if callable(get_mm_mapping):
-        mm_mapping = get_mm_mapping()
-        for mm_prefix in getattr(mm_mapping, "language_model", ()) or ():
-            normalized_prefix = f"{mm_prefix.rstrip('.')}." if mm_prefix else ""
-            if normalized_prefix and name.startswith(normalized_prefix):
-                stripped = name[len(normalized_prefix) :]
-                candidates.add(stripped)
-                candidates.add(stripped.removeprefix("model."))
-    return candidates
+        for mm_prefix in getattr(get_mm_mapping(), "language_model", ()) or ():
+            prefix = f"{mm_prefix.rstrip('.')}." if mm_prefix else ""
+            if prefix and name.startswith(prefix):
+                names.add(name.removeprefix(prefix))
+    return names | {key.removeprefix("model.") for key in names}
 
 
 def _collect_skipped_dp_moe_prefixes(adapter_manager) -> tuple[int, tuple[str, ...]]:
@@ -308,8 +308,7 @@ def _collect_skipped_dp_moe_prefixes(adapter_manager) -> tuple[int, tuple[str, .
     for name, module in model.named_modules():
         if not name or not isinstance(module, moe_types) or name in wrapped_modules:
             continue
-        moe_config = getattr(module, "moe_config", None)
-        dp_size = getattr(moe_config, "dp_size", 1) if moe_config is not None else 1
+        dp_size = getattr(getattr(module, "moe_config", None), "dp_size", 1)
         if dp_size <= 1:
             continue
         max_dp_size = max(max_dp_size, dp_size)
@@ -388,43 +387,35 @@ def validate_unsupported_lora_adapter(
     for key in sorted(loras):
         reason = prefix_reasons.get(key)
         if reason is None:
-            for prefix in ordered_prefixes:
-                if key.startswith(f"{prefix}."):
-                    reason = prefix_reasons[prefix]
-                    break
+            reason = next((prefix_reasons[p] for p in ordered_prefixes if key.startswith(f"{p}.")), None)
         if reason is not None:
             matched_by_reason.setdefault(reason, []).append(key)
     if matched_by_reason:
-        first_reason, matched_keys = min(matched_by_reason.items(), key=lambda item: (item[1][0], item[0]))
+        # Sorted keys make the first inserted reason the first diagnostic.
+        first_reason, matched_keys = next(iter(matched_by_reason.items()))
         raise NotImplementedError(f"{first_reason} Matched adapter key(s): {matched_keys[:3]}.")
 
 
+@dataclass(eq=False, repr=False)
 class _DPMoELoadGuard:
     """Wrap WorkerLoRAManager._load_adapter to reject DP > 1 MoE and unsupported projection adapters."""
 
-    def __init__(
-        self,
-        orig_load_adapter,
-        adapter_manager,
-        skipped_dp_info: tuple[int, tuple[str, ...]],
-        skipped_unsupported_modules: dict[str, str] | None = None,
-    ) -> None:
-        self._orig_load_adapter = orig_load_adapter
-        self._adapter_manager = adapter_manager
-        self._skipped_dp_info = skipped_dp_info
-        self._skipped_unsupported_modules = skipped_unsupported_modules
+    orig_load_adapter: Callable
+    adapter_manager: Any
+    skipped_dp_info: tuple[int, tuple[str, ...]]
+    skipped_unsupported_modules: dict[str, str] | None = None
 
     def __call__(self, lora_request):
-        lora_model = self._orig_load_adapter(lora_request)
+        lora_model = self.orig_load_adapter(lora_request)
         validate_dp_moe_lora_adapter(
-            self._adapter_manager,
+            self.adapter_manager,
             lora_model,
-            skipped_dp_info=self._skipped_dp_info,
+            skipped_dp_info=self.skipped_dp_info,
         )
         validate_unsupported_lora_adapter(
-            self._adapter_manager,
+            self.adapter_manager,
             lora_model,
-            skipped_unsupported_modules=self._skipped_unsupported_modules,
+            skipped_unsupported_modules=self.skipped_unsupported_modules,
         )
         return lora_model
 
@@ -456,8 +447,6 @@ def _guard_upstream_lora_class(cls: object) -> object:
     if getattr(cls, "_ascend_unsupported_lora_guarded", False):
         return cls
 
-    base_cls: type[BaseLinearLayerWithLoRA] = cls
-
     def can_replace_layer(
         sub_cls: type[BaseLinearLayerWithLoRA],
         source_layer: nn.Module,
@@ -468,29 +457,27 @@ def _guard_upstream_lora_class(cls: object) -> object:
     ) -> bool:
         if _get_unsupported_lora_module_reason(source_layer, lora_config) is not None:
             return False
-        for mro_cls in base_cls.__mro__:
-            descriptor = mro_cls.__dict__.get("can_replace_layer")
-            if descriptor is not None:
-                return bool(
-                    descriptor.__get__(None, sub_cls)(
-                        source_layer=source_layer,
-                        lora_config=lora_config,
-                        packed_modules_list=packed_modules_list,
-                        model_config=model_config,
-                        **kwargs,
-                    )
-                )
-        raise AttributeError(f"{base_cls.__name__} has no can_replace_layer")
+        # Delegate descriptor binding to Python, including the actual subclass.
+        return bool(
+            super(guarded_cls, sub_cls).can_replace_layer(
+                source_layer=source_layer,
+                lora_config=lora_config,
+                packed_modules_list=packed_modules_list,
+                model_config=model_config,
+                **kwargs,
+            )
+        )
 
-    return type(
-        f"_AscendGuarded{base_cls.__name__}",
-        (base_cls,),
+    guarded_cls = type(
+        f"_AscendGuarded{cls.__name__}",
+        (cls,),
         {
             "__module__": __name__,
             "_ascend_unsupported_lora_guarded": True,
             "can_replace_layer": classmethod(can_replace_layer),
         },
     )
+    return guarded_cls
 
 
 def refresh_all_lora_classes():

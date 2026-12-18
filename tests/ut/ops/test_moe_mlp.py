@@ -435,12 +435,7 @@ class TestUnquantizedFusedMoEMethod(unittest.TestCase):
         layer = SimpleNamespace(
             w13_weight=torch.randn(2, 8, 16), w2_weight=torch.randn(2, 16, 8), w13_bias=None, w2_bias=None
         )
-        ctx = SimpleNamespace(
-            punica_wrapper=SimpleNamespace(no_lora=True, active_lora_slots=set()),
-            layer_lora_slots={0},
-            use_ep=True,
-            replicated_batch=True,
-        )
+        ctx = _lora_context(loaded={0}, active=set())
         with (
             patch(
                 "vllm_ascend.ops.fused_moe.routed_experts._EXTRA_CTX",
@@ -451,6 +446,16 @@ class TestUnquantizedFusedMoEMethod(unittest.TestCase):
             out = method.apply_gmm1(_mlp_compute_input(layer=layer, lora_context=ctx))
         self.assertEqual(out, "gate_up_out")
         self.assertIsNone(method._lora_routing)
+
+
+def _lora_context(*, loaded, active, **kwargs):
+    return SimpleNamespace(
+        punica_wrapper=SimpleNamespace(no_lora=not active, active_lora_slots=active),
+        layer_lora_slots=loaded,
+        use_ep=True,
+        replicated_batch=True,
+        **kwargs,
+    )
 
 
 class TestApplyMoeMlp(unittest.TestCase):
@@ -583,19 +588,9 @@ class TestApplyMoeMlp(unittest.TestCase):
         self.assertEqual(out, "final_out")
         mock_lora.assert_not_called()
 
-    def _lctx(self, *, no_lora=True, active=None, loaded=None, ep_slots=None, **kw):
-        pw = SimpleNamespace(no_lora=no_lora, active_lora_slots=set() if active is None else active)
-        return SimpleNamespace(
-            punica_wrapper=pw,
-            layer_lora_slots=set() if loaded is None else loaded,
-            ep_lora_slots=ep_slots,
-            use_ep=True,
-            replicated_batch=True,
-            **kw,
-        )
-
     def test_lora_unfused_boundary_and_empty_rows(self):
-        base_ctx, peer_ctx = self._lctx(loaded={0}), self._lctx(no_lora=False, active={0}, ep_slots={0})
+        base_ctx = _lora_context(loaded={0}, active=set(), ep_lora_slots=None)
+        peer_ctx = _lora_context(loaded=set(), active={0}, ep_lora_slots={0})
         for ctx, quant_type, exp_dtype in (
             (base_ctx, QuantType.W4A8, torch.bfloat16),
             (base_ctx, QuantType.W8A8, torch.float16),
@@ -637,14 +632,20 @@ class TestApplyMoeMlp(unittest.TestCase):
         w4a8.use_expert_weight_list, w4a8.is_per_channel_weight = False, True
         w8a8 = AscendW8A8DynamicFusedMoEMethod.__new__(AscendW8A8DynamicFusedMoEMethod)
         w8a8.use_expert_weight_list = False
+
+        def _layer(**scales):
+            return SimpleNamespace(
+                w13_weight=torch.ones(1, 4, 8, dtype=torch.int8),
+                w2_weight=torch.ones(1, 4, 4, dtype=torch.int8),
+                **scales,
+            )
+
         for method, layer, qp in (
             (
                 w4a8,
-                SimpleNamespace(
-                    w13_weight=torch.ones(1, 4, 8, dtype=torch.int8),
+                _layer(
                     w13_weight_scale=torch.ones(1, 8),
                     w13_scale_bias=torch.ones(1, 8),
-                    w2_weight=torch.ones(1, 4, 4, dtype=torch.int8),
                     w2_weight_scale=torch.ones(1, 1, 4),
                     w2_scale_bias=torch.ones(1, 4),
                 ),
@@ -652,25 +653,15 @@ class TestApplyMoeMlp(unittest.TestCase):
             ),
             (
                 w8a8,
-                SimpleNamespace(
-                    w13_weight=torch.ones(1, 4, 8, dtype=torch.int8),
-                    w13_weight_scale_fp32=torch.ones(1, 8),
-                    w2_weight=torch.ones(1, 4, 4, dtype=torch.int8),
-                    w2_weight_scale=torch.ones(1, 4, dtype=torch.bfloat16),
-                ),
+                _layer(w13_weight_scale_fp32=torch.ones(1, 8), w2_weight_scale=torch.ones(1, 4, dtype=torch.bfloat16)),
                 MoEQuantParams(quant_type=QuantType.W8A8),
             ),
         ):
             with patch(f"{MOE_MLP}.maybe_record_event", return_value="evt"):
-                out, _ = apply_moe_mlp(
-                    _mlp_compute_input(
-                        hidden_states=torch.empty(0, 4, dtype=torch.float16),
-                        quant=qp,
-                        layer=layer,
-                        lora_context=base_ctx,
-                    ),
-                    method,
+                inputs = _mlp_compute_input(
+                    hidden_states=torch.empty(0, 4, dtype=torch.float16), quant=qp, layer=layer, lora_context=base_ctx
                 )
+                out, _ = apply_moe_mlp(inputs, method)
             self.assertEqual((out.dtype, out.shape), (torch.bfloat16, (0, 4)))
 
 

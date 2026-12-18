@@ -768,17 +768,22 @@ def test_all2all_unfused_allgather_slicing_and_ep_routing() -> None:
     assert ep_e[:5].tolist() == [0, 1, 0, 1, 0] and ep_l.tolist() == [-1, -1, 0, 1, 1, -1, -1, -1]
 
 
-def test_ep_partial_expert_lora_sync_and_punica_bounds() -> None:
-    w0, w1 = (AscendFusedMoEWithLoRA.__new__(AscendFusedMoEWithLoRA) for _ in range(2))
+def _ep_slot_wrappers() -> list[AscendFusedMoEWithLoRA]:
+    wrappers = []
     with (
         patch(f"{_FM}._assert_ascend_moe_lora_supported"),
         patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
     ):
-        for rank, w in ((0, w0), (1, w1)):
+        for rank in (0, 1):
             base = _make_base_layer(use_ep=True)
-            base.moe_config.moe_parallel_config.ep_rank, base.set_lora_context = rank, Mock()
-            AscendFusedMoEWithLoRA.__init__(w, base)
+            base.moe_config.moe_parallel_config.ep_rank = rank
+            base.set_lora_context = Mock()
+            wrappers.append(AscendFusedMoEWithLoRA(base))
+    return wrappers
 
+
+def test_ep_partial_expert_lora_sync_and_punica_bounds() -> None:
+    w0, w1 = _ep_slot_wrappers()
     reduced: list[list[int]] = []
 
     def _ar(t, op=None, group=None):
@@ -834,18 +839,9 @@ def test_ep_partial_expert_lora_sync_and_punica_bounds() -> None:
 def test_ep_lora_slot_sync_rolls_back_without_deadlock_on_single_rank_error() -> None:
     import threading
 
-    wrappers: list[AscendFusedMoEWithLoRA] = []
-    with (
-        patch(f"{_FM}._assert_ascend_moe_lora_supported"),
-        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
-    ):
-        for rank in (0, 1):
-            w = AscendFusedMoEWithLoRA.__new__(AscendFusedMoEWithLoRA)
-            base = _make_base_layer(use_ep=True)
-            base.moe_config.moe_parallel_config.ep_rank, base.set_lora_context = rank, Mock()
-            AscendFusedMoEWithLoRA.__init__(w, base)
-            w._mock_weight_slot = {0: 0}
-            wrappers.append(w)
+    wrappers = _ep_slot_wrappers()
+    for w in wrappers:
+        w._mock_weight_slot = {0: 0}
 
     barrier = threading.Barrier(2, timeout=5.0)
     pending: list[torch.Tensor] = []
@@ -899,19 +895,16 @@ def test_ep_lora_slot_sync_rolls_back_without_deadlock_on_single_rank_error() ->
         patch(f"{_FM}.get_ep_group", return_value=SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)),
         patch(f"{_FM}.torch.distributed.all_reduce", side_effect=_two_rank_max),
     ):
-        # Case 1: rank 0 fails partial-expert set_lora while rank 1 runs reset_lora.
-        errs = _run_pair(lambda: wrappers[0].set_lora(0, "corrupt", []), lambda: wrappers[1].reset_lora(0))
-        assert isinstance(errs[0], ValueError) and isinstance(errs[1], RuntimeError)
-        assert collective_calls == 2
-        for w in wrappers:
-            assert not w._lora_slots and not w._ep_lora_slots and not w._in_set_lora and w._mock_weight_slot[0] == 0
-
-        # Case 2: rank 0 fails while rank 1 succeeds in set_lora; rank 1 rolls back cleanly.
-        errs = _run_pair(lambda: wrappers[0].set_lora(0, "corrupt", []), lambda: wrappers[1].set_lora(0, "ok", []))
-        assert isinstance(errs[0], ValueError) and isinstance(errs[1], RuntimeError)
-        assert collective_calls == 4
-        for w in wrappers:
-            assert not w._lora_slots and not w._ep_lora_slots and not w._in_set_lora and w._mock_weight_slot[0] == 0
+        # A corrupt local set must roll back both a peer reset and a successful peer set.
+        for peer_op, expected_calls in (
+            (lambda: wrappers[1].reset_lora(0), 2),
+            (lambda: wrappers[1].set_lora(0, "ok", []), 4),
+        ):
+            errs = _run_pair(lambda: wrappers[0].set_lora(0, "corrupt", []), peer_op)
+            assert isinstance(errs[0], ValueError) and isinstance(errs[1], RuntimeError)
+            assert collective_calls == expected_calls
+            for w in wrappers:
+                assert not w._lora_slots and not w._ep_lora_slots and not w._in_set_lora and w._mock_weight_slot[0] == 0
 
         # Subsequent valid partial-expert reload succeeds cleanly.
         errs = _run_pair(lambda: wrappers[0].set_lora(0, "ok", []), lambda: wrappers[1].reset_lora(0))

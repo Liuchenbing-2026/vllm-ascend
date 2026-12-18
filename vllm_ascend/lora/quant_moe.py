@@ -174,11 +174,15 @@ def _validate_dynamic_int8_activations(
         raise NotImplementedError("Dynamic INT8 MoE LoRA requires unquantized activations before expert routing.")
 
 
-def _run_dynamic_int8_act_moe_lora(
+@register_quant_moe_lora_impl(
+    QuantType.W8A8,
+    validate_activation_input=_validate_dynamic_int8_activations,
+)
+def _apply_dynamic_int8_moe_lora(
     mlp_compute_input: MoEMlpComputeInput,
-    quant_method,
+    quant_method=None,
     *,
-    is_w4a8: bool,
+    is_w4a8: bool = False,
 ) -> tuple[torch.Tensor, torch.npu.Event | None]:
     """Run INT8/INT4 base experts with dynamic INT8 activations and BF16/FP16 LoRA boundaries."""
     comm_type = _EXTRA_CTX.moe_comm_type
@@ -363,17 +367,6 @@ def _run_dynamic_int8_act_moe_lora(
 
 
 @register_quant_moe_lora_impl(
-    QuantType.W8A8,
-    validate_activation_input=_validate_dynamic_int8_activations,
-)
-def _apply_dynamic_int8_moe_lora(
-    mlp_compute_input: MoEMlpComputeInput,
-    quant_method=None,
-) -> tuple[torch.Tensor, torch.npu.Event | None]:
-    return _run_dynamic_int8_act_moe_lora(mlp_compute_input, quant_method, is_w4a8=False)
-
-
-@register_quant_moe_lora_impl(
     QuantType.W4A8,
     validate_activation_input=_validate_dynamic_int8_activations,
 )
@@ -381,7 +374,7 @@ def _apply_w4a8_moe_lora(
     mlp_compute_input: MoEMlpComputeInput,
     quant_method=None,
 ) -> tuple[torch.Tensor, torch.npu.Event | None]:
-    return _run_dynamic_int8_act_moe_lora(mlp_compute_input, quant_method, is_w4a8=True)
+    return _apply_dynamic_int8_moe_lora(mlp_compute_input, quant_method, is_w4a8=True)
 
 
 __all__ = [

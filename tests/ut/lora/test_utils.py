@@ -119,34 +119,46 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         lora_utils._all_lora_classes = original
 
 
+def _cpu_punica():
+    punica = object.__new__(PunicaWrapperNPU)
+    PunicaWrapperBase.__init__(punica, 16, 2, "cpu")
+    punica._single_lora_mask = None
+    return punica
+
+
+def _mgr(model, cfg, punica):
+    vcfg = SimpleNamespace(
+        lora_config=cfg,
+        is_lora_enabled=True,
+        parallel_config=SimpleNamespace(enable_expert_parallel=False),
+        model_config=None,
+    )
+    with patch("vllm.lora.model_manager.get_punica_wrapper", return_value=punica):
+        return LRUCacheLoRAModelManager(model, 2, 16, 32, cfg, torch.device("cpu"), vllm_config=vcfg)
+
+
+def _req(aid: int, *keys: str):
+    return SimpleNamespace(loaded_model=SimpleNamespace(id=aid, loras=dict.fromkeys(keys, object())))
+
+
+def _guarded_worker(manager):
+    worker = SimpleNamespace(_adapter_manager=manager, _load_adapter=lambda req: req.loaded_model)
+    au.install_dp_moe_lora_load_guard(worker)
+    return worker
+
+
 def test_dp_gt1_skips_moe_wrapping_and_rejects_expert_adapters() -> None:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-    punica = object.__new__(PunicaWrapperNPU)
-    PunicaWrapperBase.__init__(punica, 16, 2, "cpu")
-    punica._single_lora_mask = None
-
-    def _mgr(model, cfg):
-        vcfg = SimpleNamespace(
-            lora_config=cfg,
-            is_lora_enabled=True,
-            parallel_config=SimpleNamespace(enable_expert_parallel=False),
-            model_config=None,
-        )
-        with patch("vllm.lora.model_manager.get_punica_wrapper", return_value=punica):
-            return LRUCacheLoRAModelManager(model, 2, 16, 32, cfg, torch.device("cpu"), vllm_config=vcfg)
-
-    def _req(aid: int, *keys: str):
-        return SimpleNamespace(loaded_model=SimpleNamespace(id=aid, loras=dict.fromkeys(keys, object())))
-
+    punica = _cpu_punica()
     cfg = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16, max_cpu_loras=2)
     original = lora_utils._all_lora_classes
     try:
         au.refresh_all_lora_classes()
         model = _fake_moe_model(dp_size=2)
-        mgr = _mgr(model, cfg)
+        mgr = _mgr(model, cfg, punica)
         expected_mods = {"model.layers.0.self_attn.wq_a", "model.layers.0.mlp.shared_experts.down_proj"}
         assert set(mgr.modules) == expected_mods
         assert all(isinstance(mgr.modules[k], au.AscendReplicatedLinearWithLoRA) for k in expected_mods)
@@ -155,8 +167,7 @@ def test_dp_gt1_skips_moe_wrapping_and_rejects_expert_adapters() -> None:
         dummy = mgr.create_dummy_lora(1, 4, model.embedding_modules)
         assert set(dummy.loras) == expected_mods and mgr.add_adapter(dummy) and mgr.activate_adapter(1)
 
-        wm = SimpleNamespace(_adapter_manager=mgr, _load_adapter=lambda req: req.loaded_model)
-        au.install_dp_moe_lora_load_guard(wm)
+        wm = _guarded_worker(mgr)
         assert wm._load_adapter(_req(1, *expected_mods)).id == 1
         for bad in (
             "model.layers.0.mlp.experts.0.gate_proj",
@@ -166,17 +177,15 @@ def test_dp_gt1_skips_moe_wrapping_and_rejects_expert_adapters() -> None:
             with pytest.raises(NotImplementedError, match="data_parallel_size > 1"):
                 wm._load_adapter(_req(2, "model.layers.0.self_attn.wq_a", bad))
 
-        mm_wm = SimpleNamespace(
-            _adapter_manager=SimpleNamespace(
+        mm_wm = _guarded_worker(
+            SimpleNamespace(
                 model=_fake_moe_model(dp_size=2, multimodal=True),
                 modules={"language_model.model.layers.0.self_attn.wq_a": object()},
                 _get_text_lora_names=lambda n: ["model.layers.0.mlp.experts"] if n.endswith("experts") else [],
-            ),
-            _load_adapter=lambda _r: SimpleNamespace(id=5, loras={"model.layers.0.mlp.experts.0.gate_proj": object()}),
+            )
         )
-        au.install_dp_moe_lora_load_guard(mm_wm)
         with pytest.raises(NotImplementedError, match="data_parallel_size > 1"):
-            mm_wm._load_adapter(SimpleNamespace())
+            mm_wm._load_adapter(_req(5, "model.layers.0.mlp.experts.0.gate_proj"))
 
         def _dp1_load(req):
             return req.loaded_model
@@ -193,6 +202,7 @@ def test_dp_gt1_skips_moe_wrapping_and_rejects_expert_adapters() -> None:
                 LoRAConfig(
                     max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16, max_cpu_loras=2, target_modules=["experts"]
                 ),
+                punica,
             )
 
         runner = object.__new__(NPUModelRunner)
@@ -209,9 +219,7 @@ def test_dp_gt1_skips_moe_wrapping_and_rejects_expert_adapters() -> None:
 
 
 def test_unsupported_wo_a_skips_wrapping_allows_wq_a_and_rejects_wo_a_adapter() -> None:
-    punica = object.__new__(PunicaWrapperNPU)
-    PunicaWrapperBase.__init__(punica, 16, 2, "cpu")
-    punica._single_lora_mask = None
+    punica = _cpu_punica()
 
     def _col_wo_a(prefix: str, n_local_groups: int) -> torch.nn.Module:
         layer = object.__new__(maybe_get_oot_by_class(lin.ColumnParallelLinear))
@@ -234,9 +242,6 @@ def test_unsupported_wo_a_skips_wrapping_allows_wq_a_and_rejects_wo_a_adapter() 
         layer.weight = torch.nn.Parameter(torch.zeros(8, 8, dtype=torch.bfloat16))
         return layer
 
-    def _req(aid: int, *keys: str):
-        return SimpleNamespace(loaded_model=SimpleNamespace(id=aid, loras=dict.fromkeys(keys, object())))
-
     original = lora_utils._all_lora_classes
     try:
         au.refresh_all_lora_classes()
@@ -250,24 +255,16 @@ def test_unsupported_wo_a_skips_wrapping_allows_wq_a_and_rejects_wo_a_adapter() 
                 max_cpu_loras=2,
                 fully_sharded_loras=fully_sharded,
             )
-            vcfg = SimpleNamespace(
-                lora_config=cfg,
-                is_lora_enabled=True,
-                parallel_config=SimpleNamespace(enable_expert_parallel=False),
-                model_config=None,
-            )
             with (
-                patch("vllm.lora.model_manager.get_punica_wrapper", return_value=punica),
                 patch("vllm_ascend.lora.utils.oproj_tp_enable", return_value=False),
                 patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
                 patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
             ):
-                mgr = LRUCacheLoRAModelManager(model, 2, 16, 32, cfg, torch.device("cpu"), vllm_config=vcfg)
+                mgr = _mgr(model, cfg, punica)
                 assert "model.layers.0.self_attn.wq_a" in mgr.modules
                 assert "model.layers.0.self_attn.wo_a" not in mgr.modules
 
-                wm = SimpleNamespace(_adapter_manager=mgr, _load_adapter=lambda req: req.loaded_model)
-                au.install_dp_moe_lora_load_guard(wm)
+                wm = _guarded_worker(mgr)
                 assert wm._load_adapter(_req(1, "model.layers.0.self_attn.wq_a")).id == 1
                 with pytest.raises(NotImplementedError, match="wo_a"):
                     wm._load_adapter(_req(2, "model.layers.0.self_attn.wq_a", "model.layers.0.self_attn.wo_a"))
