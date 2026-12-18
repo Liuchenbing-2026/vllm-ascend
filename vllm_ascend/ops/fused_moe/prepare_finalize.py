@@ -58,22 +58,19 @@ def _slice_ep_sp_lora_indices(
     if local_sp_tokens == 0:
         return torch.empty((0,), dtype=torch.long, device=device)
     total_sp_tokens = local_sp_tokens * tp_size
-    sp_offset = tp_rank * local_sp_tokens
+    sp_offset = tp_rank * local_sp_tokens if tp_size > 1 else 0
     valid_tokens = total_sp_tokens
     if tp_size > 1 and is_forward_context_available():
         dp_metadata = get_forward_context().dp_metadata
         num_tokens_across_dp = getattr(dp_metadata, "num_tokens_across_dp_cpu", None)
         if num_tokens_across_dp is not None and len(num_tokens_across_dp) == 1:
             valid_tokens = min(total_sp_tokens, int(num_tokens_across_dp[0]))
-    token_indices = lora_context.punica_wrapper.token_lora_indices
-    sliced = token_indices[:valid_tokens]
-    missing = total_sp_tokens - sliced.numel()
+    indices = lora_context.punica_wrapper.token_lora_indices[:valid_tokens]
+    sliced = indices[sp_offset : sp_offset + local_sp_tokens]
+    missing = local_sp_tokens - sliced.numel()
     if missing > 0:
         sliced = torch.nn.functional.pad(sliced, (0, missing), value=-1)
-    sliced = sliced.to(dtype=torch.long, device=device)
-    if tp_size > 1:
-        sliced = sliced[sp_offset : sp_offset + local_sp_tokens]
-    return sliced.contiguous()
+    return sliced.to(dtype=torch.long, device=device).contiguous()
 
 
 class PrepareAndFinalize(ABC):
@@ -561,21 +558,22 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
         pertoken_scale = None
-        if not has_lora(self.lora_context):
-            if quant_type == QuantType.W8A8:
-                hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-            elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
-                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                    hidden_states,
-                    dst_type=torch.float8_e4m3fn,
-                    scale_alg=self.dynamic_mx_quant_scale_alg,
-                )
-            elif quant_type == QuantType.W4A4MXFP:
-                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                    hidden_states,
-                    dst_type=torch_npu.float4_e2m1fn_x2,
-                    round_mode="round",
-                )
+        if has_lora(self.lora_context):
+            quant_type = QuantType.NONE
+        if quant_type == QuantType.W8A8:
+            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+        elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
+            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                hidden_states,
+                dst_type=torch.float8_e4m3fn,
+                scale_alg=self.dynamic_mx_quant_scale_alg,
+            )
+        elif quant_type == QuantType.W4A4MXFP:
+            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                hidden_states,
+                dst_type=torch_npu.float4_e2m1fn_x2,
+                round_mode="round",
+            )
 
         hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states)
         router_logits = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(router_logits)

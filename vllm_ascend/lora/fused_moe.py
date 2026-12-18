@@ -406,12 +406,10 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.n_slices = self.local_num_experts * (self._w13_slices + 1)
         # Preserve model-manager-visible submodule paths (shared experts and
         # router gate) so LoRAModelManager discovers and rewires aliases cleanly.
-        shared_experts = getattr(base_layer, "_shared_experts", None)
-        if shared_experts is not None:
-            self._shared_experts = shared_experts
-        gate = getattr(base_layer, "gate", None)
-        if gate is not None:
-            self.gate = gate
+        for name in ("_shared_experts", "gate"):
+            module = getattr(base_layer, name, None)
+            if module is not None:
+                setattr(self, name, module)
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
@@ -430,35 +428,24 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
 
     def _build_lora_context(self):
         lora_context = super()._build_lora_context()
-        ep_rank = self.moe_config.moe_parallel_config.ep_rank
         # Keep the LoRA weight tensors and Punica wrapper shared with the upstream
         # context. dataclasses.asdict() would deep-copy them.
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
-        return AscendMoELoRAContext(
-            **upstream_fields,
-            use_ep=self.use_ep,
-            ep_rank=ep_rank,
-        )
+        return AscendMoELoRAContext(**upstream_fields, use_ep=self.use_ep, ep_rank=super().ep_rank)
 
     @property
     def use_ep(self) -> bool:
         # Under DP > 1 guard, disable EP weight slicing so every rank inspects
         # the full global expert set identically in set_lora() with zero collectives.
-        if self._dp_passthrough_guard:
-            return False
-        return super().use_ep
+        return not self._dp_passthrough_guard and super().use_ep
 
     @property
     def ep_rank(self) -> int:
-        if self._dp_passthrough_guard:
-            return 0
-        return super().ep_rank
+        return 0 if self._dp_passthrough_guard else super().ep_rank
 
     @property
     def local_num_experts(self) -> int:
-        if self._dp_passthrough_guard:
-            return self.global_num_experts
-        return super().local_num_experts
+        return self.global_num_experts if self._dp_passthrough_guard else super().local_num_experts
 
     def create_lora_weights(
         self,
@@ -476,31 +463,28 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.adapter_enabled = torch.zeros(max_loras + 1, dtype=torch.int, device="cpu")
         dtype = lora_config.lora_dtype
         num_experts = self.local_num_experts
-        w13_a = torch.empty((0, self.hidden_size), dtype=dtype, device="cpu")
-        w13_b = torch.empty((self.intermediate_size_per_partition, 0), dtype=dtype, device="cpu")
-        w13_factor = 2 if self.moe_config.is_act_and_mul else 1
-        w13_b_out = (
-            w13_factor * self.intermediate_size_per_partition
-            if isinstance(self, FusedMoE3DWithLoRA)
-            else self.intermediate_size_per_partition
-        )
-        w2_a = torch.empty((0, self.intermediate_size_per_partition), dtype=dtype, device="cpu")
-        w2_b = torch.empty((self.hidden_size, 0), dtype=dtype, device="cpu")
-        self.w13_lora_a_stacked = tuple(
-            torch.empty((1, num_experts, 0, self.hidden_size), dtype=dtype, device="cpu")
-            for _ in range(self._w13_slices)
-        )
-        self.w13_lora_b_stacked = tuple(
-            torch.empty((1, num_experts, w13_b_out, 0), dtype=dtype, device="cpu") for _ in range(self._w13_slices)
-        )
-        self.w2_lora_a_stacked = (
-            torch.empty((1, num_experts, 0, self.intermediate_size_per_partition), dtype=dtype, device="cpu"),
-        )
-        self.w2_lora_b_stacked = (torch.empty((1, num_experts, self.hidden_size, 0), dtype=dtype, device="cpu"),)
-        slot_a = [w13_a, w2_a, *([w13_a] if self._w13_slices == 2 else [])]
-        slot_b = [w13_b, w2_b, *([w13_b] if self._w13_slices == 2 else [])]
-        self.lora_a_stacked = slot_a * (max_loras * num_experts)
-        self.lora_b_stacked = slot_b * (max_loras * num_experts)
+        hidden = self.hidden_size
+        intermediate = self.intermediate_size_per_partition
+        w13_b_out = intermediate
+        if isinstance(self, FusedMoE3DWithLoRA) and self.moe_config.is_act_and_mul:
+            w13_b_out = 2 * intermediate
+
+        def stacked(rows: int, cols: int, slices: int = 1) -> tuple[torch.Tensor, ...]:
+            return tuple(torch.empty((1, num_experts, rows, cols), dtype=dtype, device="cpu") for _ in range(slices))
+
+        self.w13_lora_a_stacked = stacked(0, hidden, self._w13_slices)
+        self.w13_lora_b_stacked = stacked(w13_b_out, 0, self._w13_slices)
+        self.w2_lora_a_stacked = stacked(0, intermediate)
+        self.w2_lora_b_stacked = stacked(hidden, 0)
+
+        def slots(w13_shape: tuple[int, int], w2_shape: tuple[int, int]) -> list[torch.Tensor]:
+            w13 = torch.empty(w13_shape, dtype=dtype, device="cpu")
+            w2 = torch.empty(w2_shape, dtype=dtype, device="cpu")
+            slot = [w13, w2, w13] if self._w13_slices == 2 else [w13, w2]
+            return slot * (max_loras * num_experts)
+
+        self.lora_a_stacked = slots((0, hidden), (0, intermediate))
+        self.lora_b_stacked = slots((intermediate, 0), (hidden, 0))
 
     def reset_lora(self, index: int) -> None:
         if self._dp_passthrough_guard:

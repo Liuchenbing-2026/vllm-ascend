@@ -214,16 +214,16 @@ class AscendGateLinearWithLoRA(ReplicatedLinearWithLoRA):
             return output
 
         original_shape = output.shape if output.ndim == 3 else None
-        output_2d = output.flatten(0, 1) if x.ndim == 3 and output.ndim == 3 else output
-        x_2d = x.flatten(0, 1) if x.ndim == 3 and output.ndim == 3 else x
+        if x.ndim == 3 and original_shape is not None:
+            x, output = x.flatten(0, 1), output.flatten(0, 1)
 
         # Ascend bgmv_expand/sgmv_expand and Triton lora_linear only write
         # half/bf16 outputs, while AscendGateLinear defaults out_dtype to fp32.
         # Compute the LoRA delta in lora_dtype and accumulate into the fp32
         # router logits without quantizing the base logits.
         lora_dtype = self.lora_b_stacked[0].dtype
-        lora_x = x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype)
-        delta = torch.zeros(output_2d.shape, dtype=lora_dtype, device=output_2d.device)
+        lora_x = x if x.dtype == lora_dtype else x.to(lora_dtype)
+        delta = torch.zeros(output.shape, dtype=lora_dtype, device=output.device)
         lora_delta: torch.Tensor | None = self.punica_wrapper.add_lora_linear(
             delta,
             lora_x,
@@ -234,11 +234,8 @@ class AscendGateLinearWithLoRA(ReplicatedLinearWithLoRA):
         )
         if not current_platform.can_update_inplace() and lora_delta is not None:
             delta = lora_delta
-        output_2d.add_(delta.to(output_2d.dtype))
-
-        if original_shape is not None:
-            output = output_2d.reshape(original_shape)
-        return output
+        output.add_(delta.to(output.dtype))
+        return output.reshape(original_shape) if original_shape is not None else output
 
     @classmethod
     def can_replace_layer(

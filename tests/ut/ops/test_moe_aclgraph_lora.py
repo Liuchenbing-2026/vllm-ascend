@@ -105,14 +105,9 @@ def test_shared_expert_and_router_gate_lora_bypass_quant_and_fp32_shortcuts() ->
     se.quant_type = QuantType.W8A8MXFP
     assert se._can_fuse_w8a8_mxfp_activation(torch.randn(2, 32, dtype=torch.bfloat16)) is False
 
-    # Real LoRAModelManager._create_lora_modules() wrapping of a block sharing
-    # `mlp.gate` and `mlp.experts.gate` across default and exact target_modules
-    # filters (including nested Qwen4Exp `model.layers.0.mlp.gate` paths):
-    # must match AscendGateLinear via AscendGateLinearWithLoRA, keep
-    # `runner.gate is mlp.gate` on both vLLM v0.35.0 and main, and produce a
-    # non-zero FP32 router delta through AscendMoERunner.
+    # The real manager must preserve the gate alias for all target filters on both pins.
     from vllm.lora.layers import ReplicatedLinearWithLoRA
-    from vllm.lora.model_manager import LoRAModelManager
+    from vllm.lora.model_manager import DEFAULT_LANGUAGE_WRAPPER_KEY, LoRAModelManager
     from vllm.model_executor.custom_op import op_registry_oot
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
@@ -132,38 +127,7 @@ def test_shared_expert_and_router_gate_lora_bypass_quant_and_fp32_shortcuts() ->
             y.add_(delta.to(y.dtype) * scale)
             return y
 
-    class _Block(torch.nn.Module):
-        def __init__(self, gate_mod: torch.nn.Module, runner_mod: torch.nn.Module) -> None:
-            super().__init__()
-            self.gate = gate_mod
-            self.experts = runner_mod
-
-    class _Layer(torch.nn.Module):
-        def __init__(self, gate_mod: torch.nn.Module, runner_mod: torch.nn.Module) -> None:
-            super().__init__()
-            self.mlp = _Block(gate_mod, runner_mod)
-
-    class _NestedModel(torch.nn.Module):
-        def __init__(self, gate_mod: torch.nn.Module, runner_mod: torch.nn.Module) -> None:
-            super().__init__()
-            self.config = None
-            self.model = torch.nn.Module()
-            self.model.layers = torch.nn.ModuleList([_Layer(gate_mod, runner_mod)])
-
-    cases = (
-        (None, True),
-        (["gate", "experts"], True),
-        (["model.layers.0.mlp.gate", "experts"], True),
-        (["model.layers.0.mlp.gate"], False),
-        (["model.layers.0.mlp.gate", "model.layers.0.mlp.experts.gate"], False),
-    )
-    gx = torch.ones((2, 8), dtype=torch.bfloat16)
-    lora_a = torch.ones((8, 8), dtype=torch.bfloat16)
-    lora_b = torch.full((4, 8), 0.25, dtype=torch.bfloat16)
-    lora_delta = (gx.float() @ lora_a.float().t()) @ lora_b.float().t()
-    assert lora_delta.abs().sum().item() > 0
-
-    for target_modules, expect_moe_wrapped in cases:
+    def _make_gate_model():
         real_gate = object.__new__(AscendGateLinear)
         torch.nn.Module.__init__(real_gate)
         real_gate.input_size = 8
@@ -196,21 +160,39 @@ def test_shared_expert_and_router_gate_lora_bypass_quant_and_fp32_shortcuts() ->
             is_lora_enabled=True,
             moe_parallel_config=SimpleNamespace(tp_size=1, tp_rank=0, ep_size=1, ep_rank=0, use_ep=False),
         )
+        model = torch.nn.Module()
+        model.config = None
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        mlp = torch.nn.Module()
+        model.model.layers[0].mlp = mlp
+        mlp.gate = real_gate
+        mlp.experts = runner
+        return model, mlp, real_gate, runner
 
-        model = _NestedModel(real_gate, runner)
-        mlp = model.model.layers[0].mlp
+    cases = (
+        (None, True),
+        (["gate", "experts"], True),
+        (["model.layers.0.mlp.gate", "experts"], True),
+        (["model.layers.0.mlp.gate"], False),
+        (["model.layers.0.mlp.gate", "model.layers.0.mlp.experts.gate"], False),
+    )
+    gx = torch.ones((2, 8), dtype=torch.bfloat16)
+    lora_a = torch.ones((8, 8), dtype=torch.bfloat16)
+    lora_b = torch.full((4, 8), 0.25, dtype=torch.bfloat16)
+    lora_delta = (gx.float() @ lora_a.float().t()) @ lora_b.float().t()
+    assert lora_delta.abs().sum().item() > 0
+
+    for target_modules, expect_moe_wrapped in cases:
+        model, mlp, real_gate, runner = _make_gate_model()
         simple_punica = _SimplePunica()
-        orig_classes = vllm.lora.utils._all_lora_classes
-        orig_oot = dict(op_registry_oot)
-        try:
-            op_registry_oot["ReplicatedLinear"] = AscendReplicatedLinear
-            op_registry_oot["GateLinear"] = AscendGateLinear
+        with (
+            patch.dict(op_registry_oot, ReplicatedLinear=AscendReplicatedLinear, GateLinear=AscendGateLinear),
+            patch.object(vllm.lora.utils, "_all_lora_classes", vllm.lora.utils._all_lora_classes),
+        ):
             refresh_all_lora_classes()
             lora_cfg = LoRAConfig(
-                max_loras=1,
-                max_lora_rank=8,
-                lora_dtype=torch.bfloat16,
-                target_modules=target_modules,
+                max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16, target_modules=target_modules
             )
             assert not ReplicatedLinearWithLoRA.can_replace_layer(real_gate, lora_cfg, [], model_config=None)
 
@@ -223,12 +205,8 @@ def test_shared_expert_and_router_gate_lora_bypass_quant_and_fp32_shortcuts() ->
             manager._is_3d_moe_model = False
             manager._is_non_gated_moe = False
             manager.modules = {}
-            manager.punica_wrapper = simple_punica  # type: ignore[assignment]
-            manager._get_punica_wrapper = lambda _name, p=simple_punica: p  # type: ignore[method-assign]
-            manager.register_module = (  # type: ignore[method-assign]
-                lambda name, mod, m=manager: m.modules.__setitem__(name, mod)
-            )
-            manager._register_packed_modules = lambda _name, _mod: None  # type: ignore[method-assign]
+            manager.supports_mm = False
+            manager.punica_wrapper_mapping = {DEFAULT_LANGUAGE_WRAPPER_KEY: simple_punica}
             manager._create_lora_modules()
 
             assert isinstance(mlp.gate, AscendGateLinearWithLoRA)
@@ -243,10 +221,6 @@ def test_shared_expert_and_router_gate_lora_bypass_quant_and_fp32_shortcuts() ->
             else:
                 assert mlp.experts is runner
                 assert not expect_moe_wrapped
-        finally:
-            op_registry_oot.clear()
-            op_registry_oot.update(orig_oot)
-            vllm.lora.utils._all_lora_classes = orig_classes
 
         mlp.gate.set_lora(0, lora_a, lora_b)
         base_logits = torch.nn.functional.linear(gx.float(), real_gate.weight)
@@ -278,15 +252,13 @@ def test_shared_expert_and_router_gate_lora_bypass_quant_and_fp32_shortcuts() ->
         real_gate.out_dtype = torch.float32
 
 
-def test_prepare_allgather_ep_group_skips_dynamic_quant_only_when_lora_active(monkeypatch) -> None:
+def test_prepare_allgather_ep_group_skips_dynamic_quant_only_when_lora_active() -> None:
     prep = object.__new__(PrepareAndFinalizeWithAllGather)
-    monkeypatch.setattr(prep, "dynamic_mx_quant_scale_alg", 0, raising=False)
+    prep.dynamic_mx_quant_scale_alg = 0
     x = torch.randn(2, 8, dtype=torch.bfloat16)
     logits = torch.randn(2, 4, dtype=torch.bfloat16)
 
-    # Active LoRA batch skips pre-dispatch dynamic quantization across all quant types.
-    active_ctx = SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=False))
-    monkeypatch.setattr(prep, "lora_context", active_ctx, raising=False)
+    prep.lora_context = SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=False))
     with (
         patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu") as mock_npu,
         patch(
@@ -297,55 +269,38 @@ def test_prepare_allgather_ep_group_skips_dynamic_quant_only_when_lora_active(mo
         for qtype in (QuantType.W8A8, QuantType.W8A8MXFP, QuantType.W4A8MXFP, QuantType.W4A4MXFP):
             out = prep._prepare_with_ep_group(x, logits, qtype)
             assert out.pertoken_scale is None
-    mock_npu.npu_dynamic_quant.assert_not_called()
-    mock_npu.npu_dynamic_mx_quant.assert_not_called()
+        mock_npu.npu_dynamic_quant.assert_not_called()
+        mock_npu.npu_dynamic_mx_quant.assert_not_called()
 
-    # Base-only batch (no_lora=True) preserves pre-dispatch INT8 dynamic quantization.
-    inactive_ctx = SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=True))
-    monkeypatch.setattr(prep, "lora_context", inactive_ctx, raising=False)
-    fake_scale = torch.ones(2, dtype=torch.float32)
-    with (
-        patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu") as mock_npu,
-        patch(
-            "vllm_ascend.ops.fused_moe.prepare_finalize.torch.ops.vllm.maybe_all_gather_and_maybe_unpad",
-            side_effect=lambda t: t,
-        ),
-    ):
+        # A base-only batch must still quantize after an active batch.
+        prep.lora_context.punica_wrapper.no_lora = True
+        fake_scale = torch.ones(2, dtype=torch.float32)
         mock_npu.npu_dynamic_quant.return_value = (x.to(torch.int8), fake_scale)
         out = prep._prepare_with_ep_group(x, logits, QuantType.W8A8)
         assert out.pertoken_scale is fake_scale
-    mock_npu.npu_dynamic_quant.assert_called_once()
+        mock_npu.npu_dynamic_quant.assert_called_once()
 
 
 def test_ep_lora_selects_allgather_under_aclgraph_and_recovers_ep_routing() -> None:
-    def _make_ep_cfg(
-        *,
-        cudagraph_mode: CUDAGraphMode | None,
-        world_size: int = 2,
-        dp_size: int = 1,
-        enable_ep: bool = True,
-        lora: bool = True,
-    ) -> Any:
+    def _make_ep_cfg(mode, *, dp_size=1, enable_ep=True, lora=True):
         return SimpleNamespace(
             lora_config=object() if lora else None,
-            compilation_config=(SimpleNamespace(cudagraph_mode=cudagraph_mode) if cudagraph_mode is not None else None),
+            compilation_config=SimpleNamespace(cudagraph_mode=mode) if mode is not None else None,
             parallel_config=SimpleNamespace(
                 prefill_context_parallel_size=1,
                 enable_expert_parallel=enable_ep,
-                tensor_parallel_size=world_size // dp_size,
+                tensor_parallel_size=2 // dp_size,
                 data_parallel_size=dp_size,
-                world_size_across_dp=world_size,
+                world_size_across_dp=2,
                 pipeline_parallel_size=1,
             ),
             model_config=SimpleNamespace(is_moe=True),
             speculative_config=SimpleNamespace(draft_model_config=object()),
         )
 
-    ep_eager_cfg = _make_ep_cfg(cudagraph_mode=CUDAGraphMode.NONE)
-    ep_no_comp_cfg = _make_ep_cfg(cudagraph_mode=None)
-    ep_dp2_cfg = _make_ep_cfg(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, world_size=2, dp_size=2)
-    tp_cfg = _make_ep_cfg(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, enable_ep=False)
-    no_lora_cfg = _make_ep_cfg(cudagraph_mode=CUDAGraphMode.NONE, lora=False)
+    ep_dp2_cfg = _make_ep_cfg(CUDAGraphMode.FULL_DECODE_ONLY, dp_size=2)
+    tp_cfg = _make_ep_cfg(CUDAGraphMode.FULL_DECODE_ONLY, enable_ep=False)
+    no_lora_cfg = _make_ep_cfg(CUDAGraphMode.NONE, lora=False)
 
     with (
         patch("vllm_ascend.ascend_forward_context.is_moe_model", return_value=True),
@@ -357,21 +312,18 @@ def test_ep_lora_selects_allgather_under_aclgraph_and_recovers_ep_routing() -> N
             return_value=SimpleNamespace(moe_comm_policy=MoECommPolicy.ALLGATHER),
         ),
     ):
-        for eager_cfg in (ep_eager_cfg, ep_no_comp_cfg):
-            assert select_ep_lora_moe_comm_type(eager_cfg) is MoECommType.ALLTOALL
-            assert select_moe_comm_method(8, eager_cfg) is MoECommType.ALLTOALL
-            assert select_moe_comm_method(8, eager_cfg, is_draft_model=True) is MoECommType.ALLTOALL
-
-        for graph_mode in (
-            CUDAGraphMode.PIECEWISE,
-            CUDAGraphMode.FULL,
-            CUDAGraphMode.FULL_DECODE_ONLY,
-            CUDAGraphMode.FULL_AND_PIECEWISE,
+        for mode, expected in (
+            (CUDAGraphMode.NONE, MoECommType.ALLTOALL),
+            (None, MoECommType.ALLTOALL),
+            (CUDAGraphMode.PIECEWISE, MoECommType.ALLGATHER),
+            (CUDAGraphMode.FULL, MoECommType.ALLGATHER),
+            (CUDAGraphMode.FULL_DECODE_ONLY, MoECommType.ALLGATHER),
+            (CUDAGraphMode.FULL_AND_PIECEWISE, MoECommType.ALLGATHER),
         ):
-            graph_cfg = _make_ep_cfg(cudagraph_mode=graph_mode)
-            assert select_ep_lora_moe_comm_type(graph_cfg) is MoECommType.ALLGATHER
-            assert select_moe_comm_method(8, graph_cfg) is MoECommType.ALLGATHER
-            assert select_moe_comm_method(8, graph_cfg, is_draft_model=True) is MoECommType.ALLGATHER
+            cfg = _make_ep_cfg(mode)
+            assert select_ep_lora_moe_comm_type(cfg) is expected, mode
+            assert select_moe_comm_method(8, cfg) is expected, mode
+            assert select_moe_comm_method(8, cfg, is_draft_model=True) is expected, mode
 
         assert select_ep_lora_moe_comm_type(ep_dp2_cfg) is None
         assert select_moe_comm_method(8, ep_dp2_cfg) is MoECommType.ALLGATHER
@@ -443,37 +395,34 @@ def test_dp_gt1_moe_lora_guard_allows_attention_only_and_rejects_routed_weights(
         with pytest.raises(ValueError, match="Routed-expert MoE LoRA is not supported when data_parallel_size > 1"):
             rank_wrapper.set_lora(0, sliced_a, zero_b)
 
-    orig_classes = vllm.lora.utils._all_lora_classes
-    try:
-        vllm.lora.utils._all_lora_classes = (FusedMoEWithLoRA, FusedMoE3DWithLoRA, *orig_classes)
+    classes = (FusedMoEWithLoRA, FusedMoE3DWithLoRA, *vllm.lora.utils._all_lora_classes)
+    with patch.object(vllm.lora.utils, "_all_lora_classes", classes):
         refresh_all_lora_classes()
         assert FusedMoEWithLoRA not in vllm.lora.utils._all_lora_classes
         assert FusedMoE3DWithLoRA not in vllm.lora.utils._all_lora_classes
         assert AscendFusedMoEWithLoRA in vllm.lora.utils._all_lora_classes
         assert AscendFusedMoE3DWithLoRA in vllm.lora.utils._all_lora_classes
-    finally:
-        vllm.lora.utils._all_lora_classes = orig_classes
 
 
 def test_all2all_prepare_replace_allreduce_populates_sp_lora_indices_and_empty_rank() -> None:
-    def _make_prep(tp_size: int, tp_rank: int) -> PrepareAndFinalizeWithAll2All:
+    def _prepare(rank, indices, rows):
         prep = object.__new__(PrepareAndFinalizeWithAll2All)
         prep.moe_config = SimpleNamespace(dp_size=1)  # type: ignore[assignment]
-        prep.tp_size = tp_size
-        prep.tp_rank = tp_rank
-        prep.lora_context = None
-        return prep
+        prep.tp_size = 2
+        prep.tp_rank = rank
+        ctx = SimpleNamespace(local_num_experts=2, punica_wrapper=SimpleNamespace(token_lora_indices=indices))
+        prep.set_lora_context(ctx)
+        prep.prepare(
+            torch.randn(rows, 4, dtype=torch.bfloat16),
+            torch.randn(rows, 4, dtype=torch.bfloat16),
+            replace_allreduce=True,
+        )
+        return ctx
 
     # Uniform FlashComm1 SP with tail padding (3 valid tokens padded to 4 across TP=2) masks tail as -1.
     dp_meta_pad = SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([3], dtype=torch.int32))
     token_indices = torch.tensor([0, 1, 2, 9, 9], dtype=torch.long)
     for rank, expected in ((0, [0, 1]), (1, [2, -1])):
-        prep = _make_prep(tp_size=2, tp_rank=rank)
-        ctx = SimpleNamespace(
-            local_num_experts=2,
-            punica_wrapper=SimpleNamespace(token_lora_indices=token_indices),
-        )
-        prep.set_lora_context(ctx)
         with (
             patch("vllm_ascend.ops.fused_moe.prepare_finalize.is_forward_context_available", return_value=True),
             patch(
@@ -481,25 +430,11 @@ def test_all2all_prepare_replace_allreduce_populates_sp_lora_indices_and_empty_r
                 return_value=SimpleNamespace(dp_metadata=dp_meta_pad),
             ),
         ):
-            prep.prepare(
-                torch.randn(2, 4, dtype=torch.bfloat16),
-                torch.randn(2, 4, dtype=torch.bfloat16),
-                replace_allreduce=True,
-            )
+            ctx = _prepare(rank, token_indices, 2)
         assert ctx.split_lora_indices.tolist() == expected
 
     # 1) Empty sending rank (0 local tokens sent, 2 received from peer)
-    prep_empty = _make_prep(tp_size=2, tp_rank=1)
-    ctx_empty = SimpleNamespace(
-        local_num_experts=2,
-        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0, 1], dtype=torch.long)),
-    )
-    prep_empty.set_lora_context(ctx_empty)
-    prep_empty.prepare(
-        torch.empty((0, 4), dtype=torch.bfloat16),
-        torch.empty((0, 4), dtype=torch.bfloat16),
-        replace_allreduce=True,
-    )
+    ctx_empty = _prepare(1, torch.tensor([0, 1], dtype=torch.long), 0)
     assert ctx_empty.split_lora_indices.shape == (0,)
     preprocess_lora_indices(
         ctx_empty,
