@@ -69,6 +69,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+        HardwareCapability.TRITON_SMALL_M_MOE_ROUTING,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
@@ -162,6 +163,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.SWIGLU_OAI_MX_QUANT,
             HardwareCapability.SUPPORT_TILELANG,
             HardwareCapability.TRITON_BATCH_MEMCPY,
+            HardwareCapability.TRITON_SMALL_M_MOE_ROUTING,
             HardwareCapability.UNRESTRICTED_MLAPO,
         }
     ),
