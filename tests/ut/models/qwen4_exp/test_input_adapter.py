@@ -627,11 +627,10 @@ class _FakeNpuDevice:
     type = "npu"
 
 
-_FAKE_NPU_DEVICE = _FakeNpuDevice()
+class FakeNpuTensor(torch.Tensor):
+    """CPU-backed tensor with a stable, hashable device for QSA tests."""
 
-
-class _FakeNpuTensor(torch.Tensor):
-    """CPU-backed Tensor subclass reporting device.type == 'npu' for guard tests."""
+    _fake_device = _FakeNpuDevice()
 
     @staticmethod
     def __new__(cls, data: torch.Tensor):
@@ -639,7 +638,13 @@ class _FakeNpuTensor(torch.Tensor):
 
     @property
     def device(self):  # type: ignore[override]
-        return _FAKE_NPU_DEVICE
+        return self._fake_device
+
+
+class _GatherNpuTensor(FakeNpuTensor):
+    """Keep gather results on the same simulated device as their inputs."""
+
+    _fake_device = _FakeNpuDevice()
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
@@ -675,8 +680,7 @@ def test_prepare_positions_skips_unused_gather_for_fused_mrope_layers(monkeypatc
     layer.attn_output_gate = True
     layer.head_dim = 128 if case == "fallback_head_dim" else 256
     weight_dtype = torch.float16 if case == "fallback_fp16" else torch.bfloat16
-    use_npu = case != "fallback_cpu"
-    wrap = _FakeNpuTensor if use_npu else (lambda t: t)
+    wrap = _GatherNpuTensor if case != "fallback_cpu" else (lambda t: t)
     q_weight = (
         torch.empty(layer.head_dim * 2, dtype=weight_dtype)[::2]
         if case == "fallback_non_contiguous"
@@ -685,30 +689,22 @@ def test_prepare_positions_skips_unused_gather_for_fused_mrope_layers(monkeypatc
     layer.q_norm = SimpleNamespace(weight=wrap(q_weight))
     layer.k_norm = SimpleNamespace(weight=wrap(torch.empty(layer.head_dim, dtype=weight_dtype)))
     cache = wrap(torch.arange(64 * 64, dtype=torch.bfloat16).reshape(64, 64))
-    if case == "fused_mrope_unwrapped":
-        layer.rotary_emb = SimpleNamespace(
-            cos_sin_cache=cache,
-            head_size=layer.head_dim,
-            rotary_dim=64,
-            is_neox_style=True,
-            mrope_interleaved=True,
-            mrope_section=[11, 11, 10],
-        )
-    else:
-        rotary = _RotaryDelegate()
-        rotary.cos_sin_cache = cache
-        rotary.head_size = layer.head_dim
-        rotary.rotary_dim = 64
-        rotary.is_neox_style = True
-        rotary.mrope_interleaved = case != "fallback_non_interleaved"
-        rotary.mrope_section = None if case == "fallback_stripped_mrope" else [11, 11, 10]
-        layer.rotary_emb = rotary
+    unwrapped = case == "fused_mrope_unwrapped"
+    rotary = SimpleNamespace() if unwrapped else _RotaryDelegate()
+    rotary.cos_sin_cache = cache
+    rotary.head_size = layer.head_dim
+    rotary.rotary_dim = 64
+    rotary.is_neox_style = True
+    rotary.mrope_interleaved = case != "fallback_non_interleaved"
+    rotary.mrope_section = None if case == "fallback_stripped_mrope" else [11, 11, 10]
+    layer.rotary_emb = rotary
 
     adapter = adapter_cls([layer])
-    if case == "fused_mrope_unwrapped":
-        layer._qsa_prepared_cos_sin = torch.zeros((3, 4, 64), dtype=torch.bfloat16)
+    prepared = torch.zeros((3, 4, 64), dtype=torch.bfloat16)
+    if unwrapped:
+        layer._qsa_prepared_cos_sin = prepared
     else:
-        layer.rotary_emb.set_prepared_cos_sin(torch.zeros((3, 4, 64), dtype=torch.bfloat16))
+        layer.rotary_emb.set_prepared_cos_sin(prepared)
     positions = wrap(
         torch.arange(6)
         if case == "fused_mrope_1d"

@@ -4,7 +4,6 @@ entries:
     model: Qwen4Exp
     hardware: [A2, A3, A5]
     text: >-
-      Improved Qwen4Exp QSA piecewise graph and step-preparation efficiency by
-      hoisting QKV norm/MRoPE and indexer QK projections ahead of the QSA
-      splitting op and skipping unused per-step RoPE cache gathers on fused
-      MRoPE layers.
+      Qwen4Exp now runs QKV norm/MRoPE and indexer QK projections before the
+      QSA piecewise graph split. Fused MRoPE layers skip unused per-step
+      RoPE cache gathers.

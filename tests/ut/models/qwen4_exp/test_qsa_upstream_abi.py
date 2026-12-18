@@ -15,6 +15,7 @@ from vllm.v1.worker import cp_utils
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
+from tests.ut.models.qwen4_exp.test_input_adapter import FakeNpuTensor
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
@@ -1106,25 +1107,6 @@ def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, p
     assert stored_key.data_ptr() == key.data_ptr()
 
 
-class _FakeNpuDevice:
-    type = "npu"
-
-
-_FAKE_NPU_DEVICE = _FakeNpuDevice()
-
-
-class _FakeNpuTensor(torch.Tensor):
-    """CPU-backed Tensor subclass reporting device.type == 'npu' for routing tests."""
-
-    @staticmethod
-    def __new__(cls, data: torch.Tensor):
-        return torch.Tensor._make_subclass(cls, data, require_grad=False)
-
-    @property
-    def device(self):  # type: ignore[override]
-        return _FAKE_NPU_DEVICE
-
-
 @pytest.mark.parametrize("opaque_op", [False, True])
 @pytest.mark.parametrize("pcp", [False, True])
 def test_ascend_qsa_hoists_projections_before_splitting_op(monkeypatch, opaque_op, pcp) -> None:
@@ -1143,11 +1125,8 @@ def test_ascend_qsa_hoists_projections_before_splitting_op(monkeypatch, opaque_o
     k_proj = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
     idx_q = torch.arange(24, dtype=torch.bfloat16).reshape(4, 2, 3)
     idx_k = torch.arange(12, dtype=torch.bfloat16).reshape(4, 1, 3)
-    project_qk_calls = 0
 
     def project_qk(hidden, positions):
-        nonlocal project_qk_calls
-        project_qk_calls += 1
         order.append("indexer_project_qk")
         return idx_q, idx_k
 
@@ -1171,9 +1150,10 @@ def test_ascend_qsa_hoists_projections_before_splitting_op(monkeypatch, opaque_o
     indexer.compressed_key_cache = SimpleNamespace(prefix="compressed")
     indexer.token_topk = 3
     indexer.compress_ratio = 1
+    project_mock = Mock(side_effect=project_qk)
     update_mock = Mock(side_effect=record("indexer_update"))
     select_mock = Mock(side_effect=record("indexer_select", arg_index=2))
-    monkeypatch.setattr(indexer, "project_qk", project_qk)
+    monkeypatch.setattr(indexer, "project_qk", project_mock)
     monkeypatch.setattr(indexer, "_update_and_compress", update_mock)
     monkeypatch.setattr(indexer, "_select", select_mock)
 
@@ -1225,9 +1205,9 @@ def test_ascend_qsa_hoists_projections_before_splitting_op(monkeypatch, opaque_o
 
     monkeypatch.setattr(layer, "_run_qsa", spy_run_qsa)
 
-    out = layer.forward(torch.arange(4), _FakeNpuTensor(torch.zeros(4, 8, dtype=torch.bfloat16)))
+    out = layer.forward(torch.arange(4), FakeNpuTensor(torch.zeros(4, 8, dtype=torch.bfloat16)))
 
-    assert project_qk_calls == 1
+    assert project_mock.call_count == 1
     assert seen_hidden_arg == [None]
     assert order == [
         "qkv_proj",
@@ -1272,7 +1252,7 @@ def test_ascend_qsa_forward_non_hotpath_falls_back_to_super(monkeypatch, case) -
     monkeypatch.setattr(layer, "_forward_hoisted", hoisted_forward)
 
     dtype = torch.float16 if case == "non_bf16" else torch.bfloat16
-    hidden = torch.zeros(2, 8, dtype=dtype) if case == "non_npu" else _FakeNpuTensor(torch.zeros(2, 8, dtype=dtype))
+    hidden = torch.zeros(2, 8, dtype=dtype) if case == "non_npu" else FakeNpuTensor(torch.zeros(2, 8, dtype=dtype))
     positions = torch.arange(2)
 
     assert layer.forward(positions, hidden) is expected

@@ -56,26 +56,21 @@ def _layer_uses_fused_mrope(layer: Any, positions: torch.Tensor) -> bool:
     if not HAS_TRITON or not hasattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope"):
         return False
     rotary = getattr(layer, "rotary_emb", None)
-    q_norm = getattr(layer, "q_norm", None)
-    q_weight = getattr(q_norm, "weight", None)
-    if (
-        not isinstance(q_weight, torch.Tensor)
-        or q_weight.device.type != "npu"
-        or q_weight.dtype != torch.bfloat16
-        or not q_weight.is_contiguous()
-        or q_weight.shape != (256,)
-    ):
-        return False
-    k_norm = getattr(layer, "k_norm", None)
-    if k_norm is not None:
-        k_weight = getattr(k_norm, "weight", None)
-        if (
-            not isinstance(k_weight, torch.Tensor)
-            or k_weight.dtype != torch.bfloat16
-            or not k_weight.is_contiguous()
-            or k_weight.shape != (256,)
-            or k_weight.device != q_weight.device
-        ):
+    q_device = None
+    for name in ("q_norm", "k_norm"):
+        norm = getattr(layer, name, None)
+        if name == "k_norm" and norm is None:
+            continue
+        weight = getattr(norm, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            return False
+        if name == "q_norm":
+            q_device = weight.device
+            if q_device.type != "npu":
+                return False
+        if weight.dtype != torch.bfloat16 or not weight.is_contiguous() or weight.shape != (256,):
+            return False
+        if name == "k_norm" and weight.device != q_device:
             return False
     cache = getattr(rotary, "cos_sin_cache", None)
     if (
@@ -84,7 +79,7 @@ def _layer_uses_fused_mrope(layer: Any, positions: torch.Tensor) -> bool:
         or cache.shape[0] <= 0
         or cache.shape[1] != 64
         or cache.stride(1) != 1
-        or cache.device != q_weight.device
+        or cache.device != q_device
     ):
         return False
     section = getattr(rotary, "mrope_section", None)
@@ -99,7 +94,7 @@ def _layer_uses_fused_mrope(layer: Any, positions: torch.Tensor) -> bool:
         and section is not None
         and tuple(section) == (11, 11, 10)
         and positions.dtype in (torch.int32, torch.int64)
-        and positions.device == q_weight.device
+        and positions.device == q_device
         and positions.ndim in (1, 2)
         and (positions.ndim == 1 or positions.shape[0] == 3)
     )
