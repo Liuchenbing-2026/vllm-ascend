@@ -234,6 +234,25 @@ def test_dynamic_draft_width_schedule_query_lens_and_guards() -> None:
     assert dspine._draft_decode_query_lens() == {8: 64}
 
 
+def _make_propose_speculator(monkeypatch, cls, sample_from_anchor, *, max_steps, schedule):
+    spec = _make_dynamic_speculator(
+        cls, max_steps=max_steps, max_num_reqs=4, schedule=schedule, sample_from_anchor=sample_from_anchor
+    )
+    spec.input_buffers = SimpleNamespace(positions=torch.zeros(spec.max_num_tokens, dtype=torch.int64))
+    monkeypatch.setattr(
+        cls,
+        "attn_vllm_config",
+        property(lambda self: SimpleNamespace(parallel_config=SimpleNamespace())),
+    )
+    monkeypatch.setattr(ascend_dspark_mod, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(ascend_dspark_mod, "embedding_tp_enable", lambda: False)
+    return spec
+
+
+def _propose(spec, batch, dummy, **kwargs):
+    return spec.propose(batch, {}, {}, dummy, None, dummy, dummy, dummy, dummy, dummy, dummy, **kwargs)
+
+
 @pytest.mark.parametrize(
     ("cls", "base_cls", "sample_from_anchor", "expected_q"),
     [
@@ -243,17 +262,7 @@ def test_dynamic_draft_width_schedule_query_lens_and_guards() -> None:
 )
 def test_propose_narrows_width_and_restores_state(monkeypatch, cls, base_cls, sample_from_anchor, expected_q) -> None:
     schedule = [(1, 2, 7), (3, 4, 3)]
-    spec = _make_dynamic_speculator(
-        cls, max_steps=7, max_num_reqs=4, schedule=schedule, sample_from_anchor=sample_from_anchor
-    )
-    spec.input_buffers = SimpleNamespace(positions=torch.zeros(32, dtype=torch.int64))
-    monkeypatch.setattr(
-        cls,
-        "attn_vllm_config",
-        property(lambda self: SimpleNamespace(parallel_config=SimpleNamespace())),
-    )
-    monkeypatch.setattr(ascend_dspark_mod, "lmhead_tp_enable", lambda: False)
-    monkeypatch.setattr(ascend_dspark_mod, "embedding_tp_enable", lambda: False)
+    spec = _make_propose_speculator(monkeypatch, cls, sample_from_anchor, max_steps=7, schedule=schedule)
 
     observed: list[tuple[int, int, tuple[int, ...], list[int], list[int] | None]] = []
 
@@ -279,20 +288,7 @@ def test_propose_narrows_width_and_restores_state(monkeypatch, cls, base_cls, sa
     batch = SimpleNamespace(num_reqs=2, is_prefilling_np=torch.zeros(2, dtype=torch.bool).numpy())
     dummy_t = torch.zeros(2)
 
-    out = spec.propose(
-        batch,
-        {},
-        {},
-        dummy_t,
-        None,
-        dummy_t,
-        dummy_t,
-        dummy_t,
-        dummy_t,
-        dummy_t,
-        dummy_t,
-        num_speculative_tokens=3,
-    )
+    out = _propose(spec, batch, dummy_t, num_speculative_tokens=3)
     assert observed[-1] == (3, expected_q, (4, 3), [0, 1, 2, 0, 1, 2], [0, 3] if sample_from_anchor else None)
     assert out.shape == (2, 7)
     assert out[:, :3].tolist() == [[1, 2, 3], [4, 5, 6]]
@@ -307,25 +303,11 @@ def test_propose_narrows_width_and_restores_state(monkeypatch, cls, base_cls, sa
         {"num_speculative_tokens": 3, "is_profile": True},
         {"num_speculative_tokens": 3, "dummy_run": True},
     ):
-        spec.propose(batch, {}, {}, dummy_t, None, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, **kw)
+        _propose(spec, batch, dummy_t, **kw)
         assert observed[-1][0] == 7
 
     with pytest.raises(RuntimeError, match="boom"):
-        spec.propose(
-            batch,
-            {},
-            {},
-            dummy_t,
-            None,
-            dummy_t,
-            dummy_t,
-            dummy_t,
-            dummy_t,
-            dummy_t,
-            dummy_t,
-            mm_inputs="raise",
-            num_speculative_tokens=3,
-        )
+        _propose(spec, batch, dummy_t, mm_inputs="raise", num_speculative_tokens=3)
     assert spec.num_speculative_steps == 7
     assert spec.num_query_per_req == (7 if sample_from_anchor else 8)
 
@@ -342,18 +324,8 @@ def test_narrowed_propose_fills_unpredicted_confidences_for_k_growth_budget(
 ) -> None:
     """K=1 -> K=3 growth must not inherit NaN or stale trailing confidences into verification budgeting."""
     schedule = [(1, 1, 3), (2, 4, 1)]
-    spec = _make_dynamic_speculator(
-        cls, max_steps=3, max_num_reqs=4, schedule=schedule, sample_from_anchor=sample_from_anchor
-    )
+    spec = _make_propose_speculator(monkeypatch, cls, sample_from_anchor, max_steps=3, schedule=schedule)
     spec.enable_adaptive_verification = True
-    spec.input_buffers = SimpleNamespace(positions=torch.zeros(16, dtype=torch.int64))
-    monkeypatch.setattr(
-        cls,
-        "attn_vllm_config",
-        property(lambda self: SimpleNamespace(parallel_config=SimpleNamespace())),
-    )
-    monkeypatch.setattr(ascend_dspark_mod, "lmhead_tp_enable", lambda: False)
-    monkeypatch.setattr(ascend_dspark_mod, "embedding_tp_enable", lambda: False)
 
     # Mark unwritten trailing columns with NaN on req 0 and stale low values on req 1.
     spec.draft_token_confidence_probs.fill_(float("nan"))
@@ -373,9 +345,7 @@ def test_narrowed_propose_fills_unpredicted_confidences_for_k_growth_budget(
         is_prefilling_np=np.zeros(2, dtype=bool),
     )
     dummy_t = torch.zeros(2)
-    spec.propose(
-        batch_k1, {}, {}, dummy_t, None, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, num_speculative_tokens=1
-    )
+    _propose(spec, batch_k1, dummy_t, num_speculative_tokens=1)
 
     torch.testing.assert_close(
         spec.draft_token_confidence_probs[:2],
@@ -592,14 +562,18 @@ def test_dflash2_narrowed_score_and_generate_draft(monkeypatch, sample_from_anch
         candidate_selector=FakeSelector(),
         set_draft_block_size=block_sizes.append,
     )
-    spec = _make_dynamic_speculator(
-        AscendDFlash2Speculator,
-        max_steps=max_steps,
-        max_num_reqs=4,
-        schedule=[(1, 2, max_steps), (3, 4, narrow_steps)],
-        sample_from_anchor=sample_from_anchor,
-        model=SimpleNamespace(model=inner_model),
-    )
+
+    def make_spec(schedule):
+        return _make_dynamic_speculator(
+            AscendDFlash2Speculator,
+            max_steps=max_steps,
+            max_num_reqs=4,
+            schedule=schedule,
+            sample_from_anchor=sample_from_anchor,
+            model=SimpleNamespace(model=inner_model),
+        )
+
+    spec = make_spec([(1, 2, max_steps), (3, 4, narrow_steps)])
     spec.top_k = top_k
     spec.enable_adaptive_verification = True
     input_ids = torch.full((4 * max_q,), 7, dtype=torch.int64)
@@ -657,14 +631,7 @@ def test_dflash2_narrowed_score_and_generate_draft(monkeypatch, sample_from_anch
     assert super_called == []
 
     # Static-SD DFlash2 delegates unchanged to upstream DFlash2Speculator._generate_draft.
-    static_spec = _make_dynamic_speculator(
-        AscendDFlash2Speculator,
-        max_steps=max_steps,
-        max_num_reqs=4,
-        schedule=None,
-        sample_from_anchor=sample_from_anchor,
-        model=SimpleNamespace(model=inner_model),
-    )
+    static_spec = make_spec(None)
     static_spec._generate_draft(num_reqs, num_reqs * max_q, None, None, None)
     assert block_sizes == [narrow_q, max_q]
     assert super_called == [max_steps]

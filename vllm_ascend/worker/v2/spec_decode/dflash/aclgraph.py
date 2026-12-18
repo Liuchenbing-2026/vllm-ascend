@@ -58,7 +58,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
             return False
         return len(decode_max_reqs) > 1 or any(q != speculator.num_query_per_req for q in decode_max_reqs)
 
-    def _capture_width_scoped(
+    def capture(
         self,
         forward_fn: Callable,
         input_buffers: InputBuffers,
@@ -66,10 +66,17 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         max_model_len: int,
-        causal: bool | Mapping[int, bool],
-        prepare_forward: Callable[[int, dict[str, Any] | None], None] | None,
-        progress_bar_desc: str,
+        causal: bool | Mapping[int, bool] = False,
+        precompute_context_kv: Callable[[int], None] | None = None,
+        prepare_forward: Callable[[int, dict[str, Any] | None], None] | None = None,
+        progress_bar_desc: str = "Capturing CUDA graphs",
     ) -> None:
+        """Capture ACL graphs for DFlash.
+
+        When dynamic speculative decoding configures multiple draft widths,
+        each descriptor is prepared and captured under its own query width.
+        """
+
         # vLLM 0.34 passes warmup. Main prepares the same inputs without it.
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -110,39 +117,9 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
 
             return forward
 
-        CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc)
-
-    def capture(
-        self,
-        forward_fn: Callable,
-        input_buffers: InputBuffers,
-        block_tables: BlockTables,
-        attn_groups: list[list[AttentionGroup]],
-        kv_cache_config: KVCacheConfig,
-        max_model_len: int,
-        causal: bool | Mapping[int, bool] = False,
-        precompute_context_kv: Callable[[int], None] | None = None,
-        prepare_forward: Callable[[int, dict[str, Any] | None], None] | None = None,
-        progress_bar_desc: str = "Capturing CUDA graphs",
-    ) -> None:
-        """Capture ACL graphs for DFlash.
-
-        When dynamic speculative decoding configures multiple draft widths,
-        each descriptor is prepared and captured under its own query width.
-        """
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
             if self._needs_width_scoped_capture():
-                self._capture_width_scoped(
-                    forward_fn,
-                    input_buffers,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    max_model_len,
-                    causal=causal,
-                    prepare_forward=prepare_forward,
-                    progress_bar_desc=progress_bar_desc,
-                )
+                CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc)
                 return
             prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
             super().capture(

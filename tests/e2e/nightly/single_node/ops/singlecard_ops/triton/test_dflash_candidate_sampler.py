@@ -319,51 +319,19 @@ def _golden_greedy_walk_and_cache(
         cached_candidate_ids[row, step] = toks.to(cached_candidate_ids.dtype)
 
 
-@pytest.mark.parametrize("top_k", [3, 4, 6])
-@pytest.mark.parametrize("sharded", [False, True])
-def test_narrowed_dynamic_k_exact_match_and_bounds(top_k: int, sharded: bool):
-    """Bit-exact dynamic-K wide->narrow->wide walk/cache parity, OOB masks, and NaN tie-break."""
-    device = torch.device("npu")
-    max_reqs, num_reqs, max_steps, vocab = 6, 4, 7, 256
-    num_cache_rows = 3 if sharded else max_reqs
-    row_mapping_cpu = torch.tensor([1, -1, 0, -1, 2, -1], dtype=torch.int32) if sharded else None
-    row_mapping = row_mapping_cpu.to(device) if row_mapping_cpu is not None else None
-
-    sentinel_tok = -77
-    sentinel_score = -123.5
-    draft_tokens = torch.full((max_reqs, max_steps), sentinel_tok, dtype=torch.int64, device=device)
-    realized_scores = torch.full((max_reqs, max_steps, top_k), sentinel_score, dtype=torch.float32, device=device)
-    cached_ids = torch.zeros((max_reqs, max_steps, top_k), dtype=torch.int64, device=device)
-    draft_logits = torch.full((num_cache_rows, max_steps, vocab), -float("inf"), dtype=torch.float32, device=device)
-
+def _make_greedy_step(device, max_reqs, num_reqs, max_steps, top_k, outputs, row_mapping=None, row_mapping_cpu=None):
+    """Keep the NPU walk and its CPU reference alive across consecutive changes in K."""
+    draft_tokens, realized_scores, cached_ids, draft_logits = outputs
     ref_tokens = draft_tokens.cpu().clone()
     ref_realized = realized_scores.cpu().clone()
     ref_cached = cached_ids.cpu().clone()
     ref_logits = draft_logits.cpu().clone()
 
-    temperature = torch.zeros(max_reqs, dtype=torch.float32, device=device)
+    temperature = torch.zeros(max_reqs, dtype=realized_scores.dtype, device=device)
     seeds = torch.arange(max_reqs, dtype=torch.int64, device=device)
-    sample_pos = torch.arange(max_reqs * max_steps, dtype=torch.int64, device=device) + 10
-    # Include an active local row, a remote-shard row, a second local row, and a padded (-1) row.
-    req_states = [0, 1, 2, -1]
+    sample_pos = torch.arange(max_reqs * max_steps, dtype=draft_tokens.dtype, device=device) + 10
 
-    gen = torch.Generator().manual_seed(17 + top_k + int(sharded))
-    for pass_idx, active_k in enumerate((3, max_steps, 2, 1, max_steps)):
-        # Distinct token ranges per pass verify stale entries are cleared back to -inf.
-        base = (pass_idx * 37 + 1) % (vocab - num_reqs * active_k * top_k)
-        cands_cpu = (
-            torch.arange(base, base + num_reqs * active_k * top_k, dtype=torch.int64)
-            .remainder(vocab)
-            .view(num_reqs, active_k, top_k)
-        )
-        scores_cpu = torch.randn((num_reqs, active_k, top_k, top_k), generator=gen, dtype=torch.float32)
-        if active_k >= 2 and top_k >= 3:
-            # Verify greedy first-NaN tie-break matches torch.argmax even with +inf present.
-            scores_cpu[0, 0, 0, 0] = float("inf")
-            scores_cpu[0, 0, 0, 1] = float("nan")
-            scores_cpu[0, 0, 0, 2] = float("nan")
-        idx_map_cpu = torch.tensor(req_states, dtype=torch.int32).repeat_interleave(active_k)
-
+    def run_step(cands_cpu, scores_cpu, idx_map_cpu, active_k):
         sample_dflash_candidates(
             candidate_ids=cands_cpu.to(device),
             scores=scores_cpu.to(device),
@@ -394,6 +362,53 @@ def test_narrowed_dynamic_k_exact_match_and_bounds(top_k: int, sharded: bool):
             num_reqs,
             active_k,
         )
+
+    return run_step, (ref_tokens, ref_realized, ref_cached, ref_logits)
+
+
+@pytest.mark.parametrize("top_k", [3, 4, 6])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_narrowed_dynamic_k_exact_match_and_bounds(top_k: int, sharded: bool):
+    """Bit-exact dynamic-K wide->narrow->wide walk/cache parity, OOB masks, and NaN tie-break."""
+    device = torch.device("npu")
+    max_reqs, num_reqs, max_steps, vocab = 6, 4, 7, 256
+    num_cache_rows = 3 if sharded else max_reqs
+    row_mapping_cpu = torch.tensor([1, -1, 0, -1, 2, -1], dtype=torch.int32) if sharded else None
+    row_mapping = row_mapping_cpu.to(device) if row_mapping_cpu is not None else None
+
+    sentinel_tok = -77
+    sentinel_score = -123.5
+    draft_tokens = torch.full((max_reqs, max_steps), sentinel_tok, dtype=torch.int64, device=device)
+    realized_scores = torch.full((max_reqs, max_steps, top_k), sentinel_score, dtype=torch.float32, device=device)
+    cached_ids = torch.zeros((max_reqs, max_steps, top_k), dtype=torch.int64, device=device)
+    draft_logits = torch.full((num_cache_rows, max_steps, vocab), -float("inf"), dtype=torch.float32, device=device)
+
+    outputs = draft_tokens, realized_scores, cached_ids, draft_logits
+    run_step, reference = _make_greedy_step(
+        device, max_reqs, num_reqs, max_steps, top_k, outputs, row_mapping, row_mapping_cpu
+    )
+    ref_tokens, ref_realized, ref_cached, ref_logits = reference
+    # Include an active local row, a remote-shard row, a second local row, and a padded (-1) row.
+    req_states = [0, 1, 2, -1]
+
+    gen = torch.Generator().manual_seed(17 + top_k + int(sharded))
+    for pass_idx, active_k in enumerate((3, max_steps, 2, 1, max_steps)):
+        # Distinct token ranges per pass verify stale entries are cleared back to -inf.
+        base = (pass_idx * 37 + 1) % (vocab - num_reqs * active_k * top_k)
+        cands_cpu = (
+            torch.arange(base, base + num_reqs * active_k * top_k, dtype=torch.int64)
+            .remainder(vocab)
+            .view(num_reqs, active_k, top_k)
+        )
+        scores_cpu = torch.randn((num_reqs, active_k, top_k, top_k), generator=gen, dtype=torch.float32)
+        if active_k >= 2 and top_k >= 3:
+            # Verify greedy first-NaN tie-break matches torch.argmax even with +inf present.
+            scores_cpu[0, 0, 0, 0] = float("inf")
+            scores_cpu[0, 0, 0, 1] = float("nan")
+            scores_cpu[0, 0, 0, 2] = float("nan")
+        idx_map_cpu = torch.tensor(req_states, dtype=torch.int32).repeat_interleave(active_k)
+
+        run_step(cands_cpu, scores_cpu, idx_map_cpu, active_k)
 
         assert torch.equal(draft_tokens.cpu(), ref_tokens)
         if pass_idx == 0:
@@ -575,14 +590,10 @@ def test_narrowed_mixed_dtypes_exact_match(float_dtype: torch.dtype, int_dtype: 
     realized_scores = torch.full((max_reqs, max_steps, top_k), -9.0, dtype=float_dtype, device=device)
     cached_ids = torch.zeros((max_reqs, max_steps, top_k), dtype=int_dtype, device=device)
     draft_logits = torch.full((max_reqs, max_steps, vocab), -float("inf"), dtype=float_dtype, device=device)
-    ref_tokens = draft_tokens.cpu().clone()
-    ref_realized = realized_scores.cpu().clone()
-    ref_cached = cached_ids.cpu().clone()
-    ref_logits = draft_logits.cpu().clone()
 
-    temperature = torch.zeros(max_reqs, dtype=float_dtype, device=device)
-    seeds = torch.arange(max_reqs, dtype=torch.int64, device=device)
-    sample_pos = torch.arange(max_reqs * max_steps, dtype=int_dtype, device=device) + 10
+    outputs = draft_tokens, realized_scores, cached_ids, draft_logits
+    run_step, reference = _make_greedy_step(device, max_reqs, num_reqs, max_steps, top_k, outputs)
+    ref_tokens, ref_realized, ref_cached, ref_logits = reference
     gen = torch.Generator().manual_seed(71)
 
     for pass_idx, active_k in enumerate((max_steps, 2)):
@@ -595,35 +606,7 @@ def test_narrowed_mixed_dtypes_exact_match(float_dtype: torch.dtype, int_dtype: 
         scores_cpu = torch.randn((num_reqs, active_k, top_k, top_k), generator=gen, dtype=torch.float32).to(float_dtype)
         idx_map_cpu = torch.tensor([0, 2, -1], dtype=int_dtype).repeat_interleave(active_k)
 
-        sample_dflash_candidates(
-            candidate_ids=cands_cpu.to(device),
-            scores=scores_cpu.to(device),
-            sample_pos=sample_pos,
-            idx_mapping=idx_map_cpu.to(device),
-            temperature=temperature,
-            seeds=seeds,
-            draft_tokens=draft_tokens,
-            realized_scores=realized_scores,
-            num_reqs=num_reqs,
-            num_steps=active_k,
-            top_k=top_k,
-            cached_candidate_ids=cached_ids,
-            cache_steps=max_steps,
-            draft_logits=draft_logits,
-            use_fp64=False,
-        )
-        _golden_greedy_walk_and_cache(
-            cands_cpu,
-            scores_cpu,
-            idx_map_cpu,
-            ref_tokens,
-            ref_realized,
-            ref_logits,
-            ref_cached,
-            None,
-            num_reqs,
-            active_k,
-        )
+        run_step(cands_cpu, scores_cpu, idx_map_cpu, active_k)
         assert torch.equal(draft_tokens.cpu(), ref_tokens)
         assert torch.equal(realized_scores.cpu(), ref_realized)
         assert torch.equal(draft_logits.cpu(), ref_logits)

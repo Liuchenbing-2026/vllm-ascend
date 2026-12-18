@@ -27,7 +27,6 @@ from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
     DSparkSpeculator,
 )
@@ -52,16 +51,10 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
 )
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
-from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
-    build_dspark_draft_config,
-    prepare_replicated_draft_profile_inputs,
-)
+from vllm_ascend.worker.v2.spec_decode.pcp_utils import build_dspark_draft_config
 
 
 class AscendDSparkSpeculator(DynamicDraftWidthMixin, LmheadTPDraftSamplingMixin, DSparkSpeculator):
-    # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
-    draft_graph_replay_metadata: dict[str, Any] | None = None
-
     _speculator_name = "DSpark"
     _step_cols: torch.Tensor
     _anchor_idx: torch.Tensor
@@ -193,19 +186,6 @@ class AscendDSparkSpeculator(DynamicDraftWidthMixin, LmheadTPDraftSamplingMixin,
             return original(padded)[:num_logits]
 
         model.compute_draft_logits = aligned
-
-    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        if self.speculative_config.enforce_eager:
-            cudagraph_mode = CUDAGraphMode.NONE
-        if self._can_narrow_draft_block():
-            self._init_narrowed_cudagraph_manager(cudagraph_mode)
-        else:
-            super().init_cudagraph_manager(cudagraph_mode)
-        # The Ascend graph manager is patched onto the upstream module and
-        # created by super().init_cudagraph_manager without a speculator ref.
-        # It needs this speculator to update full-graph params, so set it here.
-        self.query_cudagraph_manager.speculator = self
-        self.query_cudagraph_manager.update_stream = self.update_stream
 
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
@@ -379,71 +359,12 @@ class AscendDSparkSpeculator(DynamicDraftWidthMixin, LmheadTPDraftSamplingMixin,
 
     _update_draft_attn_metadata = update_draft_attn_metadata
 
-    def propose(
-        self,
-        input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
-        slot_mappings: dict[str, torch.Tensor],
-        last_hidden_states: torch.Tensor,
-        aux_hidden_states: list[torch.Tensor] | None,
-        num_sampled: torch.Tensor,
-        num_rejected: torch.Tensor,
-        last_sampled: torch.Tensor,
-        next_prefill_tokens: torch.Tensor,
-        temperature: torch.Tensor,
-        seeds: torch.Tensor,
-        dp_sync_state: Any = None,
-        dummy_run: bool = False,
-        skip_attn_for_dummy_run: bool = False,
-        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
-        is_profile: bool = False,
-        num_speculative_tokens: int | None = None,
-    ) -> torch.Tensor:
-        # PCP restores global requests for the replicated draft, whereas the
-        # target DP sync describes its rank-local batch. Negotiate draft
-        # capacity independently for PCP.
-        sync_state = None if self.pcp_manager is not None else dp_sync_state
-        if dummy_run and skip_attn_for_dummy_run:
-            # Profiling runs the draft with its own query token count, which
-            # can differ from the target batch. Let forward_context coordinate
-            # the actual draft counts instead of reusing the target DP state.
-            # TODO: Drop the sync_state reset once main2main includes upstream vLLM
-            # #54856 (facd9a74a1), which resets the profiling DP counts.
-            sync_state = None
-            input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
-                input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
-            )
-        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
+    def _adjust_dp_draft_steps(self, sync_state: Any, num_speculative_tokens: int | None) -> int | None:
+        if lmhead_tp_enable() or embedding_tp_enable():
             # Fine-grained vocabulary collectives need the same query pass on
             # active and idle DP peers. The runner discards local K=0 drafts.
             if getattr(sync_state, "skip_drafts", False):
-                num_speculative_tokens = 0
-            elif num_speculative_tokens == 0:
-                num_speculative_tokens = None
-        self.draft_graph_replay_metadata = None
-        num_draft_steps = self._resolve_draft_steps(
-            num_speculative_tokens,
-            dummy_run=dummy_run,
-            is_profile=is_profile,
-        )
-        with self._draft_block_width(num_draft_steps):
-            draft_tokens = super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                sync_state,
-                dummy_run,
-                skip_attn_for_dummy_run,
-                mm_inputs,
-                is_profile=is_profile,
-                num_speculative_tokens=num_speculative_tokens,
-            )
-        return self._finalize_narrowed_draft_outputs(draft_tokens, num_draft_steps)
+                return 0
+            if num_speculative_tokens == 0:
+                return None
+        return num_speculative_tokens

@@ -47,81 +47,28 @@ def _validate_tensor(
     name: str,
     tensor: torch.Tensor,
     *,
-    device: torch.device,
     allowed_dtypes: tuple[torch.dtype, ...],
-) -> None:
+    device: torch.device | None = None,
+) -> torch.device:
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
-    if tensor.device != device:
+    if device is not None and tensor.device != device:
         raise ValueError(f"{name} must be on device {device}, got {tensor.device}")
     if tensor.dtype not in allowed_dtypes:
         raise ValueError(f"{name} dtype must be one of {allowed_dtypes}, got {tensor.dtype}")
+    return tensor.device
 
 
-def _validate_selector_walk_inputs(
-    scores: torch.Tensor,
-    candidate_ids: torch.Tensor,
-    sample_pos: torch.Tensor,
-    idx_mapping: torch.Tensor,
-    temperature: torch.Tensor,
-    seeds: torch.Tensor,
-    draft_tokens: torch.Tensor,
-    realized_scores: torch.Tensor,
-    *,
-    num_reqs: int,
-    num_steps: int,
-    top_k: int,
-    sample_probabilistic: bool,
-    use_fp64: bool,
-) -> int:
-    num_reqs = _validate_int("num_reqs", num_reqs, min_value=0)
-    num_steps = _validate_int("num_steps", num_steps, min_value=1)
-    top_k = _validate_int("top_k", top_k, min_value=1)
-    if not isinstance(sample_probabilistic, bool):
-        raise ValueError(f"sample_probabilistic must be a bool, got {sample_probabilistic!r}")
-    if not isinstance(use_fp64, bool):
-        raise ValueError(f"use_fp64 must be a bool, got {use_fp64!r}")
-    if use_fp64:
-        raise ValueError("fp64 gumbel is not supported on NPU")
-
-    if not isinstance(scores, torch.Tensor):
-        raise TypeError(f"scores must be a torch.Tensor, got {type(scores).__name__}")
-    device = scores.device
-    _validate_tensor("scores", scores, device=device, allowed_dtypes=_FLOAT_DTYPES)
-    _validate_tensor("candidate_ids", candidate_ids, device=device, allowed_dtypes=_INT_DTYPES)
-    _validate_tensor("sample_pos", sample_pos, device=device, allowed_dtypes=_INT_DTYPES)
-    _validate_tensor("idx_mapping", idx_mapping, device=device, allowed_dtypes=_INT_DTYPES)
-    _validate_tensor("temperature", temperature, device=device, allowed_dtypes=_FLOAT_DTYPES)
-    _validate_tensor("seeds", seeds, device=device, allowed_dtypes=(torch.int64,))
-    _validate_tensor("draft_tokens", draft_tokens, device=device, allowed_dtypes=_INT_DTYPES)
-    _validate_tensor("realized_scores", realized_scores, device=device, allowed_dtypes=_FLOAT_DTYPES)
-
-    if scores.ndim != 4 or scores.shape[0] < num_reqs or scores.shape[1:] != (num_steps, top_k, top_k):
-        raise ValueError(
-            f"scores must have shape (>= {num_reqs}, {num_steps}, {top_k}, {top_k}), got {tuple(scores.shape)}"
-        )
-    if candidate_ids.ndim != 3 or candidate_ids.shape[0] < num_reqs or candidate_ids.shape[1:] != (num_steps, top_k):
-        raise ValueError(
-            f"candidate_ids must have shape (>= {num_reqs}, {num_steps}, {top_k}), got {tuple(candidate_ids.shape)}"
-        )
-    num_sample = num_reqs * num_steps
-    if sample_pos.ndim != 1 or sample_pos.numel() < num_sample:
-        raise ValueError(f"sample_pos must be 1-D with at least {num_sample} elements, got {tuple(sample_pos.shape)}")
-    if idx_mapping.ndim != 1 or idx_mapping.numel() < num_sample:
-        raise ValueError(f"idx_mapping must be 1-D with at least {num_sample} elements, got {tuple(idx_mapping.shape)}")
-    if temperature.ndim != 1 or seeds.ndim != 1 or temperature.shape != seeds.shape:
-        raise ValueError(
-            f"temperature and seeds must be 1-D tensors with matching shapes, "
-            f"got {tuple(temperature.shape)} and {tuple(seeds.shape)}"
-        )
+def _draft_tokens_stride(draft_tokens: torch.Tensor, num_reqs: int, num_steps: int) -> int:
     if draft_tokens.ndim == 1:
+        num_sample = num_reqs * num_steps
         if not draft_tokens.is_contiguous() or draft_tokens.numel() < num_sample:
             raise ValueError(
                 f"1-D draft_tokens must be contiguous with at least {num_sample} elements, "
                 f"got shape={tuple(draft_tokens.shape)} contiguous={draft_tokens.is_contiguous()}"
             )
-        tokens_stride = num_steps
-    elif draft_tokens.ndim == 2:
+        return num_steps
+    if draft_tokens.ndim == 2:
         if (
             draft_tokens.shape[0] < num_reqs
             or draft_tokens.shape[1] < num_steps
@@ -132,53 +79,17 @@ def _validate_selector_walk_inputs(
                 f"2-D draft_tokens must have shape >= ({num_reqs}, {num_steps}), stride(1) == 1, "
                 f"and stride(0) >= {num_steps}, got shape={tuple(draft_tokens.shape)} strides={draft_tokens.stride()}"
             )
-        tokens_stride = draft_tokens.stride(0)
-    else:
-        raise ValueError(f"draft_tokens must be 1-D or 2-D, got {draft_tokens.ndim}-D")
-    if not realized_scores.is_contiguous() or realized_scores.numel() < num_sample * top_k:
-        raise ValueError(
-            f"realized_scores must be contiguous with at least {num_sample * top_k} elements, "
-            f"got shape={tuple(realized_scores.shape)} contiguous={realized_scores.is_contiguous()}"
-        )
-    return tokens_stride
+        return draft_tokens.stride(0)
+    raise ValueError(f"draft_tokens must be 1-D or 2-D, got {draft_tokens.ndim}-D")
 
 
-def _validate_cache_draft_logits_inputs(
+def _validate_cache_layout(
     draft_logits: torch.Tensor,
     cached_candidate_ids: torch.Tensor,
-    candidate_ids: torch.Tensor,
     realized_scores: torch.Tensor,
-    idx_mapping: torch.Tensor,
-    *,
-    num_reqs: int,
-    num_steps: int,
     cache_steps: int,
     top_k: int,
-    draft_logits_row_mapping: torch.Tensor | None,
 ) -> None:
-    num_reqs = _validate_int("num_reqs", num_reqs, min_value=0)
-    num_steps = _validate_int("num_steps", num_steps, min_value=1)
-    cache_steps = _validate_int("cache_steps", cache_steps, min_value=num_steps)
-    top_k = _validate_int("top_k", top_k, min_value=1)
-
-    if not isinstance(draft_logits, torch.Tensor):
-        raise TypeError(f"draft_logits must be a torch.Tensor, got {type(draft_logits).__name__}")
-    device = draft_logits.device
-    _validate_tensor("draft_logits", draft_logits, device=device, allowed_dtypes=_FLOAT_DTYPES)
-    _validate_tensor("cached_candidate_ids", cached_candidate_ids, device=device, allowed_dtypes=_INT_DTYPES)
-    _validate_tensor("candidate_ids", candidate_ids, device=device, allowed_dtypes=_INT_DTYPES)
-    _validate_tensor("realized_scores", realized_scores, device=device, allowed_dtypes=_FLOAT_DTYPES)
-    _validate_tensor("idx_mapping", idx_mapping, device=device, allowed_dtypes=_INT_DTYPES)
-    if draft_logits_row_mapping is not None:
-        _validate_tensor(
-            "draft_logits_row_mapping",
-            draft_logits_row_mapping,
-            device=device,
-            allowed_dtypes=_INT_DTYPES,
-        )
-        if draft_logits_row_mapping.ndim != 1:
-            raise ValueError(f"draft_logits_row_mapping must be 1-D, got shape {tuple(draft_logits_row_mapping.shape)}")
-
     if draft_logits.ndim != 3 or draft_logits.shape[1] < cache_steps or draft_logits.stride(2) != 1:
         raise ValueError(
             f"draft_logits must be 3-D with shape[1] >= {cache_steps} and stride(2) == 1, "
@@ -194,22 +105,10 @@ def _validate_cache_draft_logits_inputs(
             f"cached_candidate_ids must be contiguous with shape (>= {draft_logits.shape[0]}, {cache_steps}, {top_k}), "
             f"got shape={tuple(cached_candidate_ids.shape)} contiguous={cached_candidate_ids.is_contiguous()}"
         )
-    if candidate_ids.ndim != 3 or candidate_ids.shape[0] < num_reqs or candidate_ids.shape[1:] != (num_steps, top_k):
-        raise ValueError(
-            f"candidate_ids must have shape (>= {num_reqs}, {num_steps}, {top_k}), got {tuple(candidate_ids.shape)}"
-        )
-    num_sample = num_reqs * num_steps
     if realized_scores.dtype != draft_logits.dtype:
         raise ValueError(
             f"realized_scores dtype ({realized_scores.dtype}) must match draft_logits dtype ({draft_logits.dtype})"
         )
-    if not realized_scores.is_contiguous() or realized_scores.numel() < num_sample * top_k:
-        raise ValueError(
-            f"realized_scores must be contiguous with at least {num_sample * top_k} elements, "
-            f"got shape={tuple(realized_scores.shape)} contiguous={realized_scores.is_contiguous()}"
-        )
-    if idx_mapping.ndim != 1 or idx_mapping.numel() < num_sample:
-        raise ValueError(f"idx_mapping must be 1-D with at least {num_sample} elements, got {tuple(idx_mapping.shape)}")
 
 
 @triton.jit(
@@ -417,35 +316,74 @@ def sample_dflash_candidates(
         raise ValueError("cached_candidate_ids and cache_steps are required when draft_logits is provided")
 
     # Fail-fast before launching either kernel so invalid cache inputs never partially mutate outputs.
-    tokens_stride = _validate_selector_walk_inputs(
-        scores=scores,
-        candidate_ids=candidate_ids,
-        sample_pos=sample_pos,
-        idx_mapping=idx_mapping,
-        temperature=temperature,
-        seeds=seeds,
-        draft_tokens=draft_tokens,
-        realized_scores=realized_scores,
-        num_reqs=num_reqs,
-        num_steps=num_steps,
-        top_k=top_k,
-        sample_probabilistic=draft_logits is not None,
-        use_fp64=use_fp64,
-    )
+    num_reqs = _validate_int("num_reqs", num_reqs, min_value=0)
+    num_steps = _validate_int("num_steps", num_steps, min_value=1)
+    top_k = _validate_int("top_k", top_k, min_value=1)
+    sample_probabilistic = draft_logits is not None
+    if not isinstance(sample_probabilistic, bool):
+        raise ValueError(f"sample_probabilistic must be a bool, got {sample_probabilistic!r}")
+    if not isinstance(use_fp64, bool):
+        raise ValueError(f"use_fp64 must be a bool, got {use_fp64!r}")
+    if use_fp64:
+        raise ValueError("fp64 gumbel is not supported on NPU")
+
+    device = _validate_tensor("scores", scores, allowed_dtypes=_FLOAT_DTYPES)
+    _validate_tensor("candidate_ids", candidate_ids, device=device, allowed_dtypes=_INT_DTYPES)
+    _validate_tensor("sample_pos", sample_pos, device=device, allowed_dtypes=_INT_DTYPES)
+    _validate_tensor("idx_mapping", idx_mapping, device=device, allowed_dtypes=_INT_DTYPES)
+    _validate_tensor("temperature", temperature, device=device, allowed_dtypes=_FLOAT_DTYPES)
+    _validate_tensor("seeds", seeds, device=device, allowed_dtypes=(torch.int64,))
+    _validate_tensor("draft_tokens", draft_tokens, device=device, allowed_dtypes=_INT_DTYPES)
+    _validate_tensor("realized_scores", realized_scores, device=device, allowed_dtypes=_FLOAT_DTYPES)
+
+    if scores.ndim != 4 or scores.shape[0] < num_reqs or scores.shape[1:] != (num_steps, top_k, top_k):
+        raise ValueError(
+            f"scores must have shape (>= {num_reqs}, {num_steps}, {top_k}, {top_k}), got {tuple(scores.shape)}"
+        )
+    if candidate_ids.ndim != 3 or candidate_ids.shape[0] < num_reqs or candidate_ids.shape[1:] != (num_steps, top_k):
+        raise ValueError(
+            f"candidate_ids must have shape (>= {num_reqs}, {num_steps}, {top_k}), got {tuple(candidate_ids.shape)}"
+        )
+    num_sample = num_reqs * num_steps
+    if sample_pos.ndim != 1 or sample_pos.numel() < num_sample:
+        raise ValueError(f"sample_pos must be 1-D with at least {num_sample} elements, got {tuple(sample_pos.shape)}")
+    if idx_mapping.ndim != 1 or idx_mapping.numel() < num_sample:
+        raise ValueError(f"idx_mapping must be 1-D with at least {num_sample} elements, got {tuple(idx_mapping.shape)}")
+    if temperature.ndim != 1 or seeds.ndim != 1 or temperature.shape != seeds.shape:
+        raise ValueError(
+            f"temperature and seeds must be 1-D tensors with matching shapes, "
+            f"got {tuple(temperature.shape)} and {tuple(seeds.shape)}"
+        )
+    tokens_stride = _draft_tokens_stride(draft_tokens, num_reqs, num_steps)
+    if not realized_scores.is_contiguous() or realized_scores.numel() < num_sample * top_k:
+        raise ValueError(
+            f"realized_scores must be contiguous with at least {num_sample * top_k} elements, "
+            f"got shape={tuple(realized_scores.shape)} contiguous={realized_scores.is_contiguous()}"
+        )
+
     if draft_logits is not None:
         assert cached_candidate_ids is not None and cache_steps is not None
-        _validate_cache_draft_logits_inputs(
-            draft_logits=draft_logits,
-            cached_candidate_ids=cached_candidate_ids,
-            candidate_ids=candidate_ids,
-            realized_scores=realized_scores,
-            idx_mapping=idx_mapping,
-            num_reqs=num_reqs,
-            num_steps=num_steps,
-            cache_steps=cache_steps,
-            top_k=top_k,
-            draft_logits_row_mapping=draft_logits_row_mapping,
-        )
+        # Cross-check the selector tensors against the cache device before either launch.
+        cache_steps = _validate_int("cache_steps", cache_steps, min_value=num_steps)
+
+        cache_device = _validate_tensor("draft_logits", draft_logits, allowed_dtypes=_FLOAT_DTYPES)
+        _validate_tensor("cached_candidate_ids", cached_candidate_ids, device=cache_device, allowed_dtypes=_INT_DTYPES)
+        _validate_tensor("candidate_ids", candidate_ids, device=cache_device, allowed_dtypes=_INT_DTYPES)
+        _validate_tensor("realized_scores", realized_scores, device=cache_device, allowed_dtypes=_FLOAT_DTYPES)
+        _validate_tensor("idx_mapping", idx_mapping, device=cache_device, allowed_dtypes=_INT_DTYPES)
+        if draft_logits_row_mapping is not None:
+            _validate_tensor(
+                "draft_logits_row_mapping",
+                draft_logits_row_mapping,
+                device=cache_device,
+                allowed_dtypes=_INT_DTYPES,
+            )
+            if draft_logits_row_mapping.ndim != 1:
+                raise ValueError(
+                    f"draft_logits_row_mapping must be 1-D, got shape {tuple(draft_logits_row_mapping.shape)}"
+                )
+        _validate_cache_layout(draft_logits, cached_candidate_ids, realized_scores, cache_steps, top_k)
+
     if num_reqs == 0:
         return
 
@@ -464,7 +402,7 @@ def sample_dflash_candidates(
         num_steps=num_steps,
         top_k=top_k,
         BLOCK_K=block_k,
-        SAMPLE_PROBABILISTIC=draft_logits is not None,
+        SAMPLE_PROBABILISTIC=sample_probabilistic,
         USE_FP64=use_fp64,
         tokens_stride=tokens_stride,
         num_warps=_DEFAULT_NUM_WARPS,
