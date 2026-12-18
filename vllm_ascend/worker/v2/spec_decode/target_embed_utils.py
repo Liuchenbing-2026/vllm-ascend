@@ -21,26 +21,24 @@ def _pp_size(vllm_config: object) -> int:
     return getattr(parallel_config, "pipeline_parallel_size", 1)
 
 
-def _shares_embedding(candidate: object, embedding: object) -> bool:
-    if candidate is None:
-        return False
-    candidate = candidate.base_layer if isinstance(candidate, BaseLayerWithLoRA) else candidate
-    embedding = embedding.base_layer if isinstance(embedding, BaseLayerWithLoRA) else embedding
-    weight = getattr(embedding, "weight", None)
-    return candidate is embedding or (weight is not None and getattr(candidate, "weight", None) is weight)
+def _embedding_in_use(embedding: object, lm_head: object, draft_model: object) -> bool:
+    base = embedding.base_layer if isinstance(embedding, BaseLayerWithLoRA) else embedding
+    weight = getattr(base, "weight", None)
 
+    def shares(candidate: object) -> bool:
+        if candidate is None:
+            return False
+        layer = candidate.base_layer if isinstance(candidate, BaseLayerWithLoRA) else candidate
+        return layer is base or (weight is not None and getattr(layer, "weight", None) is weight)
 
-def _draft_shares_embedding(draft_model: object, embedding: object) -> bool:
+    if shares(lm_head):
+        return True
     if isinstance(draft_model, nn.Module):
-        base_emb = embedding.base_layer if isinstance(embedding, BaseLayerWithLoRA) else embedding
-        weight = getattr(base_emb, "weight", None)
-        if any(_shares_embedding(mod, embedding) for mod in draft_model.modules()):
-            return True
-        return weight is not None and any(param is weight for param in draft_model.parameters())
-    draft_inner = getattr(draft_model, "model", draft_model)
-    return _shares_embedding(getattr(draft_inner, "embed_tokens", None), embedding) or _shares_embedding(
-        getattr(draft_inner, "embedding", None), embedding
-    )
+        return any(map(shares, draft_model.modules())) or (
+            weight is not None and any(param is weight for param in draft_model.parameters())
+        )
+    inner = getattr(draft_model, "model", draft_model)
+    return any(shares(getattr(inner, name, None)) for name in ("embed_tokens", "embedding"))
 
 
 class TargetEmbedCleanupMixin:
@@ -82,24 +80,20 @@ class TargetEmbedCleanupMixin:
             target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
         )
         target_inner = getattr(language_model, "model", language_model)
-        embed_attr: str | None = None
-        embedding = None
-        for attr in ("embed_tokens", "embedding"):
-            candidate = getattr(target_inner, attr, None)
-            if candidate is not None and not isinstance(candidate, PPMissingLayer):
-                embed_attr = attr
-                embedding = candidate
+        for embed_attr in ("embed_tokens", "embedding"):
+            embedding = getattr(target_inner, embed_attr, None)
+            if embedding is not None and not isinstance(embedding, PPMissingLayer):
                 break
-        if embed_attr is None or embedding is None:
+        else:
             return
 
         lm_head = get_target_lm_head(target_model, language_model)
         text_config = self.vllm_config.model_config.hf_text_config
-        if getattr(text_config, "tie_word_embeddings", False) or _shares_embedding(lm_head, embedding):
+        if getattr(text_config, "tie_word_embeddings", False):
             return
 
         draft_model = getattr(self, "model", None)
-        if draft_model is None or _draft_shares_embedding(draft_model, embedding):
+        if draft_model is None or _embedding_in_use(embedding, lm_head, draft_model):
             return
 
         setattr(target_inner, embed_attr, PPMissingLayer())

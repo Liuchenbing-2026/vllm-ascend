@@ -46,6 +46,23 @@ def _mtp_weight():
     return "model.layers.45.enorm.weight", torch.ones(4)
 
 
+def _free_unused_weights(mtp, target, pp_size):
+    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    spec.model = mtp
+    spec.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=False)),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
+    )
+    if pp_size > 1:
+        spec._target_pp_group = SimpleNamespace(world_size=pp_size, is_last_rank=True, is_first_rank=False)
+        stage = patch.object(target_embed_utils, "in_single_pp_stage", return_value=True)
+    else:
+        spec._target_pp_group = None
+        stage = nullcontext()
+    with stage:
+        spec.free_unused_weights(SimpleNamespace(model=target, lm_head=nn.Linear(4, 8, bias=False)))
+
+
 @pytest.mark.parametrize("prefix", ["model.", "model.language_model."])
 def test_loads_checkpoint_embedding_on_last_pp_stage(mtp, prefix):
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
@@ -59,15 +76,7 @@ def test_loads_checkpoint_embedding_on_last_pp_stage(mtp, prefix):
     with _draft_pp_context(2):
         eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
     assert mtp.model.embed_tokens is target_embed
-    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
-    spec.model = mtp
-    spec.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=False)),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
-    )
-    spec._target_pp_group = SimpleNamespace(world_size=2, is_last_rank=True, is_first_rank=False)
-    with patch.object(target_embed_utils, "in_single_pp_stage", return_value=True):
-        spec.free_unused_weights(SimpleNamespace(model=target, lm_head=nn.Linear(4, 8, bias=False)))
+    _free_unused_weights(mtp, target, pp_size=2)
     assert target.embed_tokens is target_embed
     assert mtp.model.embed_tokens is target_embed
 
@@ -81,14 +90,7 @@ def test_no_pp_reuses_equal_target_embedding(mtp):
     with _draft_pp_context(1):
         eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
     assert mtp.model.embed_tokens is target_embed
-    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
-    spec.model = mtp
-    spec.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=False)),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-    )
-    spec._target_pp_group = None
-    spec.free_unused_weights(SimpleNamespace(model=target, lm_head=nn.Linear(4, 8, bias=False)))
+    _free_unused_weights(mtp, target, pp_size=1)
     assert target.embed_tokens is target_embed
 
 
@@ -114,16 +116,7 @@ def test_mtp_specific_embedding_takes_precedence(mtp, shared_first):
     # Under PP > 1 last stage, free_unused_weights releases the unused target copy
     # even while running inside single_pp_stage().
     target_inner = SimpleNamespace(embed_tokens=nn.Embedding.from_pretrained(shared[1]))
-    target_model = SimpleNamespace(model=target_inner, lm_head=nn.Linear(4, 8, bias=False))
-    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
-    spec.model = mtp
-    spec.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=False)),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
-    )
-    spec._target_pp_group = SimpleNamespace(world_size=2, is_last_rank=True, is_first_rank=False)
-    with patch.object(target_embed_utils, "in_single_pp_stage", return_value=True):
-        spec.free_unused_weights(target_model)
+    _free_unused_weights(mtp, target_inner, pp_size=2)
     assert isinstance(target_inner.embed_tokens, PPMissingLayer)
     torch.testing.assert_close(mtp.model.embed_tokens.weight, own[1])
 
