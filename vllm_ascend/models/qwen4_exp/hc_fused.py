@@ -50,15 +50,12 @@ def _shared_expert_runs_on_sp_shard(
     experts: torch.nn.Module | None,
 ) -> bool:
     """Return True only when shared-expert projections execute on local SP shards."""
-    if shared_expert is None:
-        return True
-    if getattr(mlp, "replicate_shared_expert", False):
+    if shared_expert is None or getattr(mlp, "replicate_shared_expert", False):
         return True
     ascend_shared = getattr(experts, "ascend_shared_experts", None)
     if ascend_shared is not None:
         return bool(getattr(ascend_shared, "weights_replicated", False))
-    gate_up_proj = shared_expert._modules.get("gate_up_proj")
-    return gate_up_proj is not None and _is_replicated_linear(gate_up_proj)
+    return _is_replicated_linear(shared_expert._modules.get("gate_up_proj"))
 
 
 def _clear_punica_padding_tail(base: PunicaWrapperNPU) -> None:
@@ -126,9 +123,7 @@ class _TPShardedPunicaWrapper(PunicaWrapperNPU):
 
     @property
     def _single_lora_slot(self) -> bool:
-        if get_tensor_model_parallel_world_size() > 1:
-            return False
-        return self._base._single_lora_slot
+        return get_tensor_model_parallel_world_size() <= 1 and self._base._single_lora_slot
 
     @_single_lora_slot.setter
     def _single_lora_slot(self, value: bool) -> None:
@@ -149,66 +144,41 @@ class _TPShardedPunicaWrapper(PunicaWrapperNPU):
 
     def _use_sgmv(self) -> bool:
         # Global prefill_metadata spans all T tokens, not this rank's shard.
-        if get_tensor_model_parallel_world_size() > 1:
-            return False
-        return self._base._use_sgmv()
+        return get_tensor_model_parallel_world_size() <= 1 and self._base._use_sgmv()
+
+    @staticmethod
+    def _slice_sp_rows(values: torch.Tensor, chunk: int, *, mask: bool) -> torch.Tensor:
+        """Keep a persistent view on complete shards and pad only a short final shard."""
+        start = get_tensor_model_parallel_rank() * chunk
+        available = int(values.size(0)) - start
+        if available >= chunk:
+            return torch.narrow(values, 0, start, chunk)
+        if available <= 0:
+            return values.new_zeros((chunk, 1)) if mask else values.new_full((chunk,), -1)
+        rows = torch.narrow(values, 0, start, available)
+        padding = (0, 0, 0, chunk - available) if mask else (0, chunk - available)
+        return F.pad(rows, padding, value=0 if mask else -1)
 
     def _get_token_lora_indices(self, x: torch.Tensor) -> torch.Tensor:
         if get_tensor_model_parallel_world_size() <= 1:
             return self._base._get_token_lora_indices(x)
+        indices = self._base._token_lora_indices
         chunk = x.size(0)
-        full_indices = self._base._token_lora_indices
-        if chunk == 0:
-            return full_indices[:0]
-        start = get_tensor_model_parallel_rank() * chunk
-        limit = int(full_indices.size(0))
-        if start + chunk <= limit:
-            return torch.narrow(full_indices, 0, start, chunk)
-        avail = max(0, limit - start)
-        if avail == 0:
-            return full_indices.new_full((chunk,), -1)
-        return F.pad(torch.narrow(full_indices, 0, start, avail), (0, chunk - avail), value=-1)
+        return indices[:0] if chunk == 0 else self._slice_sp_rows(indices, chunk, mask=False)
 
     def _slice_single_lora_mask(self, chunk: int) -> torch.Tensor:
         full_mask = self._base._single_lora_mask
         assert full_mask is not None
         if chunk == 0 or get_tensor_model_parallel_world_size() <= 1:
             return full_mask[:chunk]
-        start = get_tensor_model_parallel_rank() * chunk
-        limit = int(full_mask.size(0))
-        if start + chunk <= limit:
-            return torch.narrow(full_mask, 0, start, chunk)
-        avail = max(0, limit - start)
-        if avail == 0:
-            return full_mask.new_zeros((chunk, 1))
-        return F.pad(torch.narrow(full_mask, 0, start, avail), (0, 0, 0, chunk - avail), value=0)
+        return self._slice_sp_rows(full_mask, chunk, mask=True)
 
-    def _lora_linear_matmul(
-        self,
-        y: torch.Tensor,
-        x: torch.Tensor,
-        lora_a_stacked: tuple[torch.Tensor, ...] | list[torch.Tensor],
-        lora_b_stacked: tuple[torch.Tensor, ...] | list[torch.Tensor],
-        scale: float,
-        output_slices: tuple[int, ...] | list[int],
-        packed_lora_a: torch.Tensor | None,
-        packed_lora_b: torch.Tensor | None,
-        add_inputs: bool,
-    ) -> None:
+    @wraps(PunicaWrapperNPU._lora_linear_matmul)
+    def _lora_linear_matmul(self, y: torch.Tensor, x: torch.Tensor, *args: Any, **kwargs: Any) -> None:
         chunk = x.view(-1, x.shape[-1]).size(0)
         self._active_single_lora_mask = self._slice_single_lora_mask(chunk)
         try:
-            super()._lora_linear_matmul(
-                y,
-                x,
-                lora_a_stacked,
-                lora_b_stacked,
-                scale,
-                output_slices,
-                packed_lora_a,
-                packed_lora_b,
-                add_inputs,
-            )
+            super()._lora_linear_matmul(y, x, *args, **kwargs)
         finally:
             self._active_single_lora_mask = None
 
@@ -258,12 +228,8 @@ class _TextGRChainState:
             @wraps(original_set_mapping)
             def set_sharded_mapping(punica_wrapper: Any) -> None:
                 chain = projection._hc_sp_chain
-                original_set_mapping(
-                    chain.get_sharded_punica_wrapper(
-                        punica_wrapper,
-                        force_sp=getattr(projection, "_hc_sp_force", False),
-                    )
-                )
+                force_sp = getattr(projection, "_hc_sp_force", False)
+                original_set_mapping(chain.get_sharded_punica_wrapper(punica_wrapper, force_sp=force_sp))
 
             projection.set_mapping = set_sharded_mapping  # type: ignore[method-assign]
             projection._hc_sp_mapping_bound = True
@@ -277,9 +243,7 @@ class _TextGRChainState:
             module._textgr_enabled = enabled
             if self.use_hc_sequence_parallel:
                 for attr in _HC_PROJECTION_ATTRS:
-                    proj = getattr(module, attr, None)
-                    if isinstance(proj, BaseLayerWithLoRA):
-                        self.bind_lora_projection(proj)
+                    self.bind_lora_projection(getattr(module, attr, None))
 
 
 class AscendTextGatedResidual(GatedResidual):

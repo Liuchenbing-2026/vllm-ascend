@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -111,7 +112,9 @@ def _install_cpu_hc_ops(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _install_fake_textgr(monkeypatch: pytest.MonkeyPatch, call_log: list[str]) -> None:
+def _install_fake_textgr(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    call_log: list[str] = []
+
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
         del w_down, w_up, gamma
         call_log.append("textgr")
@@ -128,6 +131,8 @@ def _install_fake_textgr(monkeypatch: pytest.MonkeyPatch, call_log: list[str]) -
             mod.text_gated_residual_op_builder = object()  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", SimpleNamespace(text_gated_residual=fake_op), raising=False)
+    _install_cpu_hc_ops(monkeypatch)
+    return call_log
 
 
 def _make_hc_module(use_combine: bool, *, use_vllm_replicated_up: bool = False) -> AscendTextGatedResidual:
@@ -217,9 +222,7 @@ def _make_cpu_punica_wrapper(
 
 
 def test_hc_lora_wrap_disables_entire_chain_and_preserves_reload_and_mtp(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    _install_fake_textgr(monkeypatch, calls)
-    _install_cpu_hc_ops(monkeypatch)
+    calls = _install_fake_textgr(monkeypatch)
 
     target = torch.nn.Module()
     target.attn_hc = _make_hc_module(use_combine=True)
@@ -318,6 +321,15 @@ def test_hc_lora_wrap_disables_entire_chain_and_preserves_reload_and_mtp(monkeyp
         assert other.second_hc._textgr_enabled is True
 
 
+def _make_qwen4_model(super_init, *, enable_lora: bool = True) -> AscendQwen4ExpModel:
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
+        lora_config=LoRAConfig(max_loras=1, max_lora_rank=8) if enable_lora else None,
+    )
+    with patch.object(AscendQwen4ExpModel.__bases__[0], "__init__", super_init):
+        return AscendQwen4ExpModel(vllm_config=config)  # type: ignore[arg-type]
+
+
 def test_qwen4_models_preserve_lora_interface_skip_mtp_and_bind_textgr_chain() -> None:
     for cls in (AscendQwen4ExpForCausalLM, AscendQwen4ExpForConditionalGeneration):
         assert supports_lora(cls)
@@ -343,21 +355,10 @@ def test_qwen4_models_preserve_lora_interface_skip_mtp_and_bind_textgr_chain() -
         self.hc_b = _make_hc_module(use_combine=False)
 
     # Non-LoRA model skips TextGR chain / SP hook installation completely (zero overhead).
-    no_lora_cfg = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
-        lora_config=None,
-    )
-    with patch.object(AscendQwen4ExpModel.__bases__[0], "__init__", fake_super_init):
-        no_lora_model = AscendQwen4ExpModel(vllm_config=no_lora_cfg)  # type: ignore[arg-type]
+    no_lora_model = _make_qwen4_model(fake_super_init, enable_lora=False)
     assert no_lora_model.hc_a._textgr_chain_state is not no_lora_model.hc_b._textgr_chain_state
 
-    fake_cfg = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
-        lora_config=LoRAConfig(max_loras=1, max_lora_rank=8),
-    )
-    with patch.object(AscendQwen4ExpModel.__bases__[0], "__init__", fake_super_init):
-        model = AscendQwen4ExpModel(vllm_config=fake_cfg)  # type: ignore[arg-type]
-
+    model = _make_qwen4_model(fake_super_init)
     assert model.hc_a._textgr_chain_state is model.hc_b._textgr_chain_state
     assert model.hc_a._textgr_chain_state.use_hc_sequence_parallel is True
     model.hc_a.input_mix_weight_up = _DummyLoRALinear(
@@ -369,9 +370,7 @@ def test_qwen4_models_preserve_lora_interface_skip_mtp_and_bind_textgr_chain() -
 
 
 def test_dflash2_aux_forward_uses_consistent_hc_fallback_under_lora(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    _install_fake_textgr(monkeypatch, calls)
-    _install_cpu_hc_ops(monkeypatch)
+    calls = _install_fake_textgr(monkeypatch)
 
     class _StubDecoderLayer(torch.nn.Module):
         def __init__(self) -> None:
@@ -403,25 +402,24 @@ def test_dflash2_aux_forward_uses_consistent_hc_fallback_under_lora(monkeypatch:
         self._mtp_hidden_buffer = None
         self.aux_hidden_state_layers = (1,)
 
-    fake_cfg = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
-        lora_config=LoRAConfig(max_loras=1, max_lora_rank=8),
-    )
-    fake_pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
-    with patch.object(AscendQwen4ExpModel.__bases__[0], "__init__", fake_super_init):
-        model = AscendQwen4ExpModel(vllm_config=fake_cfg)  # type: ignore[arg-type]
-
+    model = _make_qwen4_model(fake_super_init)
     prepare_model_textgr_weights(model)
     assert layer0.mlp_hyper_connection._textgr_enabled is True
     assert final_mixer._textgr_enabled is True
 
     # Capture unwrapped upstream reference output by temporarily disabling TextGR.
     x = torch.arange(16, dtype=torch.bfloat16).view(2, 8) * 0.1 + 0.5
-    for m in (layer0.mlp_hyper_connection, layer1.mlp_hyper_connection, final_mixer):
+    fake_pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+
+    def _forward():
+        with patch("vllm_ascend.models.qwen4_exp.model.get_pp_group", return_value=fake_pp):
+            return model.forward(input_ids=None, positions=torch.arange(2), inputs_embeds=x)
+
+    mixers = (layer0.mlp_hyper_connection, layer1.mlp_hyper_connection, final_mixer)
+    for m in mixers:
         m._textgr_enabled = False
-    with patch("vllm_ascend.models.qwen4_exp.model.get_pp_group", return_value=fake_pp):
-        base_sample, base_aux = model.forward(input_ids=None, positions=torch.arange(2), inputs_embeds=x)
-    for m in (layer0.mlp_hyper_connection, layer1.mlp_hyper_connection, final_mixer):
+    base_sample, base_aux = _forward()
+    for m in mixers:
         m._textgr_enabled = True
 
     # Wrapping one HC linear disables TextGR across both decoder layers and final_mixer,
@@ -433,12 +431,7 @@ def test_dflash2_aux_forward_uses_consistent_hc_fallback_under_lora(monkeypatch:
     assert layer1.mlp_hyper_connection._textgr_enabled is False
     assert final_mixer._textgr_enabled is False
 
-    with patch("vllm_ascend.models.qwen4_exp.model.get_pp_group", return_value=fake_pp):
-        result = model.forward(
-            input_ids=None,
-            positions=torch.arange(2),
-            inputs_embeds=x,
-        )
+    result = _forward()
 
     assert calls == []
     assert isinstance(result, tuple)
@@ -458,6 +451,25 @@ def test_dflash2_aux_forward_uses_consistent_hc_fallback_under_lora(monkeypatch:
     torch.testing.assert_close(sample_out, expected_sample)
 
 
+@contextmanager
+def _hc_tp(world_size: int, rank: int):
+    module = "vllm_ascend.models.qwen4_exp.hc_fused"
+    with (
+        patch(f"{module}.get_tensor_model_parallel_world_size", return_value=world_size),
+        patch(f"{module}.get_tensor_model_parallel_rank", return_value=rank),
+    ):
+        yield
+
+
+def _sp_shards(x: torch.Tensor, tp_size: int):
+    # Nonzero padding makes an accidental LoRA delta from the poisoned tail observable.
+    n = x.shape[0]
+    chunk = (n + tp_size - 1) // tp_size
+    pad_row = x[:1].clone()
+    padded = torch.cat([x, pad_row.expand(chunk * tp_size - n, -1)], dim=0)
+    return pad_row, tuple(padded[rank * chunk : (rank + 1) * chunk] for rank in range(tp_size))
+
+
 @pytest.mark.parametrize("is_prefill", [True, False])
 @pytest.mark.parametrize("use_single_lora_matmul", [False, True])
 def test_hc_sequence_parallel_lora_slices_token_indices_per_tp_rank(
@@ -473,7 +485,6 @@ def test_hc_sequence_parallel_lora_slices_token_indices_per_tp_rank(
     # rows beyond valid_tokens=5 receive inactive (-1 / mask=0), not stale slot 0.
     tp_size = 2
     valid_tokens = 5
-    chunk = (valid_tokens + tp_size - 1) // tp_size
     if use_single_lora_matmul:
         token_lora_indices = torch.tensor([0, -1, 0, -1, 0, 0, 0, 0], dtype=torch.long)
         single_mask = (token_lora_indices == 0).to(torch.bfloat16).unsqueeze(1)
@@ -484,10 +495,7 @@ def test_hc_sequence_parallel_lora_slices_token_indices_per_tp_rank(
         max_loras = 2
 
     base_punica = _make_cpu_punica_wrapper(
-        token_lora_indices,
-        valid_tokens=valid_tokens,
-        is_prefill=is_prefill,
-        single_lora_mask=single_mask,
+        token_lora_indices, valid_tokens=valid_tokens, is_prefill=is_prefill, single_lora_mask=single_mask
     )
     if use_single_lora_matmul:
         # Exercise the single-LoRA matmul path (max_loras=1 with _single_lora_mask).
@@ -504,29 +512,19 @@ def test_hc_sequence_parallel_lora_slices_token_indices_per_tp_rank(
         # even when _single_lora_slot is forced False for TP > 1.
         lora_rank = 32 if use_single_lora_matmul else 8
         lora_cfg = LoRAConfig(max_loras=max_loras, max_lora_rank=lora_rank, lora_dtype=torch.bfloat16)
-        lora_up = ReplicatedLinearWithLoRA(hc.input_mix_weight_up)  # type: ignore[arg-type]
-        lora_up.create_lora_weights(max_loras, lora_cfg)
-        # Distinct adapter deltas so a rank-1 offset mismatch causes a large divergence.
-        lora_up.lora_a_stacked[0][0, 0].fill_(0.2 if use_single_lora_matmul else 0.5)
-        lora_up.lora_b_stacked[0][0, 0].fill_(0.5 if use_single_lora_matmul else 2.0)
-        if max_loras > 1:
-            lora_up.lora_a_stacked[0][1, 0].fill_(-0.5)
-            lora_up.lora_b_stacked[0][1, 0].fill_(3.0)
+        # Distinct adapter deltas make a rank-1 offset error visible.
+        scales = ((0, 0.2, 0.5),) if use_single_lora_matmul else ((0, 0.5, 2.0), (1, -0.5, 3.0))
+        lora_up = _wrap_replicated_lora(hc.input_mix_weight_up, lora_cfg, scales)
         # Mirror LoRAModelManager: replace_submodule (setattr) followed by set_mapping.
         hc.input_mix_weight_up = lora_up
         lora_up.set_mapping(base_punica)
         return hc
 
     x_full = torch.linspace(0.2, 1.8, valid_tokens * 16, dtype=torch.bfloat16).view(valid_tokens, 16)
-    # Use a non-zero pad row so mistakenly applying poisoned slot 5 would visibly shift output.
-    pad_row = x_full[0:1].clone()
-    x_padded = torch.cat([x_full, pad_row.expand(chunk * tp_size - valid_tokens, -1)], dim=0)
+    pad_row, shards = _sp_shards(x_full, tp_size)
 
     # Ground truth: TP=1 (unsharded) execution over all T=5 tokens.
-    with (
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_world_size", return_value=1),
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_rank", return_value=0),
-    ):
+    with _hc_tp(1, 0):
         hc_ref = _build_lora_hc(use_hc_sp=False)
         _, ref_block_input, ref_inj = hc_ref.mix(x_full)
 
@@ -547,15 +545,8 @@ def test_hc_sequence_parallel_lora_slices_token_indices_per_tp_rank(
         patch.object(sharded_pw, "_lora_linear_kernel", wraps=sharded_pw._lora_linear_kernel) as m_kernel,
         patch.object(sharded_pw, "_slice_single_lora_mask", wraps=sharded_pw._slice_single_lora_mask) as m_slice_mask,
     ):
-        for rank in range(tp_size):
-            x_shard = x_padded[rank * chunk : (rank + 1) * chunk]
-            with (
-                patch(
-                    "vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_world_size",
-                    return_value=tp_size,
-                ),
-                patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_rank", return_value=rank),
-            ):
+        for rank, x_shard in enumerate(shards):
+            with _hc_tp(tp_size, rank):
                 _, shard_out, shard_inj = hc_sp.mix(x_shard)
             assert shard_inj is not None
             rank_outputs.append(shard_out)
@@ -579,10 +570,7 @@ def test_hc_sequence_parallel_lora_slices_token_indices_per_tp_rank(
     # Verify the sp_shard padding row (rank 1, local row 2) received zero LoRA delta despite
     # poisoned buffer slot 5, matching a base-only (no-LoRA) evaluation of pad_row.
     base_punica.no_lora = True
-    with (
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_world_size", return_value=1),
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_rank", return_value=0),
-    ):
+    with _hc_tp(1, 0):
         _, expected_pad_out, _ = hc_ref.mix(pad_row)
     torch.testing.assert_close(rank_outputs[1][2:3], expected_pad_out, atol=1e-2, rtol=1e-2)
     assert not torch.allclose(rank_outputs[1][2:3], ref_block_input[0:1]), (
@@ -594,20 +582,12 @@ def test_tp_sharded_punica_clears_padding_tail_across_captured_8_5_8_replay() ->
     """Captured static torch.narrow views stay graph-safe across 8 -> 5 -> 8 replays."""
     base_indices = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], dtype=torch.long)
     base_mask = (base_indices == 0).to(torch.bfloat16).unsqueeze(1)
-    base_punica = _make_cpu_punica_wrapper(
-        base_indices,
-        valid_tokens=8,
-        is_prefill=False,
-        single_lora_mask=base_mask,
-    )
+    base_punica = _make_cpu_punica_wrapper(base_indices, valid_tokens=8, is_prefill=False, single_lora_mask=base_mask)
     sharded = _TPShardedPunicaWrapper(base_punica)
 
     # Simulate FULL ACLGraph capture at T=8 (TP=2, rank 1 -> chunk=4, global rows 4..7).
     x_chunk = torch.zeros((4, 8), dtype=torch.bfloat16)
-    with (
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_world_size", return_value=2),
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_rank", return_value=1),
-    ):
+    with _hc_tp(2, 1):
         captured_idx_view = sharded._get_token_lora_indices(x_chunk)
         captured_mask_view = sharded._slice_single_lora_mask(4)
 
@@ -694,8 +674,9 @@ def _make_sp_ple_moe_case(
         for shard_a, shard_b in zip(lora_kv.lora_a_stacked, lora_kv.lora_b_stacked):
             shard_a[idx, 0].fill_(0.5)
             shard_b[idx, 0].fill_(scale)
-    lora_gate = _wrap_replicated_lora(gate_base, lora_cfg, ((0, 0.5, 1.5), (1, -0.5, 2.5)))
-    lora_shared_gate = _wrap_replicated_lora(shared_gate_base, lora_cfg, ((0, 0.5, 1.5), (1, -0.5, 2.5)))
+    gate_scales = ((0, 0.5, 1.5), (1, -0.5, 2.5))
+    lora_gate = _wrap_replicated_lora(gate_base, lora_cfg, gate_scales)
+    lora_shared_gate = _wrap_replicated_lora(shared_gate_base, lora_cfg, gate_scales)
 
     ple.kv_proj = lora_kv
     lora_kv.set_mapping(base_punica)
@@ -719,23 +700,18 @@ def test_sp_ple_moe_and_shared_expert_layout_hooks(monkeypatch: pytest.MonkeyPat
     """SP-sharded PLE kv_proj, MoE gate, and shared_expert_gate follow SP shard layout."""
     _install_cpu_hc_ops(monkeypatch)
     tp_size, valid_tokens = 2, 5
-    chunk = (valid_tokens + tp_size - 1) // tp_size
     token_lora_indices = torch.tensor([0, 0, 1, 1, -1, 0, 0, 0], dtype=torch.long)
     base_punica = _make_cpu_punica_wrapper(token_lora_indices, valid_tokens=valid_tokens, is_prefill=True)
     base_punica._uses_ascend_lora_ops = True  # type: ignore[attr-defined]
 
     x_full = torch.linspace(0.2, 1.6, valid_tokens * 8, dtype=torch.bfloat16).view(valid_tokens, 8)
-    pad_row = x_full[0:1].clone()
-    x_padded = torch.cat([x_full, pad_row.expand(chunk * tp_size - valid_tokens, -1)], dim=0)
+    pad_row, shards = _sp_shards(x_full, tp_size)
 
     # Non-SP baseline keeps base_punica and defines TP=1 ground truth.
     ref_ple, ref_mlp = _make_sp_ple_moe_case(base_punica, use_sp=False)
     assert ref_ple.kv_proj.punica_wrapper is base_punica
     assert ref_mlp.gate.punica_wrapper is base_punica
-    with (
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_world_size", return_value=1),
-        patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_rank", return_value=0),
-    ):
+    with _hc_tp(1, 0):
         ref_kv = ref_ple.kv_proj(x_full)
         ref_gate = ref_mlp.gate(x_full)
         ref_shared_gate = ref_mlp.shared_expert_gate(x_full)
@@ -763,15 +739,8 @@ def test_sp_ple_moe_and_shared_expert_layout_hooks(monkeypatch: pytest.MonkeyPat
             assert sp_mlp.shared_expert.down_proj.punica_wrapper is sharded_pw
 
         kv_s, gate_s, sg_s = [], [], []
-        for rank in range(tp_size):
-            x_shard = x_padded[rank * chunk : (rank + 1) * chunk]
-            with (
-                patch(
-                    "vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_world_size",
-                    return_value=tp_size,
-                ),
-                patch("vllm_ascend.models.qwen4_exp.hc_fused.get_tensor_model_parallel_rank", return_value=rank),
-            ):
+        for rank, x_shard in enumerate(shards):
+            with _hc_tp(tp_size, rank):
                 kv_s.append(sp_ple.kv_proj(x_shard))
                 gate_s.append(sp_mlp.gate(x_shard))
                 sg_s.append(sp_mlp.shared_expert_gate(x_shard))
