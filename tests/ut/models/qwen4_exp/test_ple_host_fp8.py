@@ -19,11 +19,16 @@ def _finite_e4m3fn_table(rows: int, width: int) -> torch.Tensor:
     return finite_bytes[torch.arange(rows * width) % len(finite_bytes)].reshape(rows, width).view(torch.float8_e4m3fn)
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_global_fp8_host_embedding_allocation_lookup_and_close(monkeypatch, shared):
+def _host_inputs(monkeypatch, device_type):
     from vllm_ascend.models.qwen4_exp import ple_embedding
 
-    method = Qwen4ExpPLEFp8EmbeddingMethod()
+    monkeypatch.setattr(ple_embedding, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    return ple_embedding, Qwen4ExpPLEFp8EmbeddingMethod()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_global_fp8_host_embedding_allocation_lookup_and_close(monkeypatch, shared):
+    ple_embedding, method = _host_inputs(monkeypatch, AscendDeviceType.A5)
     allocations: list[SimpleNamespace] = []
     lookup_calls: list[dict[str, object]] = []
 
@@ -66,9 +71,6 @@ def test_global_fp8_host_embedding_allocation_lookup_and_close(monkeypatch, shar
         decoded = allocations[0].tensor[(ids - start).clamp(0, end - start - 1)].to(torch.bfloat16)
         output.copy_(torch.where(owned.unsqueeze(-1), decoded, 0))
 
-    monkeypatch.setattr(
-        ple_embedding, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
     monkeypatch.setattr(ple_embedding, "HostUvaBuffer", allocate)
     monkeypatch.setattr(ple_embedding, "SharedUvaBuffer", allocate)
     monkeypatch.setattr(ple_embedding.torch.npu, "current_device", lambda: 0)
@@ -125,21 +127,13 @@ def test_global_fp8_host_embedding_allocation_lookup_and_close(monkeypatch, shar
 
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P])
 def test_global_fp8_host_rejects_non_a5(monkeypatch, device_type):
-    from vllm_ascend.models.qwen4_exp import ple_embedding
-
-    monkeypatch.setattr(ple_embedding, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
-    method = Qwen4ExpPLEFp8EmbeddingMethod()
+    ple_embedding, method = _host_inputs(monkeypatch, device_type)
     with pytest.raises(NotImplementedError, match="Atlas A5"):
         ple_embedding.AscendPLEHostEmbedding(embedding_method=method, params_dtype=torch.bfloat16)
 
 
 def test_global_fp8_host_rejects_non_bf16_and_shared_ple(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import ple_embedding
-
-    monkeypatch.setattr(
-        ple_embedding, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
-    method = Qwen4ExpPLEFp8EmbeddingMethod()
+    ple_embedding, method = _host_inputs(monkeypatch, AscendDeviceType.A5)
     with pytest.raises(ValueError, match="BF16 activations"):
         ple_embedding.AscendPLEHostEmbedding(embedding_method=method, params_dtype=torch.float16)
 
@@ -149,14 +143,19 @@ def test_global_fp8_host_rejects_non_bf16_and_shared_ple(monkeypatch):
         ple_embedding.AscendPLEHostEmbedding(embedding_method=method, params_dtype=torch.bfloat16)
 
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P])
-def test_ple_lookup_fp8_rejects_non_a5_while_bf16_proceeds(monkeypatch, device_type):
+def _lookup_inputs(monkeypatch, device_type):
     from vllm_ascend.ops.triton.qwen4_exp import ple_lookup
 
     monkeypatch.setattr(ple_lookup, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     ptrs = torch.zeros(1, dtype=torch.int64)
     ids = torch.zeros((2,), dtype=torch.int64)
     out = torch.empty((2, 160), dtype=torch.bfloat16)
+    return ple_lookup, ptrs, ids, out
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P])
+def test_ple_lookup_fp8_rejects_non_a5_while_bf16_proceeds(monkeypatch, device_type):
+    ple_lookup, ptrs, ids, out = _lookup_inputs(monkeypatch, device_type)
 
     with pytest.raises(NotImplementedError, match="Atlas A5"):
         ple_lookup.lookup(ptrs, ids, out, 0, 10, 10, is_fp8=True)
@@ -167,12 +166,7 @@ def test_ple_lookup_fp8_rejects_non_a5_while_bf16_proceeds(monkeypatch, device_t
 
 
 def test_ple_lookup_validates_fp8_and_metadata(monkeypatch):
-    from vllm_ascend.ops.triton.qwen4_exp import ple_lookup
-
-    monkeypatch.setattr(ple_lookup, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-    ptrs = torch.zeros(1, dtype=torch.int64)
-    ids = torch.zeros((2,), dtype=torch.int64)
-    out = torch.empty((2, 160), dtype=torch.bfloat16)
+    ple_lookup, ptrs, ids, out = _lookup_inputs(monkeypatch, AscendDeviceType.A5)
 
     with pytest.raises(ValueError, match="is_fp8 must be a bool"):
         ple_lookup.lookup(ptrs, ids, out, 0, 10, 10, is_fp8=1)

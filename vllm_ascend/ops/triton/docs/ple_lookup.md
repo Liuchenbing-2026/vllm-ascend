@@ -8,10 +8,9 @@
   separately in [ple_lookup_quantized.md](ple_lookup_quantized.md).
 - **Formula**: For an owned global ID `i`, let row `r = i - shard_start` when
   `global_rows` is false, or `r = i` when it is true. For each output column
-  `c < width`, `output[i, c] = table[r, c]` when `is_fp8` is false, or
-  `output[i, c] = BF16(float(e4m3fn(table_bytes[r, c])))` when `is_fp8` is true
-  (the caller applies the global FP32 scale in `dequantize()`); non-owned IDs and
-  columns outside `width` produce zero.
+  `c < width`, return `table[r, c]` for BF16 or `BF16(float(e4m3fn(table_bytes[r, c])))`
+  for FP8. Non-owned IDs yield zero. The caller applies the global FP32 scale
+  in `dequantize()`.
 - **Algorithm flow** (one program per requested row, independently): load the
   ID, check shard ownership, select the host allocation chunk through the
   device pointer table, load the row from registered host memory, and store it
@@ -42,15 +41,9 @@ address the shared table directly, so the pointer table must cover rows up to
 
 ## Constraints
 
-- The table is BF16 (when `is_fp8=False`) or FP8 E4M3FN (when `is_fp8=True`);
-  the output must be contiguous BF16 with positive `width` matching the table
-  row width. `is_fp8=True` requires Atlas A5 and cannot be combined with
-  `global_rows=True`.
-- `start`, `end`, and `chunk` must be Python integers with `0 <= start < end`
-  and `chunk > 0`.
-- `ids` must have `int32` or `int64` dtype. `ptrs` must be contiguous 1-D
-  `int64` and cover every row reachable for the selected mode; `chunk` must
-  match the host allocation layout.
+- Use BF16 host rows unless `is_fp8=True` selects FP8 E4M3FN. Match the positive
+  output `width` to the host row width and `chunk` to the host allocation layout.
+- The integer bounds and chunk size in the parameter table exclude booleans.
 - All device tensors must be on the same NPU. Host allocations must remain
   registered and alive until all eager and graph work completes.
 - IDs outside `[start, end)`, including negative IDs, are zeroed without an
@@ -82,12 +75,9 @@ address the shared table directly, so the pointer table must cover rows up to
 - **Origin**: Derived from the existing Engram host-UVA gather in
   `ops/triton/engram_lookup.py`; the production caller is
   `AscendPLEHostEmbedding._lookup` in `models/qwen4_exp/ple_embedding.py`.
-- **Differences**: Adds `global_rows` so a shared BF16 host table can be indexed
-  by absolute row while a private host table keeps shard-local rows, and adds
-  `is_fp8` on Atlas A5 to decode 1-byte FP8 E4M3FN host rows into unscaled BF16
-  output before caller-side global-scale dequantization. All modes perform the
-  same ownership check and zeroing. This is a model-support feature; no
-  throughput improvement is claimed.
+- **Differences** include absolute rows for cross-service BF16 tables and FP8
+  decoding on Atlas A5 for shard-local rows, including node-local DP sharing.
+  Both modes zero unowned rows. No throughput improvement is claimed.
 
 ## Test Cases
 

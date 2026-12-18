@@ -230,24 +230,22 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         method = kwargs.get("embedding_method")
         self._quantized = isinstance(method, AscendPLEQuantizedEmbeddingMethod)
         self._fp8_global = isinstance(method, Qwen4ExpPLEFp8EmbeddingMethod)
-        self._mxfp8 = isinstance(method, AscendPLEQuantizedEmbeddingMethod) and method.mxfp8
-        self._scale_dtype = method.scale_dtype if isinstance(method, AscendPLEQuantizedEmbeddingMethod) else None
-        if isinstance(method, AscendPLEQuantizedEmbeddingMethod):
-            self._weight_dtype = method.weight_dtype
-        elif self._fp8_global:
-            self._weight_dtype = torch.float8_e4m3fn
-        else:
-            self._weight_dtype = torch.bfloat16
+        self._mxfp8 = self._quantized and method.mxfp8
+        self._scale_dtype = method.scale_dtype if self._quantized else None
         if self._quantized:
+            self._weight_dtype = method.weight_dtype
             if get_etp_group().world_size != get_tp_group().world_size:
                 raise ValueError("Quantized PLE host lookup requires ETP=TP")
             if kwargs.get("params_dtype") != torch.bfloat16:
                 raise ValueError("Quantized PLE host lookup requires BF16 activations")
         elif self._fp8_global:
+            self._weight_dtype = torch.float8_e4m3fn
             if not get_current_hardware_profile().supports_weight_format(WeightFormat.FP8):
                 raise NotImplementedError("FP8 PLE host lookup requires Atlas A5 (native float8e4nv decode)")
             if kwargs.get("params_dtype") != torch.bfloat16:
                 raise ValueError("FP8 PLE host lookup requires BF16 activations")
+        else:
+            self._weight_dtype = torch.bfloat16
         self._shared_group = None
         self._shared_client = None
         self._shared_ptrs = None
