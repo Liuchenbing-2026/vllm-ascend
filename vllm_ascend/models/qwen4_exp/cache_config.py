@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Any, Final
@@ -19,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     KVQuantMode,
@@ -136,10 +137,8 @@ class Qwen4KVCacheLayout:
         if not isinstance(raw_slab, torch.Tensor):
             raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
         slot_offset, region = self.owner_region(owner)
-        if layerwise_reuse:
-            # The reuse allocation starts at this owner's anchor.
-            slot_offset = -region.offset
-        start = slot_offset + region.offset
+        # A layerwise reuse allocation already starts at this owner's anchor.
+        start = 0 if layerwise_reuse else slot_offset + region.offset
         return raw_slab[start : start + region.size], region.block_stride
 
     def bind_owner_views(
@@ -455,29 +454,19 @@ def _build_draft_owners(
     owner_group_ids: dict[str, int],
     state_stride: int,
     slot_count: int,
-) -> list[CacheOwner]:
+) -> Iterator[CacheOwner]:
     """Share QSA main ``r0`` slabs for fitting draft groups; keep others private."""
     groups_by_id: dict[int, list[tuple[str, KVCacheSpec]]] = {}
     for layer_name, spec in draft_members:
         groups_by_id.setdefault(owner_group_ids[layer_name], []).append((layer_name, spec))
-    owners: list[CacheOwner] = []
     private_slot = 0
     for group_id, members in groups_by_id.items():
-        if _draft_group_shares_r0(members, state_stride, slot_count):
-            for slot, (layer_name, spec) in enumerate(members):
-                owners.append(CacheOwner(layer_name, spec, DRAFT, slot, group_id))
-        else:
-            for layer_name, spec in members:
-                owners.append(CacheOwner(layer_name, spec, DRAFT_PRIVATE, private_slot, group_id))
-                private_slot += 1
-    return owners
-
-
-def _is_native_dflash_window_group(group: Any) -> bool:
-    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    return isinstance(group, KVCacheGroup) and group.manager_config.manager_cls is DFlashSlidingWindowManager
+        shared = _draft_group_shares_r0(members, state_stride, slot_count)
+        role = DRAFT if shared else DRAFT_PRIVATE
+        for slot, (layer_name, spec) in enumerate(members, start=0 if shared else private_slot):
+            yield CacheOwner(layer_name, spec, role, slot, group_id)
+        if not shared:
+            private_slot += len(members)
 
 
 def build_qwen4_kv_cache_layout(
@@ -497,16 +486,17 @@ def build_qwen4_kv_cache_layout(
         name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec) for _, _, name, spec in entries
     ):
         return None
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
     qsa_source_names = {
-        name[: -len(".indexer.raw_key_cache")]
+        name.rpartition(".indexer.")[0]
         for _, _, name, spec in entries
-        if name.endswith(".indexer.raw_key_cache") and isinstance(spec, CircularBufferSpec)
-    } | {
-        name[: -len(".indexer.compressed_key_cache")]
-        for _, _, name, spec in entries
-        if name.endswith(".indexer.compressed_key_cache")
-        and isinstance(spec, MLAAttentionSpec)
-        and get_kv_cache_compression_ratio(spec) > 1
+        if (name.endswith(".indexer.raw_key_cache") and isinstance(spec, CircularBufferSpec))
+        or (
+            name.endswith(".indexer.compressed_key_cache")
+            and isinstance(spec, MLAAttentionSpec)
+            and get_kv_cache_compression_ratio(spec) > 1
+        )
     }
     role_members: dict[str, list[tuple[str, KVCacheSpec]]] = {
         QSA_MAIN: [],
@@ -525,7 +515,7 @@ def build_qwen4_kv_cache_layout(
             bool(getattr(spec, "is_draft", False))
             or bool(getattr(group, "is_eagle_group", False))
             or bool(getattr(group, "draft_prefix_only", False))
-            or _is_native_dflash_window_group(group)
+            or (isinstance(group, KVCacheGroup) and group.manager_config.manager_cls is DFlashSlidingWindowManager)
         )
         role = _classify_spec(layer_name, spec, is_draft=is_draft, qsa_sources=qsa_source_names)
         if role is None:
@@ -1203,7 +1193,7 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
-    qsa_owner_names = owners[0] | owners[1] | owners[2]
+    qsa_owner_names = owners[0].union(owners[1], owners[2])
     draft_specs = {
         name: spec
         for name, spec in kv_cache_spec.items()
@@ -1211,7 +1201,6 @@ def get_qwen4_exp_kv_cache_groups(
         and isinstance(spec, AttentionSpec)
         and not isinstance(spec, (CircularBufferSpec, HiddenStateCacheSpec, MLAAttentionSpec))
     }
-    qwen_specs = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
     # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
     # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
     # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
@@ -1222,7 +1211,7 @@ def get_qwen4_exp_kv_cache_groups(
     # 1-layer PLE does not shatter multi-layer draft buckets into 1-layer groups.
     # No-op when specs are already padded.
     mamba_page_size = max(
-        (spec.page_size_bytes for spec in qwen_specs.values() if isinstance(spec, MambaSpec)),
+        (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
         default=0,
     )
     aligned_specs = {
@@ -1231,7 +1220,8 @@ def get_qwen4_exp_kv_cache_groups(
             if isinstance(spec, AttentionSpec) and spec.page_size_bytes < mamba_page_size
             else spec
         )
-        for name, spec in qwen_specs.items()
+        for name, spec in kv_cache_spec.items()
+        if name not in draft_specs
     }
     groups = get_default_groups(vllm_config, aligned_specs)
     groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)

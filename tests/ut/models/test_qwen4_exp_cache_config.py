@@ -1592,42 +1592,21 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     assert raw_plan.kv_cache_tensors == aligned_plan.kv_cache_tensors
 
 
-@pytest.mark.parametrize("draft_kind", ["sliding", "full"])
-def test_qwen4_dspark_draft_groups_once_shares_r0_and_falls_back_cleanly(monkeypatch, draft_kind: str) -> None:
-    """5 DSpark draft layers must stay in 1 group (not shattered by 1-layer PLE) and share r0 at 0 extra bytes."""
-    from tests.ut.kvpp_utils import make_layer_cache_configs
-
+def _dspark_target_specs() -> dict[str, KVCacheSpec]:
     base_specs = _ungrouped_qwen_specs()
     main_page = max(
         spec.page_size_bytes
         for name, spec in base_specs.items()
         if name.endswith(".attn") and isinstance(spec, FullAttentionSpec)
     )
-    target_specs = {
+    return {
         name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
         for name, spec in base_specs.items()
     }
-    draft_spec = (
-        SlidingWindowSpec(
-            block_size=128,
-            num_kv_heads=1,
-            head_size=64,
-            dtype=torch.bfloat16,
-            sliding_window=2048,
-            is_draft=True,
-        )
-        if draft_kind == "sliding"
-        else FullAttentionSpec(
-            block_size=256,
-            num_kv_heads=1,
-            head_size=64,
-            dtype=torch.bfloat16,
-            is_draft=True,
-        )
-    )
-    draft_names = [f"draft_model.layers.{i}.self_attn.attn" for i in range(5)]
-    specs = {**target_specs, **{name: draft_spec for name in draft_names}}
-    vllm_config = SimpleNamespace(
+
+
+def _dspark_cache_config() -> SimpleNamespace:
+    return SimpleNamespace(
         model_config=SimpleNamespace(
             max_model_len=135168,
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
@@ -1646,6 +1625,30 @@ def test_qwen4_dspark_draft_groups_once_shares_r0_and_falls_back_cleanly(monkeyp
         max_in_flight_tokens=4096,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
+
+
+def _dspark_sliding_draft() -> SlidingWindowSpec:
+    return SlidingWindowSpec(
+        block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, sliding_window=2048, is_draft=True
+    )
+
+
+def _dspark_full_draft(block_size: int, num_kv_heads: int) -> FullAttentionSpec:
+    return FullAttentionSpec(
+        block_size=block_size, num_kv_heads=num_kv_heads, head_size=64, dtype=torch.bfloat16, is_draft=True
+    )
+
+
+@pytest.mark.parametrize("draft_kind", ["sliding", "full"])
+def test_qwen4_dspark_draft_groups_once_shares_r0_and_falls_back_cleanly(monkeypatch, draft_kind: str) -> None:
+    """5 DSpark draft layers must stay in 1 group (not shattered by 1-layer PLE) and share r0 at 0 extra bytes."""
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    target_specs = _dspark_target_specs()
+    draft_spec = _dspark_sliding_draft() if draft_kind == "sliding" else _dspark_full_draft(256, 1)
+    draft_names = [f"draft_model.layers.{i}.self_attn.attn" for i in range(5)]
+    specs = {**target_specs, **{name: draft_spec for name in draft_names}}
+    vllm_config = _dspark_cache_config()
 
     builder = AscendKVCacheConfigBuilder()
     target_inputs = make_layer_cache_configs(target_specs)
@@ -1797,31 +1800,9 @@ def test_qwen4_dspark_mixed_draft_page_sizes_through_default_groups(
     """Multiple draft specs with distinct page sizes run through real get_default_groups."""
     from tests.ut.kvpp_utils import make_layer_cache_configs
 
-    base_specs = _ungrouped_qwen_specs()
-    main_page = max(
-        spec.page_size_bytes
-        for name, spec in base_specs.items()
-        if name.endswith(".attn") and isinstance(spec, FullAttentionSpec)
-    )
-    target_specs = {
-        name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
-        for name, spec in base_specs.items()
-    }
-    small_draft = SlidingWindowSpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-        sliding_window=2048,
-        is_draft=True,
-    )
-    large_draft = FullAttentionSpec(
-        block_size=large_block_size,
-        num_kv_heads=2,
-        head_size=64,
-        dtype=torch.bfloat16,
-        is_draft=True,
-    )
+    target_specs = _dspark_target_specs()
+    small_draft = _dspark_sliding_draft()
+    large_draft = _dspark_full_draft(large_block_size, 2)
     small_names = [f"draft_model.layers.{i}.self_attn.attn" for i in range(2)]
     large_names = [f"draft_model.layers.{i}.self_attn.attn" for i in range(2, 4)]
     mixed_specs = {
@@ -1829,25 +1810,7 @@ def test_qwen4_dspark_mixed_draft_page_sizes_through_default_groups(
         **{name: small_draft for name in small_names},
         **{name: large_draft for name in large_names},
     }
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            max_model_len=135168,
-            hf_config=SimpleNamespace(model_type="qwen4_exp"),
-            supports_kv_cache_grouping=False,
-        ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        cache_config=SimpleNamespace(
-            mamba_cache_mode="align",
-            num_gpu_blocks_override=3,
-            prefix_cache_retention_interval=None,
-            get_resolved_kv_cache_layout=lambda: SimpleNamespace(
-                is_layer_compact=True, is_block_compact=True, is_block_outermost=False
-            ),
-        ),
-        max_in_flight_tokens=4096,
-        attention_config=SimpleNamespace(hisparse_config=None),
-    )
+    vllm_config = _dspark_cache_config()
 
     builder = AscendKVCacheConfigBuilder()
     target_groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(target_specs))
