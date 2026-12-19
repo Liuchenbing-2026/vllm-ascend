@@ -36,6 +36,10 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
+from vllm_ascend.compilation.passes.slice_scatter_reinplace import (
+    reinplace_slice_scatter_epilogue,
+    reinplace_slice_scatter_post_pass,
+)
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
@@ -69,6 +73,7 @@ def fusion_pass_compile(
     def compile_inner(graph, example_inputs):
         current_pass_manager = compiler_config[COMPILATION_PASS_KEY]
         graph = current_pass_manager(graph)
+        reinplace_slice_scatter_epilogue(graph)
         return graph
 
     decompositions = select_decomp_table()
@@ -120,6 +125,10 @@ def _configure_backend(
             "clone_input": False,
             "clone_output": False,
         }
+        if hasattr(config, "post_grad_custom_post_pass"):
+            # Reinplace AOTAutograd slice_scatter + copy_ buffer-mutation epilogues
+            # after npugraph_ex records mutated_user_inputs on the original graph.
+            options["post_grad_custom_post_pass"] = reinplace_slice_scatter_post_pass
         if ascend_compilation_config.enable_static_kernel:
             options["static_kernel_compile"] = True
             # Set sym_range to limit static kernel compilation to specified batch sizes.
@@ -254,6 +263,7 @@ class AscendCompiler(CompilerInterface):
             "enable_npugraph_ex": ascend_compilation_config.enable_npugraph_ex,
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
+            "reinplace_slice_scatter": True,
         }
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
