@@ -1140,3 +1140,73 @@ def test_optd_fused_bgmv_fallback_guards_and_contracts() -> None:
         e = r % 2
         exp = ((x_m[r].float() @ w_a[0, e].float().T) * float(tw_bf16[r].item())) @ w_b[0, e].float().T
         torch.testing.assert_close(y_m[r].float(), exp, atol=5e-2, rtol=5e-2)
+
+
+def test_stage_d_bounded_replay_zero_copy_fixed_address_and_dirty_tail() -> None:
+    """Verify Stage D Commit 1: zero-copy single-LoRA replay, fixed-address reuse, bounds & dirty-tail scrubbing."""
+    # 1. Single-LoRA all-active fast path (unpadded): 0 index_select/copy_/clone ops, identical tensor identity.
+    w = _make_wrapper(max_num_batched_tokens=16, max_loras=1, max_lora_rank=8, is_prefill=True)
+    assert w._single_lora_mask is not None
+    w._token_lora_indices[:8].zero_()
+    w._single_lora_mask[:8].fill_(1)
+    w._single_lora_mask_bool_buf = torch.ones((16, 1), dtype=torch.bool)
+    w._single_lora_mask_bool = w._single_lora_mask_bool_buf
+    w.indices_len[0] = 8
+    w._single_lora_all_active_tokens = 8
+    orig_tok_ptr = w._token_lora_indices.data_ptr()
+    orig_mask_ptr = w._single_lora_mask.data_ptr()
+
+    with _OpCounterMode() as ops, w.compact_for_replay(torch.tensor([4, 5, 6, 7]), num_actual_rows=4):
+        assert w._token_lora_indices.data_ptr() == orig_tok_ptr
+        assert w._single_lora_mask.data_ptr() == orig_mask_ptr
+        assert w.indices_len[0] == 4
+        assert w._single_lora_all_active_tokens == 4
+        assert w.batch_size == 1 and w.token_nums == 4 and w.no_lora is False
+    assert ops.counts["index_select"] == 0
+    assert w.indices_len[0] == 8 and w._single_lora_all_active_tokens == 8
+
+    # 2. Decode (non-prefill) replay: 0 .clone() calls on SGMV buffers, fixed-address buffer across calls,
+    #    dirty-tail scrubbing when replay shrinks, and OOB/negative row sentinel protection.
+    w_multi = _make_wrapper(max_num_batched_tokens=16, max_loras=2, max_lora_rank=8, is_prefill=False)
+    w_multi._replay_token_lora_indices = torch.full((16,), -1, dtype=torch.long)
+    w_multi._replay_dirty_watermark = 0
+    w_multi._token_lora_indices[:6].copy_(torch.tensor([0, 1, -1, 1, 0, -1], dtype=torch.long))
+    w_multi.indices_len[0] = 6
+    pinned_ptr = w_multi._replay_token_lora_indices.data_ptr()
+
+    with _OpCounterMode() as ops_dec, w_multi.compact_for_replay(
+        torch.tensor([0, 1, 3, -5, 99]), num_actual_rows=5, num_padded_rows=6
+    ):
+        assert w_multi._token_lora_indices.data_ptr() == pinned_ptr
+        assert w_multi._token_lora_indices[:6].tolist() == [0, 1, 1, -1, -1, -1]
+        assert w_multi.indices_len[0] == 6
+    assert ops_dec.counts["clone"] == 0
+
+    # Shrink replay to 2 actual rows: stale rows [2:5] from previous larger step MUST be scrubbed to -1.
+    with w_multi.compact_for_replay(torch.tensor([1, 4]), num_actual_rows=2, num_padded_rows=2):
+        assert w_multi._token_lora_indices.data_ptr() == pinned_ptr
+        assert w_multi._token_lora_indices[:6].tolist() == [1, 0, -1, -1, -1, -1]
+
+    # Empty actual rows (e.g. empty PCP rank): sets no_lora=True inside replay and restores on exit.
+    with w_multi.compact_for_replay(torch.empty((0,), dtype=torch.long), num_actual_rows=0, num_padded_rows=4):
+        assert w_multi.no_lora is True
+        assert w_multi._token_lora_indices[:4].tolist() == [-1, -1, -1, -1]
+    assert w_multi.no_lora is False
+    assert w_multi._token_lora_indices[:6].tolist() == [0, 1, -1, 1, 0, -1]
+
+    # 3. Graph capture pinning: capturing pins shared replay buffer and oversized capture allocates locally.
+    w_cap = _make_wrapper(max_num_batched_tokens=4, max_loras=1, max_lora_rank=8, is_prefill=False)
+    w_cap._replay_token_lora_indices = torch.full((4,), -1, dtype=torch.long)
+    w_cap._replay_single_lora_mask = torch.zeros((4, 1), dtype=torch.bfloat16)
+    w_cap._replay_single_lora_mask_bool = torch.zeros((4, 1), dtype=torch.bool)
+    w_cap._token_lora_indices[:4].copy_(torch.tensor([0, -1, 0, -1], dtype=torch.long))
+    w_cap.indices_len[0] = 4
+    cap_ptr = w_cap._replay_token_lora_indices.data_ptr()
+    with patch.object(w_cap, "_is_capturing", return_value=True):
+        with w_cap.compact_for_replay(torch.tensor([0, 2]), num_actual_rows=2, num_padded_rows=4):
+            assert w_cap._token_lora_indices.data_ptr() == cap_ptr
+            assert id(w_cap._replay_token_lora_indices) in w_cap._graph_pinned_buffers
+        with w_cap.compact_for_replay(torch.tensor([0, 1, 2, 3]), num_actual_rows=4, num_padded_rows=6):
+            assert w_cap._token_lora_indices.data_ptr() != cap_ptr
+            assert w_cap._replay_token_lora_indices.data_ptr() == cap_ptr
+            assert w_cap._token_lora_indices[:6].tolist() == [0, -1, 0, -1, -1, -1]
