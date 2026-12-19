@@ -116,6 +116,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._graph_pinned_buffers: set[int] = set()
         self._single_lora_all_active_tokens: int = 0
         self._token_lora_indices_version: int = 0
+        # PunicaWrapperBase allocates _token_lora_indices via torch.empty; initialize
+        # to -1 so padded rows in captured decode graphs never expose stale/garbage slots.
+        self._token_lora_indices.fill_(-1)
+        self._token_lora_dirty_watermark: int = 0
         replay_cap = max(max_num_batched_tokens, 1)
         self._replay_token_lora_indices: torch.Tensor | None = torch.full(
             (replay_cap,),
@@ -126,6 +130,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._replay_dirty_watermark: int = 0
         self._replay_single_lora_mask: torch.Tensor | None = None
         self._replay_single_lora_mask_bool: torch.Tensor | None = None
+        self._seq_start_locs: torch.Tensor
+        self._seq_lengths: torch.Tensor
+        self._lora_indices_per_batch: torch.Tensor
+        self._replay_seq_start_locs: torch.Tensor | None = None
+        self._replay_seq_lengths: torch.Tensor | None = None
+        self._replay_lora_indices_per_batch: torch.Tensor | None = None
         self._single_lora_mask_bool: torch.Tensor | None = None
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
@@ -143,11 +153,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             )
 
             self.bgmv_fused_shrink_expand: Callable[..., torch.Tensor] | None = None
+            self.bgmv_fused_shrink_expand_2slice: Callable[..., torch.Tensor] | None = None
         else:
             from vllm_ascend.lora.lora_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
                 bgmv_fused_shrink_expand,
+                bgmv_fused_shrink_expand_2slice,
                 bgmv_shrink,
                 sgmv_expand,
                 sgmv_expand_slice,
@@ -155,6 +167,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             )
 
             self.bgmv_fused_shrink_expand = bgmv_fused_shrink_expand
+            self.bgmv_fused_shrink_expand_2slice = bgmv_fused_shrink_expand_2slice
         self.bgmv_expand = bgmv_expand
         self.bgmv_expand_slice = bgmv_expand_slice
         self.bgmv_shrink = bgmv_shrink
@@ -180,7 +193,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             lora_dtype = self.lora_config.lora_dtype
             if not isinstance(lora_dtype, torch.dtype):
                 raise ValueError(f"LoRA dtype must be resolved before creating the Punica wrapper, got {lora_dtype!r}")
-            self._single_lora_mask = torch.empty(
+            self._single_lora_mask = torch.zeros(
                 (max_num_batched_tokens, 1),
                 dtype=lora_dtype,
                 device=device,
@@ -419,6 +432,48 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         return replay_token_lora, replay_mask, replay_mask_bool, reused_shared
 
+    def _get_replay_prefill_buffers(self, needed_runs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return SGMV prefill metadata buffers able to hold up to ``needed_runs`` segments."""
+        needed = max(needed_runs, 1)
+        capturing = self._is_capturing()
+        pinned = getattr(self, "_graph_pinned_buffers", None)
+        if pinned is None:
+            pinned = set()
+            self._graph_pinned_buffers = pinned
+
+        start_buf = getattr(self, "_replay_seq_start_locs", None)
+        len_buf = getattr(self, "_replay_seq_lengths", None)
+        lora_buf = getattr(self, "_replay_lora_indices_per_batch", None)
+        if (
+            start_buf is not None
+            and len_buf is not None
+            and lora_buf is not None
+            and start_buf.shape[0] >= needed
+            and len_buf.shape[0] >= needed
+            and lora_buf.shape[0] >= needed
+        ):
+            if capturing:
+                pinned.add(id(start_buf))
+                pinned.add(id(len_buf))
+                pinned.add(id(lora_buf))
+            return start_buf, len_buf, lora_buf
+
+        dtype = self._seq_start_locs.dtype
+        device = self._seq_start_locs.device
+        cap = needed if capturing else max(needed, getattr(self, "_max_num_batched_tokens", needed), 1)
+        new_start = torch.empty((cap,), dtype=dtype, device=device)
+        new_len = torch.empty((cap,), dtype=self._seq_lengths.dtype, device=self._seq_lengths.device)
+        new_lora = torch.empty(
+            (cap,),
+            dtype=self._lora_indices_per_batch.dtype,
+            device=self._lora_indices_per_batch.device,
+        )
+        if not capturing and (start_buf is None or id(start_buf) not in pinned):
+            self._replay_seq_start_locs = new_start
+            self._replay_seq_lengths = new_len
+            self._replay_lora_indices_per_batch = new_lora
+        return new_start, new_len, new_lora
+
     def _activate_replay_prefill_metadata(
         self,
         replay_token_lora: torch.Tensor,
@@ -452,6 +507,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         total_rows: int,
         bound: int,
         all_slot0_src: bool,
+        rows_in_bounds: bool,
         orig_token_lora: torch.Tensor,
         orig_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -464,11 +520,21 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         clear_end = min(replay_token_lora.shape[0], max(total_rows, prev_watermark))
 
         if all_slot0_src and num_actual > 0 and not self._is_capturing():
-            replay_token_lora[:num_actual].fill_(0)
-            if replay_mask is not None:
-                replay_mask[:num_actual].fill_(1)
-            if replay_mask_bool is not None:
-                replay_mask_bool[:num_actual].fill_(True)
+            if rows_in_bounds:
+                replay_token_lora[:num_actual].fill_(0)
+                if replay_mask is not None:
+                    replay_mask[:num_actual].fill_(1)
+                if replay_mask_bool is not None:
+                    replay_mask_bool[:num_actual].fill_(True)
+            else:
+                idx = actual_rows.to(torch.long)
+                valid = (idx >= 0) & (idx < bound)
+                replay_token_lora[:num_actual].copy_(torch.where(valid, 0, -1))
+                if replay_mask is not None:
+                    valid_col = valid.unsqueeze(1)
+                    replay_mask[:num_actual].copy_(valid_col.to(replay_mask.dtype))
+                    if replay_mask_bool is not None:
+                        replay_mask_bool[:num_actual].copy_(valid_col)
         elif num_actual > 0 and bound > 0:
             idx = actual_rows.to(torch.long)
             valid = (idx >= 0) & (idx < bound)
@@ -482,14 +548,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 if replay_mask_bool is not None:
                     replay_mask_bool[:num_actual].copy_(valid_col & gathered_mask.bool())
 
-        if clear_end > num_actual:
-            replay_token_lora[num_actual:clear_end].fill_(-1)
+        clear_start = num_actual if (num_actual > 0 and bound > 0) else 0
+        if clear_end > clear_start:
+            replay_token_lora[clear_start:clear_end].fill_(-1)
             if replay_mask is not None:
-                replay_mask[num_actual:clear_end].zero_()
+                replay_mask[clear_start:clear_end].zero_()
             if replay_mask_bool is not None:
-                replay_mask_bool[num_actual:clear_end].fill_(False)
+                replay_mask_bool[clear_start:clear_end].fill_(False)
         if reused_shared:
-            self._replay_dirty_watermark = num_actual
+            self._replay_dirty_watermark = clear_start
         return replay_token_lora, replay_mask, replay_mask_bool
 
     @contextmanager
@@ -499,6 +566,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         *,
         num_actual_rows: int,
         num_padded_rows: int | None = None,
+        rows_in_bounds: bool = False,
     ):
         """Temporarily align fixed-address LoRA token mappings with a compacted replay sub-batch."""
         total_rows = int(num_padded_rows) if num_padded_rows is not None else int(rows.numel())
@@ -523,9 +591,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         orig_no_lora = self.no_lora
         orig_prefill_state = (
             (
-                self._seq_start_locs.clone(),
-                self._seq_lengths.clone(),
-                self._lora_indices_per_batch.clone(),
+                self._seq_start_locs,
+                self._seq_lengths,
+                self._lora_indices_per_batch,
                 self.batch_size,
                 self.max_length,
                 self.token_nums,
@@ -535,9 +603,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             else None
         )
 
-        bound = int(orig_len) if orig_len is not None and orig_len > 0 else int(orig_token_lora.shape[0])
+        bound = int(orig_len) if orig_len is not None else int(orig_token_lora.shape[0])
         all_slot0_src = orig_len is not None and orig_all_active >= orig_len > 0
-        all_active_kept = all_slot0_src and total_rows == num_actual > 0 and num_actual <= bound
+        all_active_kept = all_slot0_src and rows_in_bounds and total_rows == num_actual > 0 and num_actual <= bound
         if all_active_kept and not self._is_capturing():
             replay_token_lora = orig_token_lora
             replay_mask = orig_mask
@@ -549,6 +617,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 total_rows=total_rows,
                 bound=bound,
                 all_slot0_src=all_slot0_src,
+                rows_in_bounds=rows_in_bounds,
                 orig_token_lora=orig_token_lora,
                 orig_mask=orig_mask,
             )
@@ -564,6 +633,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             if num_actual == 0:
                 self.no_lora = True
             if orig_is_prefill:
+                # Rebind SGMV buffers sized for up to total_rows consecutive runs so
+                # sentinel/interleaved replay batches never overflow max_batches.
+                (
+                    self._seq_start_locs,
+                    self._seq_lengths,
+                    self._lora_indices_per_batch,
+                ) = self._get_replay_prefill_buffers(max(total_rows, 1))
                 self._activate_replay_prefill_metadata(replay_token_lora, total_rows, num_actual, all_active_kept)
             yield
         finally:
@@ -576,17 +652,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
             if orig_prefill_state is not None:
                 (
-                    seq_start,
-                    seq_len,
-                    lora_per_batch,
+                    self._seq_start_locs,
+                    self._seq_lengths,
+                    self._lora_indices_per_batch,
                     self.batch_size,
                     self.max_length,
                     self.token_nums,
                     self.no_lora,
                 ) = orig_prefill_state
-                self._seq_start_locs.copy_(seq_start)
-                self._seq_lengths.copy_(seq_len)
-                self._lora_indices_per_batch.copy_(lora_per_batch)
 
     def update_metadata(
         self,
@@ -605,9 +678,21 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
         self._single_lora_all_active_tokens = 0
         self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
+        indices_len = getattr(self, "indices_len", None)
+        token_count = int(indices_len[0] or 0) if indices_len else 0
+        prev_watermark = getattr(self, "_token_lora_dirty_watermark", 0)
+        mask_bool = getattr(self, "_single_lora_mask_bool_buf", None)
+        tok_buf = getattr(self, "_token_lora_indices", None)
+        if prev_watermark > token_count and tok_buf is not None:
+            scrub_end = min(prev_watermark, tok_buf.shape[0])
+            if scrub_end > token_count:
+                tok_buf[token_count:scrub_end].fill_(-1)
+                if self._single_lora_mask is not None:
+                    self._single_lora_mask[token_count:scrub_end].zero_()
+                if mask_bool is not None:
+                    mask_bool[token_count:scrub_end].fill_(False)
+        self._token_lora_dirty_watermark = token_count
         if self._single_lora_mask is not None:
-            token_count = self.indices_len[0]
-            assert token_count is not None
             slot0_id = lora_index_to_id[0] if lora_index_to_id else None
             index_mapping = getattr(mapping, "index_mapping", ())
             all_slot0 = (
@@ -617,7 +702,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 and len(index_mapping) == token_count
                 and all(lora_id == slot0_id for lora_id in index_mapping)
             )
-            mask_bool = getattr(self, "_single_lora_mask_bool_buf", None)
             if all_slot0:
                 self._single_lora_mask[:token_count].fill_(1)
                 if mask_bool is not None:
@@ -974,6 +1058,23 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             )
         return True
 
+    def _fused_bgmv_2slice_enabled(self, dtype: torch.dtype | None = None) -> bool:
+        """Return whether the 1-launch 2-slice UB-resident AscendC BGMV kernel is bound and eligible."""
+        if getattr(self, "_use_torch_ops", False):
+            return False
+        if dtype == torch.bfloat16 and not getattr(self, "_fused_bgmv_bf16_supported", True):
+            return False
+        fused_fn = getattr(self, "bgmv_fused_shrink_expand_2slice", None)
+        if fused_fn is None:
+            return False
+        if fused_fn is _ascend_lora_ops.bgmv_fused_shrink_expand_2slice:
+            return (
+                self.bgmv_shrink is _ascend_lora_ops.bgmv_shrink
+                and self.bgmv_expand_slice is _ascend_lora_ops.bgmv_expand_slice
+                and _ascend_lora_ops.has_bgmv_fused_shrink_expand_2slice()
+            )
+        return True
+
     def _try_lora_linear_fused_bgmv(
         self,
         y: torch.Tensor,
@@ -986,13 +1087,28 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         add_inputs: bool = True,
     ) -> bool:
         """Apply dense decode/small-M LoRA slices via 1-launch UB-resident fused BGMV."""
-        if not add_inputs or not self._fused_bgmv_enabled(x.dtype):
+        if not add_inputs:
             return False
         x2d = x.view(-1, x.shape[-1])
         y2d = y.view(-1, y.shape[-1])
         if x2d.size(0) == 0:
             return True
+        if x2d.size(0) > self._token_lora_indices.size(0):
+            return False
         indices = self._get_token_lora_indices(x2d)
+        if len(lora_a_stacked) == 2 and self._fused_bgmv_2slice_enabled(x.dtype):
+            a0, a1 = lora_a_stacked[0], lora_a_stacked[1]
+            b0, b1 = lora_b_stacked[0], lora_b_stacked[1]
+            s0, s1 = output_slices[0], output_slices[1]
+            if _ascend_lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
+                x2d, a0, a1, b0, b1, indices, indices, y2d, None, 0, s0, s1, add_inputs=True
+            ):
+                fused_2s = self.bgmv_fused_shrink_expand_2slice
+                assert fused_2s is not None
+                fused_2s(x2d, a0, a1, b0, b1, indices, indices, y2d, None, scale, 0, s0, s1, True)
+                return True
+        if not self._fused_bgmv_enabled(x.dtype):
+            return False
         cur_offset = 0
         for a, b, out_size in zip(lora_a_stacked, lora_b_stacked, output_slices, strict=True):
             if not _ascend_lora_ops.can_use_bgmv_fused_shrink_expand(
@@ -1217,6 +1333,46 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if need_expand_2x:
             expand_2x_idx = _interleave_expand_indices_2x(shared_idx if expand_2x_shared else per_expert_idx)
         return per_expert_idx, shared_idx, expand_2x_idx
+
+    def _try_fused_moe_2slice_w13_bgmv(
+        self,
+        y2d: torch.Tensor,
+        x2d: torch.Tensor,
+        lora_a_packed: torch.Tensor,
+        lora_b_packed: torch.Tensor,
+        shrink_idx: torch.Tensor,
+        expand_idx: torch.Tensor,
+        topk_weights: torch.Tensor | None,
+        mul_routed_weight: bool,
+    ) -> bool:
+        """Fuse 2-slice MoE w13 into 1-launch UB-resident AscendC BGMV without expand_2x indices."""
+        if not self._fused_bgmv_2slice_enabled(y2d.dtype):
+            return False
+        routed_w: torch.Tensor | None = None
+        if mul_routed_weight and topk_weights is not None:
+            rw = topk_weights.reshape(-1)
+            if rw.dtype != torch.float32 or not rw.is_contiguous():
+                return False
+            routed_w = rw
+        rank = lora_a_packed.shape[-2]
+        out_size = lora_b_packed.shape[-2]
+        a_p = lora_a_packed.view(-1, 2, rank, lora_a_packed.shape[-1])
+        b_p = lora_b_packed.view(-1, 2, out_size, lora_b_packed.shape[-1])
+        a0, a1 = a_p[:, 0], a_p[:, 1]
+        b0, b1 = b_p[:, 0], b_p[:, 1]
+        x_in = (
+            x2d
+            if not lora_a_packed.is_floating_point() or x2d.dtype == lora_a_packed.dtype
+            else x2d.to(lora_a_packed.dtype)
+        )
+        if not _ascend_lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
+            x_in, a0, a1, b0, b1, shrink_idx, expand_idx, y2d, routed_w, 0, out_size, out_size, add_inputs=True
+        ):
+            return False
+        fused_2s = self.bgmv_fused_shrink_expand_2slice
+        assert fused_2s is not None
+        fused_2s(x_in, a0, a1, b0, b1, shrink_idx, expand_idx, y2d, routed_w, 1.0, 0, out_size, out_size, True)
+        return True
 
     def _apply_fused_moe_2slice_w13(
         self,
@@ -1472,6 +1628,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             and rank <= _MAX_FUSED_MOE_SLICE_RANK
             and y2d.dtype == lora_b_packed.dtype
         )
+        try_single_launch_w13 = (
+            use_fused_2slice
+            and self._fused_bgmv_2slice_enabled(y2d.dtype)
+            and rank in _ascend_lora_ops._BGMV_FUSED_SUPPORTED_RANKS
+            and (x2d.shape[1] & 15) == 0
+            and (out_size_0 & 15) == 0
+            and y2d.dtype in (torch.bfloat16, torch.float16)
+            and (
+                not mul_routed_weight
+                or topk_weights is None
+                or (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+            )
+        )
         per_expert_idx, shared_idx, expand_2x_idx = self._resolve_moe_lora_indices(
             num_rows,
             token_lora_mapping,
@@ -1479,16 +1648,25 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             adapter_enabled,
             num_experts,
             has_shared_factor=has_shared_factor,
-            use_fused_2slice=use_fused_2slice,
+            use_fused_2slice=use_fused_2slice and not try_single_launch_w13,
             expand_2x_shared=use_fused_2slice and lora_b_stacked[0].shape[1] == 1,
             precomputed_indices=precomputed_indices,
         )
         if use_fused_2slice:
-            assert lora_a_packed is not None and lora_b_packed is not None and expand_2x_idx is not None
+            assert lora_a_packed is not None and lora_b_packed is not None
             shrink_idx = shared_idx if lora_a_stacked[0].shape[1] == 1 else per_expert_idx
-            self._apply_fused_moe_2slice_w13(
-                y2d, x2d, lora_a_packed, lora_b_packed, shrink_idx, expand_2x_idx, topk_weights, mul_routed_weight
-            )
+            expand_idx = shared_idx if lora_b_stacked[0].shape[1] == 1 else per_expert_idx
+            if not (
+                try_single_launch_w13
+                and self._try_fused_moe_2slice_w13_bgmv(
+                    y2d, x2d, lora_a_packed, lora_b_packed, shrink_idx, expand_idx, topk_weights, mul_routed_weight
+                )
+            ):
+                if expand_2x_idx is None:
+                    expand_2x_idx = _interleave_expand_indices_2x(expand_idx)
+                self._apply_fused_moe_2slice_w13(
+                    y2d, x2d, lora_a_packed, lora_b_packed, shrink_idx, expand_2x_idx, topk_weights, mul_routed_weight
+                )
         else:
             self._apply_unfused_moe_slices(
                 y2d,

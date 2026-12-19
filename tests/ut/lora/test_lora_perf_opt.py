@@ -1210,3 +1210,168 @@ def test_stage_d_bounded_replay_zero_copy_fixed_address_and_dirty_tail() -> None
             assert w_cap._token_lora_indices.data_ptr() != cap_ptr
             assert w_cap._replay_token_lora_indices.data_ptr() == cap_ptr
             assert w_cap._token_lora_indices[:6].tolist() == [0, -1, 0, -1, -1, -1]
+
+
+def _ascendc_bgmv_fused_2slice_sim(
+    inputs: torch.Tensor,
+    lora_a0: torch.Tensor,
+    lora_a1: torch.Tensor,
+    lora_b0: torch.Tensor,
+    lora_b1: torch.Tensor,
+    indices_a: torch.Tensor,
+    indices_b: torch.Tensor,
+    output_tensor: torch.Tensor,
+    routed_weights: torch.Tensor | None = None,
+    scaling: float = 1.0,
+    slice_offset: int = 0,
+    slice_size0: int | None = None,
+    slice_size1: int | None = None,
+    add_inputs: bool = True,
+) -> torch.Tensor:
+    """Exact CPU simulator of bgmv_fused_shrink_expand_2slice (strided 3D/4D views, -1 skip, fp32 acc)."""
+    s0 = lora_b0.size(-2) if slice_size0 is None else slice_size0
+    s1 = lora_b1.size(-2) if slice_size1 is None else slice_size1
+    for row in range(inputs.size(0)):
+        ia = int(indices_a[row].item())
+        ib = int(indices_b[row].item())
+        if ia < 0 or ib < 0:
+            continue
+        eff_scale = scaling * (float(routed_weights[row].item()) if routed_weights is not None else 1.0)
+        wa0 = lora_a0[ia, 0] if lora_a0.ndim == 4 else lora_a0[ia]
+        wa1 = lora_a1[ia, 0] if lora_a1.ndim == 4 else lora_a1[ia]
+        wb0 = (lora_b0[ib, 0] if lora_b0.ndim == 4 else lora_b0[ib])[:s0]
+        wb1 = (lora_b1[ib, 0] if lora_b1.ndim == 4 else lora_b1[ib])[:s1]
+        d0 = ((inputs[row].float() @ wa0.float().T) * eff_scale) @ wb0.float().T
+        d1 = ((inputs[row].float() @ wa1.float().T) * eff_scale) @ wb1.float().T
+        if add_inputs:
+            output_tensor[row, slice_offset : slice_offset + s0] = (
+                output_tensor[row, slice_offset : slice_offset + s0].float() + d0
+            ).to(output_tensor.dtype)
+            output_tensor[row, slice_offset + s0 : slice_offset + s0 + s1] = (
+                output_tensor[row, slice_offset + s0 : slice_offset + s0 + s1].float() + d1
+            ).to(output_tensor.dtype)
+        else:
+            output_tensor[row, slice_offset : slice_offset + s0] = d0.to(output_tensor.dtype)
+            output_tensor[row, slice_offset + s0 : slice_offset + s0 + s1] = d1.to(output_tensor.dtype)
+    return output_tensor
+
+
+def test_stage_d_fused_2slice_moe_w13_and_dense_dispatch_and_parity() -> None:
+    """Verify Stage D Commit 2: 1-launch 2-slice fused BGMV for MoE w13 + dense gate_up_proj + Attention priority."""
+    torch.manual_seed(2026)
+    num_rows, hidden, inter, rank, experts = 12, 64, 32, 8, 4
+    w = _make_wrapper(max_num_batched_tokens=64, max_loras=1, max_lora_rank=rank)
+    calls_2slice = 0
+    calls_1slice = 0
+    calls_unfused_shrink = 0
+
+    def _rec_2slice(*args, **kwargs):
+        nonlocal calls_2slice
+        calls_2slice += 1
+        return _ascendc_bgmv_fused_2slice_sim(*args, **kwargs)
+
+    def _rec_1slice(x, wa, wb, ia, ib, y, rw, scale, off, size, add_in):
+        nonlocal calls_1slice
+        calls_1slice += 1
+        for r in range(x.size(0)):
+            a_i, b_i = int(ia[r].item()), int(ib[r].item())
+            if a_i < 0 or b_i < 0:
+                continue
+            w_a = wa[a_i, 0] if wa.ndim == 4 else wa[a_i]
+            w_b = (wb[b_i, 0] if wb.ndim == 4 else wb[b_i])[:size]
+            d = ((x[r].float() @ w_a.float().T) * scale) @ w_b.float().T
+            y[r, off : off + size] = (y[r, off : off + size].float() + d).to(y.dtype)
+        return y
+
+    def _rec_shrink(*args, **kwargs):
+        nonlocal calls_unfused_shrink
+        calls_unfused_shrink += 1
+        return _ascendc_bgmv_shrink_sim(*args, **kwargs)
+
+    w.bgmv_fused_shrink_expand_2slice = _rec_2slice
+    w.bgmv_fused_shrink_expand = _rec_1slice
+    w.bgmv_shrink = _rec_shrink
+    w.bgmv_expand_slice = _ascendc_bgmv_expand_slice_sim
+
+    # 1. MoE w13 2-slice: 1 fused launch, 0 unfused shrink/expand, 0 expand_2x_idx built, exact parity vs golden.
+    x_moe = torch.randn(num_rows, hidden, dtype=torch.bfloat16)
+    y_fused = torch.randn(num_rows, 2 * inter, dtype=torch.bfloat16)
+    y_ref = y_fused.clone()
+    w13_a_p = torch.randn(1, experts, 2, rank, hidden, dtype=torch.bfloat16)
+    w13_b_p = torch.randn(1, experts, 2, inter, rank, dtype=torch.bfloat16)
+    w13_a_s = (w13_a_p[:, :, 0], w13_a_p[:, :, 1])
+    w13_b_s = (w13_b_p[:, :, 0], w13_b_p[:, :, 1])
+    expert_ids = torch.tensor([0, 1, 2, 3, 1, 0, 2, 3, -1, 0, 1, 2], dtype=torch.long)
+    tok_map = torch.tensor([0, 0, -1, 0, 0, 0, 0, -1, 0, 0, 0, 0], dtype=torch.long)
+    enabled = torch.tensor([1], dtype=torch.int32)
+    rw = torch.rand(num_rows, dtype=torch.float32)
+
+    built = w.add_lora_fused_moe(
+        y_fused,
+        x_moe,
+        w13_a_s,
+        w13_b_s,
+        topk_weights=rw,
+        expert_ids=expert_ids,
+        adapter_enabled=enabled,
+        mul_routed_weight=True,
+        token_lora_mapping=tok_map,
+        lora_a_packed=w13_a_p,
+        lora_b_packed=w13_b_p,
+    )
+    assert calls_2slice == 1
+    assert calls_unfused_shrink == 0
+    assert built is not None and built[2] is None  # expand_2x_idx skipped!
+
+    # Compare against reference unfused 2-slice path.
+    w.bgmv_fused_shrink_expand_2slice = None
+    w.add_lora_fused_moe(
+        y_ref,
+        x_moe,
+        w13_a_s,
+        w13_b_s,
+        topk_weights=rw,
+        expert_ids=expert_ids,
+        adapter_enabled=enabled,
+        mul_routed_weight=True,
+        token_lora_mapping=tok_map,
+        lora_a_packed=w13_a_p,
+        lora_b_packed=w13_b_p,
+    )
+    assert calls_unfused_shrink == 1
+    torch.testing.assert_close(y_fused.float(), y_ref.float(), atol=2e-2, rtol=2e-2)
+
+    # 2. Dense 2-slice (shared_experts.gate_up_proj): 1 fused 2-slice launch, exact parity with matmul.
+    w.bgmv_fused_shrink_expand_2slice = _rec_2slice
+    w._token_lora_indices[:6].copy_(torch.tensor([0, -1, 0, 0, -1, 0], dtype=torch.long))
+    x_d = torch.randn(6, hidden, dtype=torch.bfloat16)
+    y_d = torch.randn(6, 2 * inter, dtype=torch.bfloat16)
+    y_d_ref = y_d.clone()
+    da0 = torch.randn(1, 1, rank, hidden, dtype=torch.bfloat16)
+    da1 = torch.randn(1, 1, rank, hidden, dtype=torch.bfloat16)
+    db0 = torch.randn(1, 1, inter, rank, dtype=torch.bfloat16)
+    db1 = torch.randn(1, 1, inter, rank, dtype=torch.bfloat16)
+    ok = w._try_lora_linear_fused_bgmv(y_d, x_d, (da0, da1), (db0, db1), 0.5, (inter, inter), add_inputs=True)
+    assert ok is True and calls_2slice == 2
+    for r in range(6):
+        if int(w._token_lora_indices[r].item()) >= 0:
+            d0 = ((x_d[r].float() @ da0[0, 0].float().T) * 0.5) @ db0[0, 0].float().T
+            d1 = ((x_d[r].float() @ da1[0, 0].float().T) * 0.5) @ db1[0, 0].float().T
+            y_d_ref[r, :inter] = (y_d_ref[r, :inter].float() + d0).to(torch.bfloat16)
+            y_d_ref[r, inter:] = (y_d_ref[r, inter:].float() + d1).to(torch.bfloat16)
+    torch.testing.assert_close(y_d.float(), y_d_ref.float(), atol=2e-2, rtol=2e-2)
+
+    # 3. 2-slice validator rejects misaligned slice_size1 and bad inner stride.
+    idx = torch.zeros(6, dtype=torch.long)
+    assert (
+        lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
+            x_d, da0, da1, db0, db1, idx, idx, y_d, None, 0, inter, 24, True
+        )
+        is False
+    )
+    assert (
+        lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
+            x_d, da0.transpose(-1, -2), da1, db0, db1, idx, idx, y_d, None, 0, inter, inter, True
+        )
+        is False
+    )
