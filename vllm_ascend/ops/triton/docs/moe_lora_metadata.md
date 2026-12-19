@@ -23,15 +23,16 @@
 | `topk_ids` / `expert_ids` | Input | Routed expert IDs `[num_rows]` | int32 / int64 |
 | `token_lora_indices` / `token_lora_mapping` | Input | Per-token or per-row LoRA slot IDs (`-1` inactive) | int32 / int64 |
 | `adapter_enabled` | Input | Per-slot adapter enable flags `[num_slots]` | int32 / int64 / bool |
+| `group_list` | Input (optional) | Per-expert token counts (`group_list_type=1`) or prefix sums (`group_list_type=0`); enables disjoint in-kernel tail `-1` clearing so callers skip `meta_buf.fill_(-1)` | int32 / int64 |
 | `expert_out`, `lora_out`, `per_expert_out`, `shared_out`, `expand_2x_out` | Output (in-place) | Preallocated fixed-address int64 workspace slices | int64 |
 | `top_k`, `ep_offset`, `num_experts`, `num_slots` | Runtime scalars (`do_not_specialize`) | Dynamic routing parameters (0 runtime recompilations) | int |
-| `WRITE_SHARED`, `WRITE_EXPAND_2X`, `EXPAND_2X_SHARED`, `BLOCK_SIZE` | Compile-time attributes | Output switches and tile size (`BLOCK_SIZE = 256`) | bool / int |
+| `WRITE_SHARED`, `WRITE_EXPAND_2X`, `EXPAND_2X_SHARED`, `USE_TAIL_CLEAR`, `BLOCK_SIZE` | Compile-time attributes | Output switches and tile size (`BLOCK_SIZE = 64`) | bool / int |
 
 ## Constraints
 
-- Callers of `build_allgather_moe_lora_indices` must pre-fill output slices with `-1` so off-rank EP tail rows (which receive no scatter) remain `-1`.
+- When `group_list` is omitted, callers of `build_allgather_moe_lora_indices` must pre-fill output slices with `-1` so off-rank EP tail rows remain `-1`; when `group_list` (`<= 512` local experts) is supplied, the kernel clears the disjoint tail `[active_rows, num_rows)` directly in the same launch.
 - Index inputs must be `int32` or `int64` on the same NPU device.
-- `BLOCK_SIZE = 256` keeps UB usage at ~16 KiB (`<< 192 KiB`).
+- `BLOCK_SIZE = 64` keeps UB usage compact (`<< 192 KiB`) while exposing high AI Vector core parallelism for small-M decode.
 
 ## Test Cases
 

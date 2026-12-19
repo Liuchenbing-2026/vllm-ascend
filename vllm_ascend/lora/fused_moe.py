@@ -47,7 +47,11 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.lora.lora_ops import compute_moe_lora_workspace_rows, estimate_moe_lora_workspace_bytes
+from vllm_ascend.lora.lora_ops import (
+    _BGMV_FUSED_SUPPORTED_RANKS,
+    compute_moe_lora_workspace_rows,
+    estimate_moe_lora_workspace_bytes,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -392,6 +396,8 @@ def _try_fused_allgather_moe_lora_indices(
     ep_offset: int,
     *,
     need_raw_routing: bool = False,
+    group_list: torch.Tensor | None = None,
+    group_list_type: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fuse AllGather scatter + MoE combined/shared/2x-expand indices into 1 Triton launch on NPU."""
     if not (HAS_TRITON and flat_expanded.device.type == "npu"):
@@ -411,7 +417,8 @@ def _try_fused_allgather_moe_lora_indices(
     ):
         return None
 
-    import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
+    if not hasattr(torch.ops.vllm, "build_allgather_moe_lora_indices"):
+        import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
 
     num_rows = flat_expanded.numel()
     w2_a = getattr(lora_context, "w2_lora_a_stacked", ()) or ()
@@ -426,16 +433,36 @@ def _try_fused_allgather_moe_lora_indices(
     # directly and never read raw expert_out/lora_out, saving 2xN fill+scatter GM traffic.
     write_expert_lora = need_raw_routing or w13_experts != num_experts or w2_experts != num_experts
     write_shared = num_experts > 1 and any(w.shape[1] == 1 for w in all_weights)
-    write_expand_2x = (
+    has_w13_packed = (
         len(w13_a) == 2
         and getattr(lora_context, "w13_lora_a_packed", None) is not None
         and getattr(lora_context, "w13_lora_b_packed", None) is not None
     )
+    # Single-launch 2-slice fused BGMV consumes per_expert_out directly without 2x interleaved indices.
+    w13_uses_fused_2slice = (
+        has_w13_packed
+        and hasattr(punica_wrapper, "_fused_bgmv_2slice_enabled")
+        and punica_wrapper._fused_bgmv_2slice_enabled(w13_b[0].dtype)
+        and w13_a[0].shape[-2] in _BGMV_FUSED_SUPPORTED_RANKS
+        and (w13_a[0].shape[-1] & 15) == 0
+        and (w13_b[0].shape[-2] & 15) == 0
+        and w13_b[0].dtype in (torch.bfloat16, torch.float16)
+    )
+    write_expand_2x = has_w13_packed and not w13_uses_fused_2slice
     expand_2x_shared = write_expand_2x and w13_b[0].shape[1] == 1
 
     slots_needed = (2 if write_expert_lora else 0) + 1 + int(write_shared) + (2 if write_expand_2x else 0)
     meta_buf = punica_wrapper._get_moe_lora_meta_buffer(num_rows * slots_needed, flat_expanded.device)
-    meta_buf.fill_(-1)
+    can_tail_clear = (
+        isinstance(group_list, torch.Tensor)
+        and group_list.ndim == 1
+        and group_list.device == flat_expanded.device
+        and group_list.dtype in (torch.int32, torch.int64)
+        and group_list_type in (0, 1)
+        and 0 < group_list.numel() == num_experts <= 512
+    )
+    if not can_tail_clear:
+        meta_buf.fill_(-1)
     cursor = 0
     if write_expert_lora:
         expert_out = meta_buf[cursor : cursor + num_rows]
@@ -491,6 +518,8 @@ def _try_fused_allgather_moe_lora_indices(
         expand_2x_shared,
         write_expert_lora,
         all_slot0_active,
+        group_list if can_tail_clear else None,
+        group_list_type,
     )
     lora_context.precomputed_moe_lora_indices = (per_expert_out, shared_out, expand_2x_out, num_experts)
     return expert_out, lora_out
@@ -502,6 +531,8 @@ def _recover_moe_lora_routing_allgather(
     topk_ids,
     *,
     need_raw_routing: bool = False,
+    group_list: torch.Tensor | None = None,
+    group_list_type: int = 1,
 ):
     """Recover per-permuted-row (expert_id, lora_slot) for AllGather dispatched rows.
 
@@ -537,6 +568,8 @@ def _recover_moe_lora_routing_allgather(
         token_lora_indices,
         ep_offset,
         need_raw_routing=need_raw_routing,
+        group_list=group_list,
+        group_list_type=group_list_type,
     )
     if fused is not None:
         return fused

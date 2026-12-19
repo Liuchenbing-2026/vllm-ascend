@@ -781,8 +781,9 @@ def test_optd_compact_allgather_metadata_and_capture_guard() -> None:
                 ctx, flat_exp, topk_flat, tok_lora, ep_offset=0, need_raw_routing=False
             )
         assert meta_sizes[-1] == num_rows
-        assert op_calls[-1][-2] is False  # write_expert_lora
-        assert op_calls[-1][-1] is True  # all_slot0_active
+        assert op_calls[-1][15] is False  # write_expert_lora
+        assert op_calls[-1][16] is True  # all_slot0_active
+        assert op_calls[-1][17] is None  # group_list
 
         # 2) Capture + need_raw_routing=False -> MUST disable all_slot0_active for replay safety!
         with patch.object(wrapper, "_is_capturing", return_value=True):
@@ -790,8 +791,8 @@ def test_optd_compact_allgather_metadata_and_capture_guard() -> None:
                 ctx, flat_exp, topk_flat, tok_lora, ep_offset=0, need_raw_routing=False
             )
         assert meta_sizes[-1] == num_rows
-        assert op_calls[-1][-2] is False
-        assert op_calls[-1][-1] is False
+        assert op_calls[-1][15] is False
+        assert op_calls[-1][16] is False
 
         # 3) Legacy need_raw_routing=True -> preserves 3xN slots and write_expert_lora=True.
         with patch.object(wrapper, "_is_capturing", return_value=False):
@@ -799,7 +800,7 @@ def test_optd_compact_allgather_metadata_and_capture_guard() -> None:
                 ctx, flat_exp, topk_flat, tok_lora, ep_offset=0, need_raw_routing=True
             )
         assert meta_sizes[-1] == 3 * num_rows
-        assert op_calls[-1][-2] is True
+        assert op_calls[-1][15] is True
 
 
 def test_optd_ep_sp_lora_indices_step_cache_and_invalidation() -> None:
@@ -1156,7 +1157,70 @@ def test_stage_d_bounded_replay_zero_copy_fixed_address_and_dirty_tail() -> None
     orig_tok_ptr = w._token_lora_indices.data_ptr()
     orig_mask_ptr = w._single_lora_mask.data_ptr()
 
-    with _OpCounterMode() as ops, w.compact_for_replay(torch.tensor([4, 5, 6, 7]), num_actual_rows=4):
+    # 1a. Single-LoRA all-active with default rows_in_bounds=False MUST still mask OOB/negative rows to -1
+    #     (both unpadded and padded) while avoiding index_select gathers on orig_token_lora/orig_mask.
+    with _OpCounterMode() as ops_oob, w.compact_for_replay(torch.tensor([4, -1, 8, 7]), num_actual_rows=4):
+        assert w._token_lora_indices[:4].tolist() == [0, -1, -1, 0]
+        assert w._single_lora_mask is not None
+        assert w._single_lora_mask[:4].view(-1).tolist() == [1.0, 0.0, 0.0, 1.0]
+        assert w._single_lora_mask_bool is not None
+        assert w._single_lora_mask_bool[:4].view(-1).tolist() == [True, False, False, True]
+        assert w._single_lora_all_active_tokens == 0
+    assert ops_oob.counts["index_select"] == 0
+
+    with w.compact_for_replay(torch.tensor([1, 8]), num_actual_rows=2, num_padded_rows=3):
+        assert w._token_lora_indices[:3].tolist() == [0, -1, -1]
+        assert w._single_lora_mask[:3].view(-1).tolist() == [1.0, 0.0, 0.0]
+        assert w._single_lora_mask_bool[:3].view(-1).tolist() == [True, False, False]
+
+    # 1a-empty. Empty logical source (orig_len=0) MUST NOT borrow physical buffer capacity.
+    w.indices_len[0] = 0
+    w._single_lora_all_active_tokens = 0
+    with w.compact_for_replay(torch.tensor([0, 1]), num_actual_rows=2, num_padded_rows=3):
+        assert w._token_lora_indices[:3].tolist() == [-1, -1, -1]
+        assert w._single_lora_mask[:3].view(-1).tolist() == [0.0, 0.0, 0.0]
+        assert w._single_lora_mask_bool[:3].view(-1).tolist() == [False, False, False]
+    w.indices_len[0] = 8
+    w._single_lora_all_active_tokens = 8
+
+    # 1a-short. Short-batch update_metadata after long-batch MUST scrub stale tail to -1 / 0 / False.
+    w_wm = _make_wrapper(max_num_batched_tokens=8, max_loras=1, max_lora_rank=8, is_prefill=False)
+    w_wm._token_lora_indices.fill_(-1)
+    w_wm._token_lora_dirty_watermark = 0
+    w_wm._single_lora_mask = torch.zeros((8, 1), dtype=torch.bfloat16)
+    w_wm._single_lora_mask_bool_buf = torch.zeros((8, 1), dtype=torch.bool)
+    w_wm._single_lora_mask_bool = w_wm._single_lora_mask_bool_buf
+
+    def _fake_super_update(mapping, lora_index_to_id, max_loras, vocab_size, **kwargs):
+        n = len(mapping.index_mapping)
+        w_wm._token_lora_indices[:n].fill_(0)
+        w_wm.indices_len[0] = n
+
+    from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+
+    with patch.object(PunicaWrapperBase, "update_metadata", side_effect=_fake_super_update):
+        w_wm.update_metadata(SimpleNamespace(index_mapping=(1, 1, 1, 1, 1, 1)), [1], 1, 32)
+        assert w_wm._token_lora_indices[:8].tolist() == [0, 0, 0, 0, 0, 0, -1, -1]
+        assert w_wm._single_lora_mask[:8].view(-1).tolist() == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+        w_wm.update_metadata(SimpleNamespace(index_mapping=(1, 1)), [1], 1, 32)
+        assert w_wm._token_lora_indices[:8].tolist() == [0, 0, -1, -1, -1, -1, -1, -1]
+        assert w_wm._single_lora_mask[:8].view(-1).tolist() == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert w_wm._single_lora_mask_bool_buf[:8].view(-1).tolist() == [
+            True,
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+        ]
+
+    # 1b. Single-LoRA all-active with explicit rows_in_bounds=True: 0 index_select/copy_/clone, identical ptrs.
+    with (
+        _OpCounterMode() as ops,
+        w.compact_for_replay(torch.tensor([4, 5, 6, 7]), num_actual_rows=4, rows_in_bounds=True),
+    ):
         assert w._token_lora_indices.data_ptr() == orig_tok_ptr
         assert w._single_lora_mask.data_ptr() == orig_mask_ptr
         assert w.indices_len[0] == 4
@@ -1174,8 +1238,9 @@ def test_stage_d_bounded_replay_zero_copy_fixed_address_and_dirty_tail() -> None
     w_multi.indices_len[0] = 6
     pinned_ptr = w_multi._replay_token_lora_indices.data_ptr()
 
-    with _OpCounterMode() as ops_dec, w_multi.compact_for_replay(
-        torch.tensor([0, 1, 3, -5, 99]), num_actual_rows=5, num_padded_rows=6
+    with (
+        _OpCounterMode() as ops_dec,
+        w_multi.compact_for_replay(torch.tensor([0, 1, 3, -5, 99]), num_actual_rows=5, num_padded_rows=6),
     ):
         assert w_multi._token_lora_indices.data_ptr() == pinned_ptr
         assert w_multi._token_lora_indices[:6].tolist() == [0, 1, 1, -1, -1, -1]
@@ -1361,7 +1426,7 @@ def test_stage_d_fused_2slice_moe_w13_and_dense_dispatch_and_parity() -> None:
             y_d_ref[r, inter:] = (y_d_ref[r, inter:].float() + d1).to(torch.bfloat16)
     torch.testing.assert_close(y_d.float(), y_d_ref.float(), atol=2e-2, rtol=2e-2)
 
-    # 3. 2-slice validator rejects misaligned slice_size1 and bad inner stride.
+    # 3. 2-slice validator rejects misaligned slice_size1, bad inner stride, and mismatched/zero slot capacities.
     idx = torch.zeros(6, dtype=torch.long)
     assert (
         lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
@@ -1375,3 +1440,347 @@ def test_stage_d_fused_2slice_moe_w13_and_dense_dispatch_and_parity() -> None:
         )
         is False
     )
+    da1_extra = torch.randn(2, 1, rank, hidden, dtype=torch.bfloat16)
+    db1_extra = torch.randn(2, 1, inter, rank, dtype=torch.bfloat16)
+    da0_empty = torch.empty(0, 1, rank, hidden, dtype=torch.bfloat16)
+    assert (
+        lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
+            x_d, da0, da1_extra, db0, db1, idx, idx, y_d, None, 0, inter, inter, True
+        )
+        is False
+    )
+    assert (
+        lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
+            x_d, da0, da1, db0, db1_extra, idx, idx, y_d, None, 0, inter, inter, True
+        )
+        is False
+    )
+    assert (
+        lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
+            x_d, da0_empty, da0_empty, db0, db1, idx, idx, y_d, None, 0, inter, inter, True
+        )
+        is False
+    )
+
+    # 4. 2-slice dense capture crossover: M=12 hits AscendC 2-slice; M=24 capture defers to Triton, eager uses AscendC.
+    class _FakeNPUDev:
+        type = "npu"
+
+    class _NPUTensorProxy(torch.Tensor):
+        @property
+        def device(self):  # type: ignore[override]
+            return _FakeNPUDev()
+
+    w._single_lora_slot = True
+    w._single_lora_mask = torch.ones((64, 1), dtype=torch.bfloat16)
+    fused_calls: list[int] = []
+    triton_calls: list[int] = []
+
+    def _rec_fused(_y, x_in, *_a, **_kw) -> bool:
+        fused_calls.append(x_in.shape[0])
+        return True
+
+    def _rec_triton(_w, _y, x_in, *_a, **_kw) -> bool:
+        triton_calls.append(x_in.shape[0])
+        return True
+
+    x12 = torch.zeros(12, hidden, dtype=torch.bfloat16).as_subclass(_NPUTensorProxy)
+    y12 = torch.zeros(12, 2 * inter, dtype=torch.bfloat16).as_subclass(_NPUTensorProxy)
+    x24 = torch.zeros(24, hidden, dtype=torch.bfloat16).as_subclass(_NPUTensorProxy)
+    y24 = torch.zeros(24, 2 * inter, dtype=torch.bfloat16).as_subclass(_NPUTensorProxy)
+    pa = torch.zeros(1, 1, 2 * rank, hidden, dtype=torch.bfloat16)
+    pb = torch.zeros(1, 1, 2 * rank, 2 * inter, dtype=torch.bfloat16)
+    wid = next(lora_ops._LORA_WRAPPER_IDS)
+    lora_ops._LORA_WRAPPERS[wid] = w
+    with (
+        patch.object(w, "_try_lora_linear_fused_bgmv", side_effect=_rec_fused),
+        patch.object(lora_ops, "_try_lora_linear_triton", side_effect=_rec_triton),
+    ):
+        with patch.object(lora_ops, "_lora_is_capturing", return_value=True):
+            lora_ops.lora_linear(wid, y12, x12, [da0, da1], [db0, db1], 1.0, [inter, inter], pa, pb, True)
+            lora_ops.lora_linear(wid, y24, x24, [da0, da1], [db0, db1], 1.0, [inter, inter], pa, pb, True)
+        with patch.object(lora_ops, "_lora_is_capturing", return_value=False):
+            lora_ops.lora_linear(wid, y24, x24, [da0, da1], [db0, db1], 1.0, [inter, inter], pa, pb, True)
+    assert fused_calls == [12, 24]
+    assert triton_calls == [24]
+
+
+def test_stage_d_moe_metadata_drops_expand_2x_and_skips_fill_with_group_list() -> None:
+    """Verify Stage D Commit 3: 3xN -> 1xN meta buffer shrink + 0 fill_(-1) when group_list tail-clear is active."""
+    num_rows, hidden, inter, rank, experts = 24, 64, 32, 8, 4
+    w = _make_wrapper(max_num_batched_tokens=64, max_loras=1, max_lora_rank=rank)
+    w13_a_p = torch.randn(1, experts, 2, rank, hidden, dtype=torch.bfloat16)
+    w13_b_p = torch.randn(1, experts, 2, inter, rank, dtype=torch.bfloat16)
+    w2_a = (torch.randn(1, experts, rank, inter, dtype=torch.bfloat16),)
+    w2_b = (torch.randn(1, experts, hidden, rank, dtype=torch.bfloat16),)
+    ctx = SimpleNamespace(
+        punica_wrapper=w,
+        adapter_enabled=torch.tensor([1], dtype=torch.int32),
+        w13_lora_a_stacked=(w13_a_p[:, :, 0], w13_a_p[:, :, 1]),
+        w13_lora_b_stacked=(w13_b_p[:, :, 0], w13_b_p[:, :, 1]),
+        w13_lora_a_packed=w13_a_p,
+        w13_lora_b_packed=w13_b_p,
+        w2_lora_a_stacked=w2_a,
+        w2_lora_b_stacked=w2_b,
+        top_k=6,
+        replicated_batch=True,
+    )
+
+    class _FakeNPUDevice:
+        type = "npu"
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _FakeNPUDevice)
+
+    fake_dev = _FakeNPUDevice()
+    real_expanded = torch.arange(num_rows, dtype=torch.int64)
+    real_topk = torch.zeros(num_rows, dtype=torch.int64)
+    real_tok = torch.zeros(4, dtype=torch.int64)
+    real_gl = torch.tensor([6, 6, 6, 6], dtype=torch.int64)
+    real_meta = torch.full((num_rows * 6,), 77, dtype=torch.int64)
+
+    fill_calls: list[int] = []
+    meta_sizes: list[int] = []
+    op_calls: list[tuple] = []
+
+    class _DevProxy(torch.Tensor):
+        @property
+        def device(self):  # type: ignore[override]
+            return fake_dev
+
+        def fill_(self, val):  # type: ignore[override]
+            fill_calls.append(int(val))
+            return super().fill_(val)
+
+    def _fake_build_op(*args):
+        op_calls.append(args)
+
+    def _run_case(gl: torch.Tensor | None, gl_type: int, enable_2slice: bool):
+        fill_calls.clear()
+        meta_sizes.clear()
+        op_calls.clear()
+        w.bgmv_fused_shrink_expand_2slice = _ascendc_bgmv_fused_2slice_sim if enable_2slice else None
+        exp_p = real_expanded.as_subclass(_DevProxy)
+        gl_p = gl.as_subclass(_DevProxy) if gl is not None else None
+
+        def _get_meta_buf(total_elems: int, device: object) -> torch.Tensor:
+            meta_sizes.append(total_elems)
+            return real_meta[:total_elems].as_subclass(_DevProxy)
+
+        with patch.object(w, "_get_moe_lora_meta_buffer", side_effect=_get_meta_buf):
+            fm_mod._try_fused_allgather_moe_lora_indices(
+                ctx,
+                exp_p,
+                real_topk,
+                real_tok,
+                0,
+                group_list=gl_p,
+                group_list_type=gl_type,
+            )
+        return list(meta_sizes), list(fill_calls), list(op_calls)
+
+    with (
+        patch.object(fm_mod, "HAS_TRITON", True),
+        patch.object(torch.ops.vllm, "build_allgather_moe_lora_indices", _fake_build_op, create=True),
+    ):
+        # Case 1: 2-slice enabled + group_list provided -> 1*N meta buf, 0 fill_(-1), write_expand_2x=False!
+        ms, fc, oc = _run_case(real_gl, 1, enable_2slice=True)
+        assert ms == [num_rows]
+        assert fc == []
+        assert len(oc) == 1
+        assert oc[0][13] is False  # write_expand_2x
+        assert oc[0][17] is not None and oc[0][18] == 1  # group_list forwarded, count mode
+
+        # Case 2: 2-slice disabled + group_list=None -> legacy 3*N meta buf, 1 fill_(-1), write_expand_2x=True!
+        ms2, fc2, oc2 = _run_case(None, 1, enable_2slice=False)
+        assert ms2 == [3 * num_rows]
+        assert fc2 == [-1]
+        assert len(oc2) == 1
+        assert oc2[0][13] is True  # write_expand_2x
+        assert oc2[0][17] is None  # group_list omitted
+
+        # Case 3: abnormal group_list (2D or mismatched length != num_experts) -> falls back to fill_(-1)!
+        ms3, fc3, oc3 = _run_case(torch.tensor([12, 12], dtype=torch.int64), 1, enable_2slice=True)
+        assert ms3 == [num_rows] and fc3 == [-1] and oc3[0][17] is None
+        ms4, fc4, oc4 = _run_case(real_gl.view(2, 2), 1, enable_2slice=True)
+        assert ms4 == [num_rows] and fc4 == [-1] and oc4[0][17] is None
+
+    # Case 4: omitted expand_2x + late 2-slice gate failure -> rebuilds interleaved 2x with -1 preserved & exact parity.
+    per_exp = torch.tensor([0, -1, 2, 1, -1, 3], dtype=torch.long)
+    x_fb = torch.randn(6, hidden, dtype=torch.bfloat16) * 0.2
+    y_fb = torch.randn(6, 2 * inter, dtype=torch.bfloat16) * 0.2
+    y_fb_ref = y_fb.clone()
+    tw_bf16 = torch.rand(6, dtype=torch.bfloat16)  # non-float32 triggers late 2-slice gate fallback!
+    shrink_seen: list[torch.Tensor] = []
+    expand_seen: list[torch.Tensor] = []
+
+    def _sim_shrink(inp, wa, out, idx, scale):
+        shrink_seen.append(idx.clone())
+        wa3 = wa.reshape(-1, wa.shape[-2], wa.shape[-1])
+        out.zero_()
+        for i in range(inp.shape[0]):
+            s = int(idx[i].item())
+            if s >= 0:
+                out[i] = (inp[i].float() @ wa3[s].float().T) * scale
+
+    def _sim_expand(inp, wb, out, idx, off, sz, add_inputs=True):
+        expand_seen.append(idx.clone())
+        wb3 = wb.reshape(-1, wb.shape[-2], wb.shape[-1])
+        for i in range(inp.shape[0]):
+            s = int(idx[i].item())
+            if s >= 0:
+                d = (inp[i].float() @ wb3[s, :sz].float().T).to(out.dtype)
+                out[i, off : off + sz] = (out[i, off : off + sz].float() + d.float()).to(out.dtype) if add_inputs else d
+
+    w.bgmv_fused_shrink_expand_2slice = _ascendc_bgmv_fused_2slice_sim
+    w.bgmv_shrink = _sim_shrink
+    w.bgmv_expand_slice = _sim_expand
+    w.add_lora_fused_moe(
+        y_fb,
+        x_fb,
+        ctx.w13_lora_a_stacked,
+        ctx.w13_lora_b_stacked,
+        topk_weights=tw_bf16,
+        expert_ids=None,
+        adapter_enabled=ctx.adapter_enabled,
+        mul_routed_weight=True,
+        token_lora_mapping=torch.zeros(6, dtype=torch.long),
+        lora_a_packed=w13_a_p,
+        lora_b_packed=w13_b_p,
+        precomputed_indices=(per_exp, None, None, experts),
+    )
+    assert len(shrink_seen) == 1 and len(expand_seen) == 1
+    assert expand_seen[0].tolist() == [0, 1, -1, -1, 4, 5, 2, 3, -1, -1, 6, 7]
+    for i in range(6):
+        e = int(per_exp[i].item())
+        if e < 0:
+            torch.testing.assert_close(y_fb[i], y_fb_ref[i], atol=0.0, rtol=0.0)
+        else:
+            sc = float(tw_bf16[i].item())
+            d0 = ((x_fb[i].float() @ w13_a_p[0, e, 0].float().T) * sc) @ w13_b_p[0, e, 0].float().T
+            d1 = ((x_fb[i].float() @ w13_a_p[0, e, 1].float().T) * sc) @ w13_b_p[0, e, 1].float().T
+            torch.testing.assert_close(y_fb[i, :inter].float(), y_fb_ref[i, :inter].float() + d0, atol=5e-2, rtol=5e-2)
+            torch.testing.assert_close(y_fb[i, inter:].float(), y_fb_ref[i, inter:].float() + d1, atol=5e-2, rtol=5e-2)
+
+    # Case 5: pre-check passes (mul_routed_weight=False, fused_2slice_enabled=True) and _try_fused_moe_2slice_w13_bgmv
+    #         rejects late (can_use_bgmv_fused_shrink_expand_2slice returns False) -> rebuilds expand_2x at fallback.
+    shrink_seen.clear()
+    expand_seen.clear()
+    y_late = torch.randn(6, 2 * inter, dtype=torch.bfloat16) * 0.2
+    y_late_ref = y_late.clone()
+    with patch.object(lora_ops, "can_use_bgmv_fused_shrink_expand_2slice", return_value=False):
+        w.add_lora_fused_moe(
+            y_late,
+            x_fb,
+            ctx.w13_lora_a_stacked,
+            ctx.w13_lora_b_stacked,
+            expert_ids=None,
+            adapter_enabled=ctx.adapter_enabled,
+            mul_routed_weight=False,
+            token_lora_mapping=torch.zeros(6, dtype=torch.long),
+            lora_a_packed=w13_a_p,
+            lora_b_packed=w13_b_p,
+            precomputed_indices=(per_exp, None, None, experts),
+        )
+    assert len(shrink_seen) == 1 and len(expand_seen) == 1
+    assert expand_seen[0].tolist() == [0, 1, -1, -1, 4, 5, 2, 3, -1, -1, 6, 7]
+    for i in range(6):
+        e = int(per_exp[i].item())
+        if e < 0:
+            torch.testing.assert_close(y_late[i], y_late_ref[i], atol=0.0, rtol=0.0)
+        else:
+            d0 = (x_fb[i].float() @ w13_a_p[0, e, 0].float().T) @ w13_b_p[0, e, 0].float().T
+            d1 = (x_fb[i].float() @ w13_a_p[0, e, 1].float().T) @ w13_b_p[0, e, 1].float().T
+            torch.testing.assert_close(
+                y_late[i, :inter].float(), y_late_ref[i, :inter].float() + d0, atol=5e-2, rtol=5e-2
+            )
+            torch.testing.assert_close(
+                y_late[i, inter:].float(), y_late_ref[i, inter:].float() + d1, atol=5e-2, rtol=5e-2
+            )
+
+
+def test_stage_d_prefill_replay_overflows_max_batches_safely() -> None:
+    """Prefill replay with max_batches=1 safely handles >1 SGMV runs, invalid rows, exceptions, and reuse."""
+    w_pf = _make_wrapper(max_num_batched_tokens=8, max_loras=2, max_lora_rank=8, is_prefill=True)
+    w_pf._seq_start_locs = torch.tensor([0], dtype=torch.long)
+    w_pf._seq_lengths = torch.tensor([2], dtype=torch.long)
+    w_pf._lora_indices_per_batch = torch.tensor([0], dtype=torch.long)
+    w_pf.batch_size = 1
+    w_pf.max_length = 2
+    w_pf.token_nums = 2
+    w_pf.no_lora = False
+    w_pf._token_lora_indices[:2].copy_(torch.tensor([0, 0], dtype=torch.long))
+    w_pf._single_lora_mask = torch.ones((8, 1), dtype=torch.bfloat16)
+    w_pf._single_lora_mask_bool_buf = torch.ones((8, 1), dtype=torch.bool)
+    w_pf._single_lora_mask_bool = w_pf._single_lora_mask_bool_buf
+    w_pf.indices_len[0] = 2
+    w_pf._single_lora_all_active_tokens = 2
+    orig_start_ptr = w_pf._seq_start_locs.data_ptr()
+    orig_len_ptr = w_pf._seq_lengths.data_ptr()
+    orig_lora_ptr = w_pf._lora_indices_per_batch.data_ptr()
+
+    def _apply_sgmv_ref(wrapper_obj: PunicaWrapperNPU, x_in: torch.Tensor, wa: torch.Tensor, wb: torch.Tensor):
+        seq_start, seq_len, lora_idx, bsz, _max_len, _tok_nums = wrapper_obj.prefill_metadata
+        y_out = torch.zeros((x_in.shape[0], wb.shape[1]), dtype=torch.float32)
+        for seg in range(bsz):
+            s = int(seq_start[seg].item())
+            ln = int(seq_len[seg].item())
+            slot = int(lora_idx[seg].item())
+            if slot >= 0:
+                y_out[s : s + ln] += (x_in[s : s + ln].float() @ wa[slot].float().T) @ wb[slot].float().T
+        return y_out
+
+    wa_pf = torch.randn(2, 8, 16, dtype=torch.bfloat16)
+    wb_pf = torch.randn(2, 16, 8, dtype=torch.bfloat16)
+
+    # Case A: valid rows=[1], num_actual_rows=1, num_padded_rows=2 -> [0, -1] (2 runs > max_batches=1)
+    with w_pf.compact_for_replay(torch.tensor([1]), num_actual_rows=1, num_padded_rows=2):
+        ss, sl, li, bs, ml, tn = w_pf.prefill_metadata
+        assert (bs, ml, tn) == (2, 1, 2)
+        assert ss.tolist() == [0, 1] and sl.tolist() == [1, 1] and li.tolist() == [0, -1]
+        x2 = torch.randn(2, 16, dtype=torch.bfloat16)
+        y2 = _apply_sgmv_ref(w_pf, x2, wa_pf, wb_pf)
+        torch.testing.assert_close(y2[0], (x2[0].float() @ wa_pf[0].float().T) @ wb_pf[0].float().T)
+        torch.testing.assert_close(y2[1], torch.zeros_like(y2[1]), atol=0.0, rtol=0.0)
+    assert w_pf._seq_start_locs.data_ptr() == orig_start_ptr
+    assert w_pf._seq_lengths.data_ptr() == orig_len_ptr
+    assert w_pf._lora_indices_per_batch.data_ptr() == orig_lora_ptr
+    assert (w_pf.batch_size, w_pf.max_length, w_pf.token_nums, w_pf.no_lora) == (1, 2, 2, False)
+
+    # Case B: default rows_in_bounds=False with OOB rows=[1, 2] -> [0, -1] (2 runs > max_batches=1)
+    with w_pf.compact_for_replay(torch.tensor([1, 2]), num_actual_rows=2):
+        ss, sl, li, bs, ml, tn = w_pf.prefill_metadata
+        assert (bs, ml, tn) == (2, 1, 2)
+        assert ss.tolist() == [0, 1] and sl.tolist() == [1, 1] and li.tolist() == [0, -1]
+
+    # Case C: interleaved multi-run (6 runs > max_batches=1) + exception restoration + short-batch reuse
+    w_pf._token_lora_indices[:4].copy_(torch.tensor([0, 1, 0, 1], dtype=torch.long))
+    w_pf.indices_len[0] = 4
+    w_pf._single_lora_all_active_tokens = 0
+    try:
+        with w_pf.compact_for_replay(torch.tensor([0, -1, 1, 99, 2, -2]), num_actual_rows=6, num_padded_rows=7):
+            ss, sl, li, bs, ml, tn = w_pf.prefill_metadata
+            assert bs == 6 and tn == 7 and ml == 2
+            assert li.tolist() == [0, -1, 1, -1, 0, -1]
+            x7 = torch.randn(7, 16, dtype=torch.bfloat16)
+            y7 = _apply_sgmv_ref(w_pf, x7, wa_pf, wb_pf)
+            for idx_row, expected_slot in [(0, 0), (1, -1), (2, 1), (3, -1), (4, 0), (5, -1), (6, -1)]:
+                if expected_slot < 0:
+                    torch.testing.assert_close(y7[idx_row], torch.zeros_like(y7[idx_row]), atol=0.0, rtol=0.0)
+                else:
+                    exp_row = (x7[idx_row].float() @ wa_pf[expected_slot].float().T) @ wb_pf[expected_slot].float().T
+                    torch.testing.assert_close(y7[idx_row], exp_row)
+            raise RuntimeError("forced replay failure")
+    except RuntimeError as exc:
+        assert "forced replay failure" in str(exc)
+    assert w_pf._seq_start_locs.data_ptr() == orig_start_ptr
+    assert w_pf._seq_start_locs.tolist() == [0]
+    assert w_pf._seq_lengths.tolist() == [2]
+    assert w_pf._lora_indices_per_batch.tolist() == [0]
+    assert (w_pf.batch_size, w_pf.max_length, w_pf.token_nums, w_pf.no_lora) == (1, 2, 2, False)
+
+    # Short-batch reuse right after 6-run interleaved prefill replay
+    with w_pf.compact_for_replay(torch.tensor([1]), num_actual_rows=1):
+        ss, sl, li, bs, ml, tn = w_pf.prefill_metadata
+        assert (bs, ml, tn) == (1, 1, 1)
+        assert ss.tolist() == [0] and sl.tolist() == [1] and li.tolist() == [1]

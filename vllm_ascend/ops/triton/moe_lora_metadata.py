@@ -34,6 +34,7 @@ if HAS_TRITON:
         topk_ids_ptr,
         token_lora_ptr,
         adapter_enabled_ptr,
+        group_list_ptr,
         expert_out_ptr,
         lora_out_ptr,
         per_expert_out_ptr,
@@ -50,6 +51,10 @@ if HAS_TRITON:
         EXPAND_2X_SHARED: tl.constexpr,
         WRITE_EXPERT_LORA: tl.constexpr,
         ALL_SLOT0_ACTIVE: tl.constexpr,
+        USE_TAIL_CLEAR: tl.constexpr,
+        NUM_LOCAL_EXPERTS: tl.constexpr,
+        GROUP_LIST_PAD: tl.constexpr,
+        GROUP_LIST_IS_CUMSUM: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         """Scatter AllGather routing and build combined/shared/2x-expand indices in one launch."""
@@ -58,7 +63,18 @@ if HAS_TRITON:
         mask = flat_idx < num_rows
 
         dst = tl.load(expanded_row_idx_ptr + flat_idx, mask=mask, other=-1).to(tl.int32)
-        valid_dst = mask & (dst >= 0) & (dst < num_rows)
+        if USE_TAIL_CLEAR:
+            if GROUP_LIST_IS_CUMSUM:
+                active_rows = tl.load(group_list_ptr + (NUM_LOCAL_EXPERTS - 1)).to(tl.int32)
+            else:
+                e_offs = tl.arange(0, GROUP_LIST_PAD)
+                e_mask = e_offs < NUM_LOCAL_EXPERTS
+                counts = tl.load(group_list_ptr + e_offs, mask=e_mask, other=0).to(tl.int32)
+                active_rows = tl.sum(counts, axis=0)
+            active_rows = tl.maximum(0, tl.minimum(active_rows, num_rows))
+            valid_dst = mask & (dst >= 0) & (dst < active_rows)
+        else:
+            valid_dst = mask & (dst >= 0) & (dst < num_rows)
 
         expert_id = tl.load(topk_ids_ptr + flat_idx, mask=valid_dst, other=-1).to(tl.int32) - ep_offset
         if ALL_SLOT0_ACTIVE:
@@ -101,6 +117,29 @@ if HAS_TRITON:
                 odd_idx.to(expand_2x_out_ptr.dtype.element_ty),
                 mask=valid_dst,
             )
+
+        if USE_TAIL_CLEAR:
+            # Disjoint tail [active_rows, num_rows) receives no scatter writes,
+            # eliminating a separate per-layer meta_buf.fill_(-1) kernel launch.
+            tail_mask = mask & (flat_idx >= active_rows)
+            neg_one = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
+            if WRITE_EXPERT_LORA:
+                tl.store(expert_out_ptr + flat_idx, neg_one.to(expert_out_ptr.dtype.element_ty), mask=tail_mask)
+                tl.store(lora_out_ptr + flat_idx, neg_one.to(lora_out_ptr.dtype.element_ty), mask=tail_mask)
+            tl.store(per_expert_out_ptr + flat_idx, neg_one.to(per_expert_out_ptr.dtype.element_ty), mask=tail_mask)
+            if WRITE_SHARED:
+                tl.store(shared_out_ptr + flat_idx, neg_one.to(shared_out_ptr.dtype.element_ty), mask=tail_mask)
+            if WRITE_EXPAND_2X:
+                tl.store(
+                    expand_2x_out_ptr + flat_idx * 2,
+                    neg_one.to(expand_2x_out_ptr.dtype.element_ty),
+                    mask=tail_mask,
+                )
+                tl.store(
+                    expand_2x_out_ptr + flat_idx * 2 + 1,
+                    neg_one.to(expand_2x_out_ptr.dtype.element_ty),
+                    mask=tail_mask,
+                )
 
     @triton.jit(do_not_specialize=["num_rows"])
     def _build_moe_lora_indices_inplace_kernel(
@@ -195,6 +234,8 @@ def build_allgather_moe_lora_indices(
     expand_2x_shared: bool,
     write_expert_lora: bool = True,
     all_slot0_active: bool = False,
+    group_list: torch.Tensor | None = None,
+    group_list_type: int = 1,
 ) -> None:
     """Fuse AllGather routing scatter and MoE LoRA index construction into preallocated buffers."""
     expanded = expanded_row_idx.reshape(-1)
@@ -223,6 +264,26 @@ def build_allgather_moe_lora_indices(
         return
     if not HAS_TRITON:
         raise RuntimeError("build_allgather_moe_lora_indices custom op requires Triton.")
+    use_tail_clear = (
+        group_list is not None
+        and group_list.device == expanded.device
+        and group_list.dtype in _VALID_INT_INDEX_DTYPES
+        and group_list_type in (0, 1)
+        and 0 < group_list.numel() <= 512
+    )
+    if use_tail_clear:
+        assert group_list is not None
+        gl_flat = group_list.reshape(-1)
+        if not gl_flat.is_contiguous():
+            gl_flat = gl_flat.contiguous()
+        num_local_experts = gl_flat.numel()
+        gl_pad = max(1, triton.next_power_of_2(num_local_experts))
+        gl_is_cumsum = group_list_type == 0
+    else:
+        gl_flat = enabled_flat
+        num_local_experts = 1
+        gl_pad = 1
+        gl_is_cumsum = False
     use_all_slot0 = bool(all_slot0_active and enabled_flat.numel() == 1 and token_lora.numel() > 0)
     grid = (triton.cdiv(num_rows, MOE_LORA_META_BLOCK_SIZE),)
     _build_allgather_moe_lora_indices_kernel[grid](
@@ -230,6 +291,7 @@ def build_allgather_moe_lora_indices(
         topk_flat,
         token_lora,
         enabled_flat,
+        gl_flat,
         expert_out,
         lora_out,
         per_expert_out,
@@ -246,6 +308,10 @@ def build_allgather_moe_lora_indices(
         EXPAND_2X_SHARED=expand_2x_shared,
         WRITE_EXPERT_LORA=write_expert_lora,
         ALL_SLOT0_ACTIVE=use_all_slot0,
+        USE_TAIL_CLEAR=use_tail_clear,
+        NUM_LOCAL_EXPERTS=num_local_experts,
+        GROUP_LIST_PAD=gl_pad,
+        GROUP_LIST_IS_CUMSUM=gl_is_cumsum,
         BLOCK_SIZE=MOE_LORA_META_BLOCK_SIZE,
     )
 
@@ -268,6 +334,8 @@ def _build_allgather_moe_lora_indices_fake(
     expand_2x_shared: bool,
     write_expert_lora: bool = True,
     all_slot0_active: bool = False,
+    group_list: torch.Tensor | None = None,
+    group_list_type: int = 1,
 ) -> None:
     return None
 

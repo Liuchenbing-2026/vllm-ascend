@@ -278,6 +278,8 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     lora_context,
                     mlp_compute_input.expanded_row_idx,
                     mlp_compute_input.topk_ids,
+                    group_list=mlp_compute_input.group_list,
+                    group_list_type=mlp_compute_input.group_list_type,
                 )
             elif getattr(lora_context, "exchanged_lora_indices", None) is not None:
                 # AlltoAll path: tokens already sorted by expert after exchange.
