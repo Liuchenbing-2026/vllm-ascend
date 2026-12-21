@@ -55,6 +55,7 @@ from vllm_ascend.ops.linear_op import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
+    _should_trans_nz,
     is_internal_npu_format,
     maybe_trans_nz,
 )
@@ -131,10 +132,13 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         # its ND variant. Finish the reshape before creating private storage;
         # a subsequent contiguous() would otherwise materialize ND again.
         # This also covers dummy loading, where weight_loader never runs.
+        reshaped_wo_a_3d: torch.Tensor | None = None
         if _should_reshape_wo_a_to_3d(layer.prefix, layer.weight.data.dtype) and layer.weight.data.ndim == 2:
-            weight = layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
+            reshaped_wo_a_3d = (
+                layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
+            )
             # Direct reload restores the 2D view on the storage captured by ACLGraph.
-            replace_parameter(layer, "weight", weight)
+            replace_parameter(layer, "weight", reshaped_wo_a_3d)
 
         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
@@ -151,7 +155,14 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
             if not keep_nd_weight:
-                layer.weight.data = maybe_trans_nz(layer.weight.data)
+                # For wo_a, replace_parameter() wraps a 3D view over the old 2D
+                # NPU storage, which would cast to 4D FRACTAL_NZ instead of 5D.
+                # Cast the contiguous 3D tensor directly so its NPUStorageDesc
+                # stays 3D and aclnnTransposeBatchMatMulWeightNz accepts dim=5.
+                if reshaped_wo_a_3d is not None and _should_trans_nz(reshaped_wo_a_3d):
+                    layer.weight.data = maybe_trans_nz(reshaped_wo_a_3d)
+                else:
+                    layer.weight.data = maybe_trans_nz(layer.weight.data)
 
     def apply(
         self,

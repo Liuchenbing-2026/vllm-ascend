@@ -34,6 +34,7 @@ from vllm_ascend.ops.triton.quantize_indexer_query import (
     quantize_indexer_query,
 )
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, MQA_PAGE_ROWS, supports_mqa_heads
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
@@ -223,6 +224,10 @@ class DeepseekV41Indexer(nn.Module):
         )
 
     def project_query(self, qr):
+        if isinstance(qr, PreparedLinearInput):
+            quant_method = getattr(self.wq_b, "quant_method", None)
+            if quant_method is not None:
+                return quant_method.apply(self.wq_b, qr, self.wq_b.bias).unflatten(-1, (self.n_heads, self.width))
         return self._output(self.wq_b, qr).unflatten(-1, (self.n_heads, self.width))
 
     def project_fused(self, hidden_states, quantized_qr, qr_scale, cos, sin):

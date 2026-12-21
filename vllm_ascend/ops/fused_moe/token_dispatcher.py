@@ -434,10 +434,27 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
 
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
+            use_range_mask = False
+            if global_redundant_expert_num == 0 and last_expert_idx <= len(expert_map):
+                cache_key = (id(expert_map), expert_map._version, first_expert_idx, last_expert_idx)
+                cached = getattr(self, "_contiguous_expert_map_cache", None)
+                if cached is None or cached[0] != cache_key:
+                    expected = torch.full_like(expert_map, -1)
+                    expected[first_expert_idx:last_expert_idx] = torch.arange(
+                        self.num_experts_local, dtype=expert_map.dtype, device=expert_map.device
+                    )
+                    is_contig = bool(torch.equal(expert_map, expected))
+                    self._contiguous_expert_map_cache = (cache_key, is_contig)
+                    use_range_mask = is_contig
+                else:
+                    use_range_mask = cached[1]
+            if use_range_mask:
+                mask = (topk_ids >= first_expert_idx) & (topk_ids < last_expert_idx)
+            else:
+                mask = expert_map[topk_ids] != -1
+            topk_weights = topk_weights * mask
         else:
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local

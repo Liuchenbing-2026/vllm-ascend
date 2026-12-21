@@ -33,6 +33,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -95,6 +96,11 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
+from vllm_ascend.models.deepseek_v41.mega_mhc_a2 import (
+    is_mega_mhc_a2_available,
+    mega_mhc_a2_dispatch,
+    pack_hc_fn_a2,
+)
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
@@ -1236,6 +1242,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
         self.hc_attn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+        self._hc_attn_fn_a2: torch.Tensor | None = None
+        self._hc_ffn_fn_a2: torch.Tensor | None = None
         # Leave the TP partial sums for the reduce-scatter below. The mHC
         # and MoE paths then stay sharded between attention calls.
         if self.use_sequence_parallel:
@@ -1294,6 +1302,14 @@ class DeepseekV41DecoderLayer(nn.Module):
     def _supports_deepgemm_mega_mhc(self, x, residual, norm):
         return self.use_deepgemm_mega_mhc and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
 
+    def _supports_a2_mega_mhc(self, packed_fn, x, residual, norm):
+        return (
+            packed_fn is not None
+            and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
+            and not self.use_sequence_parallel
+            and self.prefill_context_parallel_size == 1
+        )
+
     def _mega_mhc_args(self, x, residual, mixes: MHCMixes, *, projection, scale, base, norm):
         """Pack one boundary's inputs for MegaMHC and the optional fused MoE consumer."""
         return (
@@ -1337,6 +1353,23 @@ class DeepseekV41DecoderLayer(nn.Module):
                     residual, x, post, comb, pre = outputs
                     return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
             residual, x, post, comb, pre = mega_mhc(*args)
+        elif self._supports_a2_mega_mhc(self._hc_ffn_fn_a2, x, residual, norm):
+            residual, x, post, comb, pre = mega_mhc_a2_dispatch(
+                x,
+                residual,
+                attn_mixes.pre,
+                attn_mixes.post,
+                attn_mixes.comb,
+                self.hc_ffn_fn,
+                self._hc_ffn_fn_a2,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                norm.weight,
+                self.norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+                True,
+            )
         else:
             residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
             x, post, comb, pre = self.hc_pre(
@@ -1347,13 +1380,56 @@ class DeepseekV41DecoderLayer(nn.Module):
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_attention_input(self, hidden_states, pre_mix):
+        norm = self.input_layernorm
+        if (
+            self._hc_attn_fn_a2 is not None
+            and pre_mix is not None
+            and hidden_states.dtype == norm.weight.dtype == torch.bfloat16
+        ):
+            _, y_norm, post, comb, pre = mega_mhc_a2_dispatch(
+                hidden_states,
+                hidden_states,
+                pre_mix,
+                pre_mix,
+                pre_mix,
+                self.hc_attn_fn,
+                self._hc_attn_fn_a2,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                norm.weight,
+                self.norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+                False,
+            )
+            return y_norm, MHCMixes(pre=pre, post=post, comb=comb)
         x, post, comb, pre = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix)
-        return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
+        return norm(x), MHCMixes(pre=pre, post=post, comb=comb)
 
     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
         norm = self.input_layernorm
         # Engram must update the materialized residual before attention.
-        if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
+        if self.engram is not None:
+            return None
+        if self._supports_a2_mega_mhc(self._hc_attn_fn_a2, x, residual, norm):
+            residual, y_norm, post, comb, pre = mega_mhc_a2_dispatch(
+                x,
+                residual,
+                ffn_mixes.pre,
+                ffn_mixes.post,
+                ffn_mixes.comb,
+                self.hc_attn_fn,
+                self._hc_attn_fn_a2,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                norm.weight,
+                self.norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+                True,
+            )
+            return residual, (y_norm, MHCMixes(pre=pre, post=post, comb=comb))
+        if not self._supports_deepgemm_mega_mhc(x, residual, norm):
             return None
         args = self._mega_mhc_args(
             x,
@@ -2662,6 +2738,34 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
     def process_weights_after_loading(self) -> None:
         self.model.process_weights_after_loading()
+        if (
+            get_pp_group().is_last_rank
+            and get_ascend_config().weight_nz_mode == 2
+            and not getattr(self.config, "tie_word_embeddings", False)
+            and hasattr(self.lm_head, "weight")
+            and self.lm_head.weight is not None
+            and self.lm_head.weight.dtype in (torch.bfloat16, torch.float16)
+            and self.lm_head.weight.ndim == 2
+            and self.lm_head.weight.device.type == "npu"
+        ):
+            from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz
+
+            if not is_internal_npu_format(self.lm_head.weight):
+                self.lm_head.weight.data = maybe_trans_nz(self.lm_head.weight.data)
+        if is_mega_mhc_a2_available():
+            packed_layers = 0
+            for layer in islice(self.model.layers, self.model.start_layer, self.model.end_layer):
+                if (
+                    getattr(layer, "hc_mult", 0) == 4
+                    and hasattr(layer, "hc_attn_fn")
+                    and tuple(layer.hc_attn_fn.shape) == (24, 20480)
+                    and layer.hc_attn_fn.device.type == "npu"
+                ):
+                    layer._hc_attn_fn_a2 = pack_hc_fn_a2(layer.hc_attn_fn)
+                    layer._hc_ffn_fn_a2 = pack_hc_fn_a2(layer.hc_ffn_fn)
+                    packed_layers += 1
+            if packed_layers > 0:
+                logger.info("Packed A2 MegaMHC weights for %d layers.", packed_layers)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.filter_unused_checkpoint_weights and any(

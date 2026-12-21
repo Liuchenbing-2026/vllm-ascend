@@ -46,7 +46,7 @@ def _prepare_indexer_indices_kernel(
         mask = (rows[:, None] < num_rows) & (columns[None, :] < TOPK)
         selected = tl.load(selected_ptr + offsets, mask, other=SENTINEL)
         positions = tl.load(positions_ptr + rows, rows < num_rows, other=-1)
-        visible = (positions + 1) // COMPRESS_RATIO
+        visible = (positions + 1) >> 1 if COMPRESS_RATIO == 2 else (positions + 1)
         valid = (selected >= 0) & (selected < visible[:, None])
         selected = tl.where(valid, selected, SENTINEL)
         # Use native FP32 sort even when the INT32 implementation is absent.

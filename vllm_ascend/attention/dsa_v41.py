@@ -58,14 +58,21 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.fused_kv_norm_rope_scatter import fused_kv_norm_rope_scatter
+from vllm_ascend.ops.triton.scatter_kv_rows import scatter_kv_rows
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
+    is_internal_npu_format,
+    maybe_trans_nz,
     npu_stream_switch,
     oproj_tp_enable,
     use_deepselect_indexer,
@@ -382,6 +389,20 @@ def scatter_cache_sk(
     if cache.dtype == torch.uint8:
         cache = cache.view(torch.int8)
         updates = updates.view(torch.int8)
+    if (
+        cache.device.type == "npu"
+        and cache.ndim == 3
+        and indices.ndim == 2
+        and indices.shape[1] == 2
+        and indices.stride(1) == 1
+        and updates.ndim == 2
+        and cache.stride(2) == 1
+        and updates.shape[1] == cache.shape[2]
+        and updates.shape[1] <= 1024
+        and (updates.shape[1] >= 16 or updates.shape[0] <= 128)
+    ):
+        scatter_kv_rows(cache, indices, updates)
+        return
     torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, indices, updates)
 
 
@@ -610,6 +631,81 @@ class AscendDSAV41Impl:
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
+    @staticmethod
+    def _get_fused_qkv_a_weight(attn) -> torch.Tensor | None:
+        """Pack unquantized BF16 wq_a and wkv weights into a single NZ linear weight."""
+        cached = getattr(attn, "_fused_qkv_a_weight", None)
+        if cached is not None:
+            return None if cached is False else cached
+        wq_a = attn.wq_a
+        wkv = attn.wkv
+        eligible = (
+            getattr(wq_a, "bias", None) is None
+            and getattr(wkv, "bias", None) is None
+            and isinstance(getattr(wq_a, "quant_method", None), AscendUnquantizedLinearMethod)
+            and isinstance(getattr(wkv, "quant_method", None), AscendUnquantizedLinearMethod)
+            and wq_a.weight.dtype == torch.bfloat16
+            and wkv.weight.dtype == torch.bfloat16
+            and wq_a.weight.ndim == 2
+            and wkv.weight.ndim == 2
+            and wq_a.weight.device.type == "npu"
+            and wkv.weight.device.type == "npu"
+        )
+        if not eligible:
+            attn._fused_qkv_a_weight = False
+            return None
+        import torch_npu
+
+        wq_nd = (
+            torch_npu.npu_format_cast(wq_a.weight.data, 2) if is_internal_npu_format(wq_a.weight) else wq_a.weight.data
+        )
+        wkv_nd = (
+            torch_npu.npu_format_cast(wkv.weight.data, 2) if is_internal_npu_format(wkv.weight) else wkv.weight.data
+        )
+        fused = torch.cat([wq_nd, wkv_nd], dim=0).contiguous()
+        fused = maybe_trans_nz(fused)
+        attn._fused_qkv_a_weight = fused
+        return fused
+
+    @staticmethod
+    def _can_fuse_kv_scatter(attn, cache, slot_mapping, kv, cos, sin) -> bool:
+        """Return True when the Triton fused RMSNorm+RoPE+scatter kernel supports these shapes."""
+        if cache is None or kv.shape[0] == 0 or cos is None or sin is None:
+            return False
+        cache_3d = cache.squeeze(-2) if cache.ndim == 4 else cache
+        rope_dim = attn.head_dim - attn.nope_head_dim
+        return (
+            kv.device.type == "npu"
+            and cache_3d.ndim == 3
+            and cache_3d.stride(2) == 1
+            and cache_3d.dtype == kv.dtype
+            and kv.stride(1) == 1
+            and slot_mapping.ndim == 2
+            and slot_mapping.shape[1] == 2
+            and slot_mapping.stride(1) == 1
+            and attn.head_dim == 512
+            and rope_dim == 64
+            and cos.shape[-1] == 64
+            and sin.shape[-1] == 64
+            and cos.stride(-1) == 1
+            and sin.stride(-1) == 1
+        )
+
+    @staticmethod
+    def _launch_fused_swa_kv_scatter(attn, kv, cos, sin, swa_cache, slot_mapping) -> None:
+        """Launch fused KV RMSNorm + interleaved partial RoPE + SWA cache scatter."""
+        fused_kv_norm_rope_scatter(
+            kv,
+            attn.kv_norm.weight,
+            cos,
+            sin,
+            swa_cache,
+            slot_mapping,
+            rope_start=attn.nope_head_dim,
+            rope_dim=attn.head_dim - attn.nope_head_dim,
+            eps=attn.kv_norm.variance_epsilon,
+        )
+
     def _multistream_qkv(
         self,
         attn,
@@ -631,48 +727,104 @@ class AscendDSAV41Impl:
         aux_stream = dsv4_dsa_overlap_stream()
         v1_impl = attn.dsa_attn.dsa_attn.impl
         wq_a, wkv, wq_b = v1_impl.cv_wq_a, v1_impl.cv_wkv, v1_impl.cv_wq_b
-        # ModelSlim wraps different quantization schemes in the same adapter.
-        q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
-        kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
-        share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
-        # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
-        q_quant, q_scale = wq_a.quantize(hidden_states)
-        kv_quant_done = None
-        if share_quant:
-            kv_quant, kv_scale = q_quant, q_scale
+        fused_qkv_a_w = None
+        if not wq_a._has_communication and not wkv._has_communication:
+            fused_qkv_a_w = self._get_fused_qkv_a_weight(attn)
+        kv_matmul_done = None
+        if fused_qkv_a_w is not None:
+            q_a_dim = attn.wq_a.weight.shape[0]
+            qkv_a = F.linear(hidden_states, fused_qkv_a_w)
+            q_a = qkv_a[:, :q_a_dim]
+            kv = qkv_a[:, q_a_dim:]
         else:
-            q_quant_done = main_stream.record_event()
-            with npu_stream_switch(aux_stream):
-                aux_stream.wait_event(q_quant_done)
-                kv_quant, kv_scale = wkv.quantize(hidden_states)
-                kv_quant_done = aux_stream.record_event()
-        q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+            # ModelSlim wraps different quantization schemes in the same adapter.
+            q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
+            kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
+            share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
+            # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
+            q_quant, q_scale = wq_a.quantize(hidden_states)
+            kv_quant_done = None
+            if share_quant:
+                kv_quant, kv_scale = q_quant, q_scale
+            else:
+                q_quant_done = main_stream.record_event()
+                with npu_stream_switch(aux_stream):
+                    aux_stream.wait_event(q_quant_done)
+                    kv_quant, kv_scale = wkv.quantize(hidden_states)
+                    kv_quant_done = aux_stream.record_event()
+            q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
 
-        # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
-        part2_start = main_stream.record_event()
-        if kv_quant_done is not None:
-            main_stream.wait_event(kv_quant_done)
-        with npu_stream_switch(aux_stream):
-            aux_stream.wait_event(part2_start)
-            kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
-            kv_matmul_done = aux_stream.record_event()
-        qr = attn.q_norm(q_a)
-        q_b_quant, q_b_scale = wq_b.quantize(qr)
+            # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
+            part2_start = main_stream.record_event()
+            if kv_quant_done is not None:
+                main_stream.wait_event(kv_quant_done)
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(part2_start)
+                kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+                kv_matmul_done = aux_stream.record_event()
+        q_b_scheme = getattr(wq_b._quant_method, "quant_method", wq_b._quant_method)
+        use_fused_qnorm_quant = (
+            isinstance(q_b_scheme, AscendW8A8DynamicLinearMethod)
+            and q_a.device.type == "npu"
+            and q_a.dtype in (torch.bfloat16, torch.float16)
+            and getattr(attn.q_norm, "weight", None) is not None
+        )
+        reuse_quant_for_indexer = False
+        if use_fused_qnorm_quant and self.role.is_index_source and attn.indexer.fused_prologue_qw is None:
+            idx_qm = getattr(attn.indexer.wq_b, "quant_method", None)
+            idx_scheme = getattr(idx_qm, "quant_method", idx_qm)
+            reuse_quant_for_indexer = isinstance(idx_scheme, AscendW8A8DynamicLinearMethod)
+            use_fused_qnorm_quant = reuse_quant_for_indexer
+        write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
+        finish_swa_cache_write = None
+        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        can_fuse_swa = (
+            start_swa_cache_write is None
+            and not write_cache_on_main
+            and getattr(attn, "packed_cache_ops", None) is None
+            and getattr(attn.kv_norm, "weight", None) is not None
+            and self._can_fuse_kv_scatter(attn, swa_cache, swa_metadata.slot_mapping, kv, cos, sin)
+        )
+        # When wq_a+wkv are packed, launch the fused KV vector chain immediately on
+        # aux_stream so it overlaps BOTH q_norm_quant AND wq_b on main_stream.
+        kv_launched_early = False
+        if kv_matmul_done is None and can_fuse_swa:
+            kv_early_start = main_stream.record_event()
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(kv_early_start)
+                self._launch_fused_swa_kv_scatter(attn, kv, cos, sin, swa_cache, swa_metadata.slot_mapping)
+            kv_launched_early = True
+
+        if use_fused_qnorm_quant:
+            q_b_quant, q_b_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
+                q_a,
+                attn.q_norm.weight,
+                None,
+                None,
+                attn.q_norm.variance_epsilon,
+            )
+            qr = PreparedLinearInput(q_b_quant, q_b_scale, q_a.dtype) if reuse_quant_for_indexer else None
+        else:
+            qr = attn.q_norm(q_a if q_a.is_contiguous() else q_a.contiguous())
+            q_b_quant, q_b_scale = wq_b.quantize(qr)
 
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
-        write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
-        finish_swa_cache_write = None
-        part3_start = main_stream.record_event()
-        main_stream.wait_event(kv_matmul_done)
-        with npu_stream_switch(aux_stream):
-            aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
-            if start_swa_cache_write is not None:
-                finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
-            elif not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+        if not kv_launched_early:
+            part3_start = main_stream.record_event()
+            if kv_matmul_done is not None:
+                main_stream.wait_event(kv_matmul_done)
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(part3_start)
+                if can_fuse_swa:
+                    self._launch_fused_swa_kv_scatter(attn, kv, cos, sin, swa_cache, swa_metadata.slot_mapping)
+                else:
+                    kv = attn.kv_norm(kv if kv.is_contiguous() else kv.contiguous()).view(-1, 1, attn.head_dim)
+                    self._apply_rotary(attn, kv, cos, sin)
+                    if start_swa_cache_write is not None:
+                        finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+                    elif not write_cache_on_main:
+                        self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main and start_swa_cache_write is None:
@@ -746,22 +898,36 @@ class AscendDSAV41Impl:
                 source_sin,
                 dense_query=(dense_indexer.query_scale, dense_indexer.weights),
             )
-        latent = latent.view(-1, 1, attn.head_dim)
-        AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         backend = getattr(attn, "packed_cache_ops", None)
-        if backend is not None:
-            backend.write_attention_cache(
-                attn.long_kv_cache.kv_cache,
-                compressor_metadata.cache.flat_slot_mapping[:num_tokens],
-                latent.squeeze(1),
-                kind="cmp",
-            )
-        else:
-            scatter_cache_sk(
+        if backend is None and self._can_fuse_kv_scatter(
+            attn, attn.long_kv_cache.kv_cache, long_slots, latent, source_cos, source_sin
+        ):
+            fused_kv_norm_rope_scatter(
+                latent,
+                None,
+                source_cos,
+                source_sin,
                 attn.long_kv_cache.kv_cache,
                 long_slots,
-                latent.squeeze(1),
+                rope_start=attn.nope_head_dim,
+                rope_dim=attn.head_dim - attn.nope_head_dim,
             )
+        else:
+            latent = latent.view(-1, 1, attn.head_dim)
+            AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
+            if backend is not None:
+                backend.write_attention_cache(
+                    attn.long_kv_cache.kv_cache,
+                    compressor_metadata.cache.flat_slot_mapping[:num_tokens],
+                    latent.squeeze(1),
+                    kind="cmp",
+                )
+            else:
+                scatter_cache_sk(
+                    attn.long_kv_cache.kv_cache,
+                    long_slots,
+                    latent.squeeze(1),
+                )
 
     def _supply_cache_pages(self, attn, metadata, forward_context):
         """Allow a parallel worker without queries to participate in cache reads."""
@@ -1428,10 +1594,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 prepared_slots, prepared_flat_slots = self._packed_slot_replay_views.get(
                     (self._slot_mapping_2d, self._flat_slot_mapping), req.num_input_tokens
                 )
-                if self._uses_a5_packed_cache and active_slots.device.type == "npu":
-                    assert self._device_backend is not None
+                effective_ratio = req.compress_ratio if compressed else 1
+                if active_slots.device.type == "npu" and req.positions is not None and effective_ratio in (1, 2):
                     packed_slot_groups = kwargs.get("packed_slot_groups")
-                    launch = self._device_backend.build_packed_cache_slot_mapping
+                    if self._device_backend is not None:
+                        launch = self._device_backend.build_packed_cache_slot_mapping
+                    else:
+                        from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
+                            build_packed_cache_slot_mapping as launch,
+                        )
                     args = (
                         active_slots,
                         req.positions,
@@ -1440,7 +1611,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         req.num_actual_reqs,
                         req.num_actual_tokens,
                         req.storage_block_size,
-                        req.compress_ratio if compressed else 1,
+                        effective_ratio,
                     )
                     if packed_slot_groups is not None and req.causal and req.num_prefills == 0:
                         from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
@@ -1698,7 +1869,7 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 source_cos = source_sin = None
 
             def build_c2_metadata() -> None:
-                if self._uses_a5_packed_cache and full_source_cos is not None and full_source_sin is not None:
+                if input_positions.device.type == "npu" and full_source_cos is not None and full_source_sin is not None:
                     build_c2_ring_metadata(
                         common.query_start_loc,
                         req.seq_lens,

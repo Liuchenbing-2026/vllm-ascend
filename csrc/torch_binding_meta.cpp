@@ -55,6 +55,14 @@ c10::SymInt ceil_div(const c10::SymInt& value, int64_t divisor)
 // LoRA kernels update the values in the output buffer without changing its
 // metadata. Meta kernels must repeat the exact PrivateUse1 kernel signatures:
 // the dispatcher rejects mismatched C++ signatures across dispatch keys.
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+void mega_mhc_a2_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, double, double, int64_t, bool) {}
+#endif
+
 void bgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, double) {}
 
 void bgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t) {}
@@ -1717,6 +1725,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel meta implementations
     ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
+    ops.impl("mega_mhc_a2", &vllm_ascend::meta::mega_mhc_a2_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);

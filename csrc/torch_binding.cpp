@@ -547,6 +547,78 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
 
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+void mega_mhc_a2(
+    const at::Tensor &x,
+    const at::Tensor &residual,
+    const at::Tensor &pre_mix,
+    const at::Tensor &post_mix,
+    const at::Tensor &comb_mix,
+    const at::Tensor &hc_fn_packed,
+    const at::Tensor &hc_scale,
+    const at::Tensor &hc_base,
+    const at::Tensor &gamma,
+    at::Tensor &ws_partial,
+    at::Tensor &ws_y_ss,
+    at::Tensor &new_residual,
+    at::Tensor &y_norm,
+    at::Tensor &new_post,
+    at::Tensor &new_comb,
+    at::Tensor &new_pre,
+    double norm_eps,
+    double hc_eps,
+    int64_t sinkhorn_iters,
+    bool do_hc_post)
+{
+    TORCH_CHECK(residual.dim() == 3 && residual.size(1) == 4 && residual.size(2) == 5120,
+                "residual must have shape [M, 4, 5120]");
+    TORCH_CHECK(residual.size(0) > 0 && residual.size(0) <= 64,
+                "mega_mhc_a2 supports 1 <= M <= 64");
+    TORCH_CHECK(residual.scalar_type() == torch::kBFloat16, "residual must be bfloat16");
+    TORCH_CHECK(gamma.scalar_type() == torch::kBFloat16, "gamma must be bfloat16");
+    TORCH_CHECK(residual.is_contiguous() && pre_mix.is_contiguous() && hc_fn_packed.is_contiguous() &&
+                hc_scale.is_contiguous() && hc_base.is_contiguous() && gamma.is_contiguous(),
+                "mega_mhc_a2 inputs must be contiguous");
+    if (do_hc_post) {
+        TORCH_CHECK(x.is_contiguous() && post_mix.is_contiguous() && comb_mix.is_contiguous(),
+                    "mega_mhc_a2 HcPost inputs must be contiguous");
+    }
+    int32_t M = static_cast<int32_t>(residual.size(0));
+    float norm_eps_f = static_cast<float>(norm_eps);
+    float hc_eps_f = static_cast<float>(hc_eps);
+    int32_t iters_i = static_cast<int32_t>(sinkhorn_iters);
+    int32_t do_post_i = do_hc_post ? 1 : 0;
+    void *x_ptr = x.data_ptr();
+    void *res_ptr = residual.data_ptr();
+    void *pre_ptr = pre_mix.data_ptr();
+    void *post_ptr = post_mix.data_ptr();
+    void *comb_ptr = comb_mix.data_ptr();
+    void *w_ptr = hc_fn_packed.data_ptr();
+    void *scale_ptr = hc_scale.data_ptr();
+    void *base_ptr = hc_base.data_ptr();
+    void *gamma_ptr = gamma.data_ptr();
+    void *wsp_ptr = ws_partial.data_ptr();
+    void *wsy_ptr = ws_y_ss.data_ptr();
+    void *nres_ptr = new_residual.data_ptr();
+    void *yn_ptr = y_norm.data_ptr();
+    void *npost_ptr = new_post.data_ptr();
+    void *ncomb_ptr = new_comb.data_ptr();
+    void *npre_ptr = new_pre.data_ptr();
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("mega_mhc_a2");
+    cmd.SetCustomHandler([=]() -> int {
+        mega_mhc_a2_impl(
+            stream, x_ptr, res_ptr, pre_ptr, post_ptr, comb_ptr, w_ptr,
+            scale_ptr, base_ptr, gamma_ptr, wsp_ptr, wsy_ptr,
+            nres_ptr, yn_ptr, npost_ptr, ncomb_ptr, npre_ptr,
+            M, norm_eps_f, hc_eps_f, iters_i, do_post_i);
+        return 0;
+    });
+    cmd.Run();
+}
+#endif
+
 // LoRA kernels are also built on 310P, where the remaining direct kernels are
 // not available.
 #if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
@@ -3074,6 +3146,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
+    ops.def(
+        "mega_mhc_a2(Tensor x, Tensor residual, Tensor pre_mix, Tensor post_mix, "
+        "Tensor comb_mix, Tensor hc_fn_packed, Tensor hc_scale, Tensor hc_base, "
+        "Tensor gamma, Tensor(a!) ws_partial, Tensor(b!) ws_y_ss, "
+        "Tensor(c!) new_residual, Tensor(d!) y_norm, Tensor(e!) new_post, "
+        "Tensor(f!) new_comb, Tensor(g!) new_pre, "
+        "float norm_eps, float hc_eps, int sinkhorn_iters, bool do_hc_post) -> ()");
+    ops.impl("mega_mhc_a2", torch::kPrivateUse1, &vllm_ascend::mega_mhc_a2);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU

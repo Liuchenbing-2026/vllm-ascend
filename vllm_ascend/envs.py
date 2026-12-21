@@ -90,6 +90,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Disable the Atlas A2 direct AscendC MegaMHC kernel for DeepSeek V4.1.
+    "VLLM_ASCEND_DISABLE_MEGA_MHC_A2": lambda: _bool_env("VLLM_ASCEND_DISABLE_MEGA_MHC_A2", False),
+    # Maximum local token count (M) dispatched to the Atlas A2 MegaMHC kernel
+    # (clamped to [0, 64]); larger batches fall back to CANN hc_post/hc_pre_v3.
+    "VLLM_ASCEND_MEGA_MHC_A2_MAX_M": lambda: int(os.getenv("VLLM_ASCEND_MEGA_MHC_A2_MAX_M", "8")),
 }
 
 # end-env-vars-definition

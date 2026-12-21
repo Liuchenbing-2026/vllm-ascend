@@ -92,6 +92,7 @@ def _hash_ids_kernel(
     WRITE_MASK: tl.constexpr = False,
     BLOCKED_MASK: tl.constexpr = False,
     LAYER_FIRST: tl.constexpr = False,
+    CACHE_BLOCK_SHIFT: tl.constexpr = -1,
 ):
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
@@ -153,13 +154,19 @@ def _hash_ids_kernel(
             clamped = tl.minimum(tl.maximum(lookback, 0), max_blocks * cache_block_size - 1)
             block_row = tl.minimum(req, num_table_rows - 1)
             needs_cache = token_valid & ~in_batch & ~known
+            if CACHE_BLOCK_SHIFT >= 0:
+                blk_idx = clamped >> CACHE_BLOCK_SHIFT
+                blk_off = clamped & ((1 << CACHE_BLOCK_SHIFT) - 1)
+            else:
+                blk_idx = clamped // cache_block_size
+                blk_off = clamped % cache_block_size
             block = tl.load(
-                block_table + block_row * table_stride + (clamped // cache_block_size) * table_col_stride,
+                block_table + block_row * table_stride + blk_idx * table_col_stride,
                 needs_cache,
                 other=0,
             ).to(tl.int64)
             slot = tl.minimum(
-                tl.maximum(block * cache_block_size + clamped % cache_block_size, 0),
+                tl.maximum(block * cache_block_size + blk_off, 0),
                 num_slots - 1,
             )
             fallback = tl.load(cache + slot, needs_cache, other=0)

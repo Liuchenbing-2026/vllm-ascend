@@ -172,8 +172,10 @@ class AscendNgramHashState(NgramHashState):
         # Ascend needs the request search out of the hash body (E3); one launch
         # still covers every layer.
         req_ids = input_ids.new_empty(num_tokens, dtype=torch.int32)
-        grid = triton.cdiv(num_tokens, _HASH_BLOCK_TOKENS)
-        _REQUEST_INDEX(_request_index_args(query_start_loc, req_ids, num_tokens), (grid,))
+        req_grid = triton.cdiv(num_tokens, _HASH_BLOCK_TOKENS)
+        _REQUEST_INDEX(_request_index_args(query_start_loc, req_ids, num_tokens), (req_grid,))
+        hash_block_t = 1
+        hash_grid = triton.cdiv(num_tokens, hash_block_t)
         _HASH_IDS(
             self._hash_launch_args(
                 input_ids,
@@ -192,8 +194,9 @@ class AscendNgramHashState(NgramHashState):
                 mask_out=mask_out,
                 blocked_mask=blocked_mask,
                 layer_first=layer_first,
+                block_t=hash_block_t,
             ),
-            (grid, num_layers),
+            (hash_grid, num_layers),
         )
         return output
 
@@ -254,6 +257,7 @@ class AscendNgramHashState(NgramHashState):
         mask_out=None,
         blocked_mask=False,
         layer_first=False,
+        block_t=_HASH_BLOCK_TOKENS,
     ):
         num_heads = self.primes.shape[-1]
         # Compile-only inputs need pointer dtypes, while forward uses the
@@ -288,7 +292,7 @@ class AscendNgramHashState(NgramHashState):
             cache_block_size=self.block_size,
             MAX_NGRAM=self.multipliers.shape[-1],
             num_heads=num_heads,
-            BLOCK_T=_HASH_BLOCK_TOKENS,
+            BLOCK_T=block_t,
             BLOCK_H=triton.next_power_of_2(num_heads),
             dead_id=DEAD_ID,
             lookback_depth=lookback_token_ids.shape[1],
@@ -305,5 +309,10 @@ class AscendNgramHashState(NgramHashState):
             WRITE_MASK=mask_out is not None,
             BLOCKED_MASK=blocked_mask,
             LAYER_FIRST=layer_first,
+            CACHE_BLOCK_SHIFT=(
+                self.block_size.bit_length() - 1
+                if self.block_size > 0 and (self.block_size & (self.block_size - 1)) == 0
+                else -1
+            ),
             num_warps=4,
         )

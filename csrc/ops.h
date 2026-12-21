@@ -88,4 +88,29 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+
+    extern void mega_mhc_a2_impl(
+        void *stream,
+        void *x,
+        void *residual,
+        void *pre_mix,
+        void *post_mix,
+        void *comb_mix,
+        void *hc_fn_packed,
+        void *hc_scale,
+        void *hc_base,
+        void *gamma,
+        void *ws_partial,
+        void *ws_y_ss,
+        void *new_residual,
+        void *y_norm,
+        void *new_post,
+        void *new_comb,
+        void *new_pre,
+        int32_t M,
+        float norm_eps,
+        float hc_eps,
+        int32_t sinkhorn_iters,
+        int32_t do_hc_post);
+
 }
