@@ -790,7 +790,7 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
     )
 
     with (
-        patch("vllm_ascend.ops.fused_moe.token_dispatcher.validate_quant_moe_lora_activation_input") as mock_validate,
+        patch("vllm_ascend.lora.quant_moe.validate_quant_moe_lora_activation_input") as mock_validate,
         patch(
             "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
             return_value=init_routing_output,

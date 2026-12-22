@@ -30,6 +30,12 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.platforms import current_platform
 
+from vllm_ascend.lora.deepseek_v41 import configure_deepseek_v41_lora_model
+from vllm_ascend.lora.dsa import (
+    FLASHMLA_FUSED_WO_LORA_UNSUPPORTED_REASON,
+    rebind_dsa_projection_layers,
+    tag_dsa_lora_constraints,
+)
 from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
@@ -55,6 +61,8 @@ def _get_unsupported_lora_module_reason(
     explicit_reason = getattr(source_layer, "_ascend_lora_unsupported_reason", None)
     if explicit_reason:
         return str(explicit_reason)
+    if getattr(source_layer, "_flashmla_fused_wo", False):
+        return FLASHMLA_FUSED_WO_LORA_UNSUPPORTED_REASON
 
     n_local_groups = getattr(source_layer, "_ascend_dsa_n_local_groups", None)
     if n_local_groups is not None:
@@ -775,12 +783,22 @@ def _rebind_aliased_moe_gates(adapter_manager) -> None:
                 target._gate = wrapped_gate
 
 
+def prepare_model_for_lora(model: nn.Module) -> None:
+    """Attach Ascend model-specific LoRA metadata and topology tags before wrapping."""
+    configure_deepseek_v41_lora_model(model)
+    tag_dsa_lora_constraints(model)
+
+
 def install_dp_moe_lora_load_guard(lora_manager) -> None:
-    """Install Ascend LoRA load guards, aliased MoE gate rebinding, and EP load sync."""
+    """Install Ascend LoRA load guards, aliased MoE/DSA rebinding, and EP load sync."""
     adapter_manager = getattr(lora_manager, "_adapter_manager", None)
     if adapter_manager is None:
         return
+    model = getattr(adapter_manager, "model", None)
+    if model is not None:
+        configure_deepseek_v41_lora_model(model)
     _rebind_aliased_moe_gates(adapter_manager)
+    rebind_dsa_projection_layers(adapter_manager)
 
     if _has_ep_moe_lora_modules(adapter_manager):
         orig_merge = getattr(adapter_manager, "_create_merged_loras_inplace", None)

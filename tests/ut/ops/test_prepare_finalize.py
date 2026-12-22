@@ -353,7 +353,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
             with (
                 patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2),
                 patch.object(pf, "get_tensor_model_parallel_rank", return_value=tp_rank),
-                patch.object(pf, "is_forward_context_available", return_value=False),
+                patch("vllm_ascend.lora.fused_moe.is_forward_context_available", return_value=False),
             ):
                 layer = PrepareAndFinalizeWithAll2All(self.moe_config)
                 layer.set_lora_context(ctx)
@@ -639,9 +639,11 @@ class TestSequenceParallelPCP(unittest.TestCase):
         ctx = _pf_lctx(active={10}, loaded={10}, ep_slots={10}, tokens=g_toks, use_ep=True)
         g_all = torch.tensor(g_toks, dtype=torch.long).repeat(2)
         with (
-            patch.object(pf, "is_forward_context_available", return_value=True),
-            patch.object(pf, "get_forward_context", return_value=SimpleNamespace(dp_metadata=object())),
-            patch.object(pf, "get_ep_group", return_value=SimpleNamespace(world_size=4, rank_in_group=3)),
+            patch("vllm_ascend.lora.fused_moe.is_forward_context_available", return_value=True),
+            patch("vllm_ascend.lora.fused_moe.get_forward_context", return_value=SimpleNamespace(dp_metadata=object())),
+            patch(
+                "vllm_ascend.lora.fused_moe.get_ep_group", return_value=SimpleNamespace(world_size=4, rank_in_group=3)
+            ),
             patch("vllm_ascend.ops.register_custom_ops._get_ep_local_sizes", return_value=[3, 2, 3, 2]),
         ):
             _, gather = _prepare(ctx, 2, [torch.randn(10, 4), torch.randn(10, 2), g_all])

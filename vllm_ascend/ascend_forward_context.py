@@ -378,24 +378,6 @@ def get_mc2_mask():
     return _reserved_mc2_mask
 
 
-def _is_uneven_ep_experts(vllm_config: VllmConfig, ep_size: int, is_draft_model: bool = False) -> bool:
-    """Return True when EP splits global experts unevenly across ranks."""
-    model_config = getattr(vllm_config, "model_config", None)
-    if is_draft_model:
-        draft_cfg = getattr(getattr(vllm_config, "speculative_config", None), "draft_model_config", None)
-        if draft_cfg is not None:
-            model_config = draft_cfg
-    get_num_experts = getattr(model_config, "get_num_experts", None)
-    num_experts = get_num_experts() if callable(get_num_experts) else 0
-    return (
-        isinstance(ep_size, int)
-        and isinstance(num_experts, int)
-        and ep_size > 1
-        and num_experts > 0
-        and num_experts % ep_size != 0
-    )
-
-
 def _select_capacity_and_expert_density_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -523,21 +505,20 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
+    lora_comm_type = None
+    if lora_config is not None and vllm_config.parallel_config.enable_expert_parallel and get_ep_group().world_size > 1:
+        from vllm_ascend.lora.fused_moe import select_lora_moe_comm_method
+
+        lora_comm_type = select_lora_moe_comm_method(
+            vllm_config,
+            get_ep_group().world_size,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+            is_draft_model=is_draft_model,
+        )
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and _is_uneven_ep_experts(vllm_config, get_ep_group().world_size, is_draft_model):
-        # Uneven EP cannot reshape AllToAll per-expert counts into (ep_size, local_num_experts);
-        # routed-expert LoRA is skipped while attention/shared-expert LoRA stays on AllGather.
-        moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and getattr(vllm_config.parallel_config, "data_parallel_size", 1) == 1:
-        # vLLM 0.34 and draft multi-step decode pass NONE while recording
-        # FULL graphs. Only the recording stream captures AlltoAllV's host wait.
-        full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL or (
-            cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
-        )
-        # MC2 and FusedMC2 lack the routed expert LoRA hooks; DP > 1 skips
-        # routed-expert LoRA wrapping and keeps the hardware policy.
-        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
+    elif lora_comm_type is not None:
+        moe_comm_type = lora_comm_type
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

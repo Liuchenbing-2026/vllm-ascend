@@ -57,6 +57,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 )
 from vllm_ascend.distributed.parallel_state import get_otp_group
 from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
+from vllm_ascend.lora.dsa import (
+    apply_dsa_wo_a_lora_delta,
+    assert_dsa_wo_b_oproj_tp_supported,
+    dsa_prolog_uses_lora,
+    is_lora_wrapped,
+)
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
@@ -238,30 +244,6 @@ def _is_w8a8_dynamic(linear) -> bool:
         return False
     inner_method = getattr(quant_method, "quant_method", None)
     return isinstance(inner_method, AscendW8A8DynamicLinearMethod)
-
-
-def _is_lora_wrapped(linear) -> bool:
-    """Return whether ``linear`` is wrapped by LoRA and must not bypass ``forward``."""
-    from vllm.lora.layers.base import BaseLayerWithLoRA
-
-    return isinstance(linear, BaseLayerWithLoRA)
-
-
-def _wo_a_needs_lora_delta(wo_a) -> bool:
-    """Return whether ``wo_a`` owes a LoRA delta for the current batch."""
-    if not _is_lora_wrapped(wo_a):
-        return False
-    punica_wrapper = getattr(wo_a, "punica_wrapper", None)
-    if punica_wrapper is None or getattr(punica_wrapper, "no_lora", False):
-        return False
-    layer_slots = getattr(wo_a, "_lora_slots", None)
-    if layer_slots is not None:
-        if not layer_slots:
-            return False
-        active_slots = getattr(punica_wrapper, "active_lora_slots", None)
-        if active_slots is not None and not layer_slots.intersection(active_slots):
-            return False
-    return True
 
 
 def _dsa_layout_kv(vllm_config: VllmConfig) -> str:
@@ -2295,64 +2277,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             self.n_local_groups,
             self.support_fp8_attention,
         )
-        return self._add_wo_a_lora_delta(o_proj_input, output)
-
-    def _add_wo_a_lora_delta(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
-        """Apply the LoRA delta bypassed by the grouped ``wo_a`` matmul."""
-        if not _wo_a_needs_lora_delta(self.wo_a):
-            return output
-        from vllm.lora.layers import ColumnParallelLinearWithShardedLoRA
-
-        if isinstance(self.wo_a, ColumnParallelLinearWithShardedLoRA):
-            raise NotImplementedError(
-                "LoRA on wo_a does not support --fully-sharded-loras. "
-                "Disable --fully-sharded-loras or drop wo_a from the adapter."
-            )
-        if oproj_tp_enable() or self.n_local_groups != 1:
-            raise NotImplementedError(
-                "LoRA on wo_a requires a single local o_proj group per rank "
-                f"(got n_local_groups={self.n_local_groups}, "
-                f"fine-grained o_proj TP={oproj_tp_enable()}). Use TP equal to "
-                "o_groups, or drop wo_a from the adapter."
-            )
-
-        num_tokens = output.shape[0]
-        flat_output = self.wo_a._apply_lora_to_output(
-            o_proj_input.reshape(num_tokens, -1),
-            output.reshape(num_tokens, -1),
-        )
-        return flat_output.view_as(output)
-
-    def sync_projection_layers(self, attn_module) -> None:
-        """Re-bind cached projection references after LoRA wraps the attention module."""
-        rebound_qkv = False
-        for name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
-            live = getattr(attn_module, name, None)
-            if live is not None and live is not getattr(self, name, None):
-                setattr(self, name, live)
-                if name in ("wq_a", "wq_b", "wkv"):
-                    rebound_qkv = True
-        if getattr(self, "pcp_q_projection_overlap", False) and self._prolog_uses_lora():
-            self.pcp_q_projection_overlap = False
-        if not rebound_qkv:
-            return
-        for name, cv_attr in (("wq_a", "cv_wq_a"), ("wkv", "cv_wkv"), ("wq_b", "cv_wq_b")):
-            layer = getattr(self, name, None)
-            if hasattr(layer, "quant_method"):
-                setattr(self, cv_attr, CVLinearWrapper(layer))
-
-    def _prolog_uses_lora(self) -> bool:
-        indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
-        return (
-            _is_lora_wrapped(getattr(self, "wq_a", None))
-            or _is_lora_wrapped(getattr(self, "wkv", None))
-            or _is_lora_wrapped(getattr(self, "wq_b", None))
-            or _is_lora_wrapped(indexer_wq_b)
-        )
+        return apply_dsa_wo_a_lora_delta(self.wo_a, o_proj_input, output, n_local_groups=self.n_local_groups)
 
     def _dsv4_overlap_enabled(self) -> bool:
         """Multi-stream overlap reads ``weight`` directly, so adapters disable it."""
-        return self.multistream_dsv4_dsa_overlap and not self._prolog_uses_lora()
+        return self.multistream_dsv4_dsa_overlap and not dsa_prolog_uses_lora(self)
 
     def reserve_oproj_buffers(self, device: torch.device, dtype: torch.dtype) -> None:
         """Reserve graph-stable OTP storage before KV cache capacity is measured."""
@@ -2383,7 +2312,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     @staticmethod
     def _can_bypass_module_call(layer: Any) -> bool:
         """Return whether calling ``layer.custom_op.apply_into`` directly preserves module semantics."""
-        if _is_lora_wrapped(layer):
+        if is_lora_wrapped(layer):
             return False
         if not isinstance(layer, nn.Module):
             return True
@@ -2454,11 +2383,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # Quantization stays after all-to-all; communication buffers keep their input dtype.
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(oproj_tp_size * exchange_num_tokens, -1)
-            if _is_lora_wrapped(self.wo_b):
-                raise NotImplementedError(
-                    "LoRA on wo_b does not support fine-grained o_proj TP. "
-                    "Disable fine-grained o_proj TP or drop wo_b from the adapter."
-                )
+            assert_dsa_wo_b_oproj_tp_supported(self.wo_b)
             o_proj_output = self.wo_b(o_proj_input)
             # reduce_scatter via a raw dist collective into an address-stable
             # static buffer. oproj_group.reduce_scatter is a list-based wrapper
@@ -2602,8 +2527,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         share_hs_quant = (
             _is_w8a8_dynamic(self.wq_a)
             and _is_w8a8_dynamic(self.wkv)
-            and not _is_lora_wrapped(self.wq_a)
-            and not _is_lora_wrapped(self.wkv)
+            and not is_lora_wrapped(self.wq_a)
+            and not is_lora_wrapped(self.wkv)
         )
         if share_hs_quant:
             hs_int8, hs_pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
@@ -2620,7 +2545,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         # q
         indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
-        if _is_w8a8_dynamic(self.wq_b) and not _is_lora_wrapped(self.wq_b) and not _is_lora_wrapped(indexer_wq_b):
+        if _is_w8a8_dynamic(self.wq_b) and not is_lora_wrapped(self.wq_b) and not is_lora_wrapped(indexer_wq_b):
             qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
                 q_a, self.q_norm.weight, epsilon=self.eps
             )

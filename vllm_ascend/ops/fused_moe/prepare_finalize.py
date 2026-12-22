@@ -44,6 +44,7 @@ from vllm_ascend.lora.fused_moe import (
     should_exchange_all2all_lora_indices,
     should_gather_allgather_lora_indices,
     should_use_unfused_quant_moe_for_lora,
+    slice_ep_sp_lora_indices,
     slice_local_lora_indices,
 )
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
@@ -53,33 +54,6 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
-
-
-def _slice_ep_sp_lora_indices(
-    lora_context,
-    local_sp_tokens: int,
-    tp_size: int,
-    tp_rank: int,
-    device: torch.device,
-) -> torch.Tensor:
-    """Slice local SP-shard per-token LoRA indices respecting uneven EP SP layouts."""
-    total_sp_tokens, sp_offset = local_sp_tokens * tp_size, tp_rank * local_sp_tokens
-    if tp_size > 1 and is_forward_context_available():
-        dp_metadata = get_forward_context().dp_metadata
-        if dp_metadata is not None:
-            from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
-
-            ep_group = get_ep_group()
-            local_sizes = _get_ep_local_sizes(dp_metadata, ep_group)
-            if local_sizes is not None:
-                group_start = (ep_group.rank_in_group // tp_size) * tp_size
-                sp_sizes = local_sizes[group_start : group_start + tp_size]
-                if len(sp_sizes) == tp_size and 0 <= tp_rank < tp_size and sp_sizes[tp_rank] == local_sp_tokens:
-                    total_sp_tokens, sp_offset = sum(sp_sizes), sum(sp_sizes[:tp_rank])
-    lora_indices = slice_local_lora_indices(lora_context, num_tokens=total_sp_tokens, device=device)
-    if tp_size > 1:
-        lora_indices = lora_indices[sp_offset : sp_offset + local_sp_tokens]
-    return lora_indices.contiguous()
 
 
 class PrepareAndFinalize(ABC):
@@ -196,7 +170,7 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         padded_hidden_states_shape = hidden_states.shape
         if self.replace_allreduce:
             if should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type):
-                self.lora_context.split_lora_indices = _slice_ep_sp_lora_indices(
+                self.lora_context.split_lora_indices = slice_ep_sp_lora_indices(
                     self.lora_context, hidden_states.shape[0], self.tp_size, self.tp_rank, hidden_states.device
                 )
         else:
@@ -595,7 +569,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(pertoken_scale)
 
         if should_gather_allgather_lora_indices(self.lora_context):
-            lora_indices = _slice_ep_sp_lora_indices(
+            lora_indices = slice_ep_sp_lora_indices(
                 self.lora_context,
                 local_sp_tokens,
                 get_tensor_model_parallel_world_size(),

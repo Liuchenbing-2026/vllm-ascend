@@ -771,12 +771,11 @@ class NPUModelRunner(GPUModelRunner):
         vllm_config: VllmConfig,
         device: torch.device,
     ) -> torch.nn.Module:
-        # Install a load-time guard rejecting routed-expert adapters when MoE
-        # LoRA wrapping was skipped under DP > 1; no-op when DP == 1 or LoRA is off.
+        from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard, prepare_model_for_lora
+
+        prepare_model_for_lora(model)
         model = super().load_lora_model(model, vllm_config, device)
         if getattr(self, "lora_manager", None) is not None:
-            from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard
-
             install_dp_moe_lora_load_guard(self.lora_manager)
         return model
 

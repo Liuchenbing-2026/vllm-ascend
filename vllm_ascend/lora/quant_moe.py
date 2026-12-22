@@ -22,6 +22,7 @@ need scheme-specific dtype checks.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -95,6 +96,47 @@ def _get_quant_moe_lora_impl(quant_type: QuantType) -> QuantMoELoRAImpl:
             f"{quant_type.name}. Registered quant types: {supported or 'none'}."
         )
     return impl
+
+
+def quant_moe_output_dtype(
+    mlp_compute_input: MoEMlpComputeInput,
+    quant_method,
+    *,
+    is_w4a8: bool = False,
+) -> torch.dtype:
+    """Resolve the unified floating-point output dtype across all EP ranks."""
+    quant_type = getattr(getattr(mlp_compute_input, "quant", None), "quant_type", None)
+    if is_w4a8 or quant_type == QuantType.W4A8:
+        return torch.bfloat16
+    weights = getattr(mlp_compute_input, "weights", None)
+    layer = getattr(mlp_compute_input, "layer", None)
+    if quant_method is not None and layer is not None:
+        get_mlp_weights = getattr(quant_method, "get_mlp_weights", None)
+        if callable(get_mlp_weights):
+            with suppress(NotImplementedError):
+                weights = get_mlp_weights(layer)
+    w2_scale = getattr(weights, "w2_scale", None)
+    scale_tensor = w2_scale[0] if isinstance(w2_scale, (list, tuple)) and w2_scale else w2_scale
+    if isinstance(scale_tensor, torch.Tensor) and scale_tensor.is_floating_point():
+        return scale_tensor.dtype
+    hidden_states = mlp_compute_input.hidden_states
+    return hidden_states.dtype if hidden_states.is_floating_point() else torch.bfloat16
+
+
+def empty_quant_moe_lora_output(
+    mlp_compute_input: MoEMlpComputeInput,
+    quant_method,
+    *,
+    is_w4a8: bool = False,
+) -> torch.Tensor:
+    """Return an empty MoE output tensor matching the unified EP floating-point dtype."""
+    hidden_states = mlp_compute_input.hidden_states
+    out_dtype = quant_moe_output_dtype(mlp_compute_input, quant_method, is_w4a8=is_w4a8)
+    return (
+        hidden_states
+        if hidden_states.dtype == out_dtype
+        else hidden_states.new_empty(hidden_states.shape, dtype=out_dtype)
+    )
 
 
 def quant_apply_mlp_with_moe_lora(
@@ -208,15 +250,10 @@ def _apply_dynamic_int8_moe_lora(
         raise AssertionError("Quantized MoE LoRA requires AllGather routing metadata (expanded_row_idx and topk_ids).")
     if hidden_states.shape[0] == 0:
         # Empty EP rank: skip NPU kernels while preserving shared-activation milestone
-        # and matching the BF16 output dtype produced by active W4A8 ranks.
+        # and matching the floating-point output dtype produced by active ranks.
         if lora_context is not None:
             reset_lora_indices(lora_context)
-        empty_out = (
-            hidden_states.new_empty(hidden_states.shape, dtype=torch.bfloat16)
-            if is_w4a8 and hidden_states.dtype != torch.bfloat16
-            else hidden_states
-        )
-        return empty_out, _maybe_record_event()
+        return empty_quant_moe_lora_output(mlp_compute_input, quant_method, is_w4a8=is_w4a8), _maybe_record_event()
 
     from vllm_ascend.device.device_op import DeviceOperator
 

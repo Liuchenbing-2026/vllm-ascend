@@ -564,6 +564,8 @@ def test_packed_single_lora_matmul(add_inputs: bool) -> None:
 
 
 _LORA_MODULES = (
+    "vllm_ascend.lora.deepseek_v41",
+    "vllm_ascend.lora.dsa",
     "vllm_ascend.lora.lora_ops",
     "vllm_ascend.lora.fused_moe",
     "vllm_ascend.lora.utils",
@@ -1647,7 +1649,7 @@ def test_ep_atomic_activation_respects_pinned_lru_slots() -> None:
     ):
         r1, r2, r3, r4 = (LoRARequest(f"a{i}", i, f"/t/{i}") for i in (1, 2, 3, 4))
         # 1. Single-slot all-pinned: fails BEFORE Stage A, leaving pinned slot 0 weights and cache untouched.
-        ws1, moes1, lins1 = _build(max_loras=1, max_cpu=2, fail_ids=set())
+        ws1, moes1, linears1 = _build(max_loras=1, max_cpu=2, fail_ids=set())
         assert _pair_add(ws1, r1) == [None, None]
         for wm in ws1:
             wm._adapter_manager.pin_adapter(1)
@@ -1656,12 +1658,12 @@ def test_ep_atomic_activation_respects_pinned_lru_slots() -> None:
         for idx in (0, 1):
             assert ws1[idx]._adapter_manager.lora_index_to_id == [1]
             assert 1 in ws1[idx]._adapter_manager._active_adapters.pinned_items
-            assert lins1[idx].slots == [1] and moes1[idx]._ep_lora_slots == {0}
+            assert linears1[idx].slots == [1] and moes1[idx]._ep_lora_slots == {0}
 
         # 2. Two-slot partial-pinned (ID=1 pinned at slot 0, ID=2 unpinned at slot 1):
         #    ID=3 evicts unpinned slot 1 (preserving ID=1 at slot 0); failed ID=4 rolls back slot 1 only.
         fail_ids: set[int] = {4}
-        ws2, moes2, lins2 = _build(max_loras=2, max_cpu=4, fail_ids=fail_ids)
+        ws2, moes2, linears2 = _build(max_loras=2, max_cpu=4, fail_ids=fail_ids)
         assert _pair_add(ws2, r1) == [None, None]
         assert _pair_add(ws2, r2) == [None, None]
         for wm in ws2:
@@ -1670,17 +1672,17 @@ def test_ep_atomic_activation_respects_pinned_lru_slots() -> None:
         for idx in (0, 1):
             assert ws2[idx]._adapter_manager.lora_index_to_id == [1, 3]
             assert set(ws2[idx]._adapter_manager._active_adapters.keys()) == {1, 3}
-            assert lins2[idx].slots == [1, 3] and moes2[idx]._ep_lora_slots == {0, 1}
+            assert linears2[idx].slots == [1, 3] and moes2[idx]._ep_lora_slots == {0, 1}
         errs4 = _pair_add(ws2, r4)
         assert all(isinstance(e, RuntimeError) for e in errs4)
         for idx in (0, 1):
             assert ws2[idx]._adapter_manager.lora_index_to_id == [1, None]
             assert 1 in ws2[idx]._adapter_manager._active_adapters.pinned_items
-            assert lins2[idx].slots == [1, 0] and moes2[idx]._ep_lora_slots == {0}
+            assert linears2[idx].slots == [1, 0] and moes2[idx]._ep_lora_slots == {0}
 
         # 3. Batch capacity with pinned={1} and max_loras=2:
         #    batch {2,3} fails fast before mutating cache/weights; {1,3} and {3} succeed with valid Punica mappings.
-        ws3, moes3, lins3 = _build(max_loras=2, max_cpu=3, fail_ids=set())
+        ws3, moes3, linears3 = _build(max_loras=2, max_cpu=3, fail_ids=set())
         for req in (r1, r2):
             assert _pair_add(ws3, req) == [None, None]
         for wm in ws3:
@@ -1708,7 +1710,7 @@ def test_ep_atomic_activation_respects_pinned_lru_slots() -> None:
         assert all(isinstance(e, RuntimeError) for e in errs_cap)
         for idx in (0, 1):
             assert ws3[idx]._adapter_manager.lora_index_to_id == [1, 3]
-            assert lins3[idx].slots == [1, 3] and moes3[idx]._ep_lora_slots == {0, 1}
+            assert linears3[idx].slots == [1, 3] and moes3[idx]._ep_lora_slots == {0, 1}
         assert _pair_apply(ws3, {r1, r3}) == [None, None]
         assert _pair_apply(ws3, {r3}) == [None, None]
         for idx in (0, 1):

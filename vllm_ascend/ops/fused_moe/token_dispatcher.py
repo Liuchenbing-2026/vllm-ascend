@@ -36,14 +36,12 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.lora.fused_moe import (
     all2all_lora_indices,
-    has_collective_moe_lora,
     has_lora,  # noqa: F401
     postprocess_lora_indices,
     preprocess_lora_indices,
+    should_dispatch_with_quant_for_lora,
     should_exchange_all2all_lora_indices,
-    should_use_unfused_quant_moe_for_lora,
 )
-from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEAllGatherCombineMetadata,
     MoEAllToAllCombineMetadata,
@@ -81,22 +79,6 @@ class MoETokenDispatcher(ABC, Generic[TMoECombineMetadata]):
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
-
-    def _dispatch_with_quant(self, inputs: MoETokenDispatchInput, with_quant: bool) -> bool:
-        # Keep all EP ranks aligned: quantized LoRA/unfused batches stay
-        # floating-point across dispatch, MLP, and combine.
-        quant_type = inputs.quant.quant_type
-        if inputs.quant.is_quant and (
-            has_collective_moe_lora(self.lora_context)
-            or should_use_unfused_quant_moe_for_lora(self.lora_context, quant_type)
-        ):
-            validate_quant_moe_lora_activation_input(
-                quant_type=quant_type,
-                hidden_states=inputs.hidden_states,
-                dynamic_scale=inputs.routing.pertoken_scale,
-            )
-            return False
-        return with_quant
 
     @property
     def ep_group(self):
@@ -403,7 +385,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
-        with_quant = self._dispatch_with_quant(token_dispatch_input, with_quant)
+        with_quant = should_dispatch_with_quant_for_lora(self.lora_context, token_dispatch_input, with_quant)
         is_mxfp = token_dispatch_input.quant.is_mxfp
         hidden_states = token_dispatch_input.hidden_states
         topk_weights = token_dispatch_input.topk_weights
@@ -576,7 +558,9 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         token_dispatch_input: MoETokenDispatchInput,
     ):
         use_mxfp_quant = token_dispatch_input.quant.is_mxfp
-        with_quant = self._dispatch_with_quant(token_dispatch_input, token_dispatch_input.quant.dispatch_with_quant)
+        with_quant = should_dispatch_with_quant_for_lora(
+            self.lora_context, token_dispatch_input, token_dispatch_input.quant.dispatch_with_quant
+        )
         quant_type = token_dispatch_input.quant.quant_type
         dst_type = token_dispatch_input.quant.get_dst_type
         hidden_states = token_dispatch_input.hidden_states

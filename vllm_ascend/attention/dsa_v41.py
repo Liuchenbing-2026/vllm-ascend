@@ -35,7 +35,6 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
-    _is_lora_wrapped,
     build_dspark_swa_indices,
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
@@ -54,6 +53,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.lora.dsa import dsa_prolog_uses_lora
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
@@ -92,14 +92,6 @@ def dsa_v41_forward(
     """Execute V4.1 attention behind an explicit graph side-effect boundary."""
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
-    # LoRA activation swaps the linear modules in the model tree after the V1
-    # projection impl was built. ``dsa_forward`` re-binds its cached references
-    # on every call, but V4.1 runs through this boundary instead, so without the
-    # same refresh the O projection keeps reading the base layer and the
-    # adapter is dropped silently (``__getattr__`` still answers ``weight``).
-    sync_projection_layers = getattr(attn.dsa_attn.dsa_attn.impl, "sync_projection_layers", None)
-    if sync_projection_layers is not None:
-        sync_projection_layers(attn)
     if activation is None:
         attn.v41_impl.forward(attn, None, hidden_states, output)
     else:
@@ -451,38 +443,16 @@ class AscendDSAV41Impl:
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
-    @staticmethod
-    def _prolog_uses_lora(attn) -> bool:
-        """True when Q/KV or indexer prolog projections owe an adapter delta.
-
-        The overlapped and fused QW paths read base weights directly and never
-        run the LoRA wrapper's ``forward``. V4.1 resolves its projections from
-        the live attention module instead of caching them, so the check has to
-        happen per call rather than once at construction time like ``dsa_v1``
-        does.
-        """
-        indexer = getattr(attn, "indexer", None)
-        return any(
-            _is_lora_wrapped(layer)
-            for layer in (
-                getattr(attn, "wq_a", None),
-                getattr(attn, "wq_b", None),
-                getattr(attn, "wkv", None),
-                getattr(indexer, "wq_b", None),
-                getattr(indexer, "weights_proj", None),
-            )
-        )
-
     def _overlap_enabled(self, attn) -> bool:
         """Multi-stream overlap reads ``weight`` directly, so adapters disable it."""
-        return self.multistream_dsv4_dsa_overlap and not self._prolog_uses_lora(attn)
+        return self.multistream_dsv4_dsa_overlap and not dsa_prolog_uses_lora(attn)
 
     def _use_fused_prologue_qw(self, attn) -> bool:
         """True when main Q and indexer can share pre-quantized MXFP8 ``qr``."""
         return (
             self.role.is_index_source
             and getattr(getattr(attn, "indexer", None), "fused_prologue_qw", None) is not None
-            and not self._prolog_uses_lora(attn)
+            and not dsa_prolog_uses_lora(attn)
         )
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):

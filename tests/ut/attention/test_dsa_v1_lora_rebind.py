@@ -20,9 +20,18 @@ from vllm.lora.layers import ColumnParallelLinearWithShardedLoRA
 from vllm.lora.layers.base import BaseLayerWithLoRA
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, _is_lora_wrapped
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
+from vllm_ascend.lora.dsa import (
+    apply_dsa_wo_a_lora_delta,
+    dsa_prolog_uses_lora,
+    is_lora_wrapped,
+    rebind_dsa_projection_layers,
+    sync_dsa_projection_layers,
+    tag_dsa_lora_constraints,
+)
 
 DSA_MOD = "vllm_ascend.attention.dsa_v1"
+LORA_DSA_MOD = "vllm_ascend.lora.dsa"
 
 
 class _StubLoRA(BaseLayerWithLoRA):
@@ -54,9 +63,10 @@ class TestDsaLoRAProjectionRebind(TestBase):
 
     def setUp(self):
         super().setUp()
-        p = patch(f"{DSA_MOD}.oproj_tp_enable", return_value=False)
-        p.start()
-        self.addCleanup(p.stop)
+        for target in (f"{DSA_MOD}.oproj_tp_enable", f"{LORA_DSA_MOD}.oproj_tp_enable"):
+            p = patch(target, return_value=False)
+            p.start()
+            self.addCleanup(p.stop)
 
     def _impl(self, n_local_groups=1):
         impl = object.__new__(AscendDSAImpl)
@@ -67,28 +77,55 @@ class TestDsaLoRAProjectionRebind(TestBase):
         return impl
 
     def test_rebind_idempotency_and_pcp_overlap_disable(self):
-        self.assertFalse(_is_lora_wrapped(_plain_layer()))
-        self.assertTrue(_is_lora_wrapped(_lora_wrapper()))
+        self.assertFalse(is_lora_wrapped(_plain_layer()))
+        self.assertTrue(is_lora_wrapped(_lora_wrapper()))
         impl = self._impl()
         impl.pcp_q_projection_overlap = True
         patched = SimpleNamespace(**{n: _lora_wrapper() for n in self.PROJECTIONS})
-        impl.sync_projection_layers(patched)
+        sync_dsa_projection_layers(impl, patched)
         for n in self.PROJECTIONS:
             self.assertIs(getattr(impl, n), getattr(patched, n))
         for n in ("cv_wq_a", "cv_wkv", "cv_wq_b"):
             self.assertIs(getattr(impl, n).linear, getattr(impl, n.removeprefix("cv_")))
         self.assertFalse(impl.pcp_q_projection_overlap)
         cv_refs = [getattr(impl, n) for n in ("cv_wq_a", "cv_wkv", "cv_wq_b")]
-        impl.sync_projection_layers(patched)
+        sync_dsa_projection_layers(impl, patched)
         self.assertEqual([getattr(impl, n) for n in ("cv_wq_a", "cv_wkv", "cv_wq_b")], cv_refs)
+
+        # Load-time constraint tagging and model-tree rebinding cover AscendDeepseekSparseAttention.
+        from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention
+
+        dsa_mod = object.__new__(AscendDeepseekSparseAttention)
+        torch.nn.Module.__init__(dsa_mod)
+        base_projs = {n: torch.nn.Linear(4, 4, bias=False) for n in self.PROJECTIONS}
+        for n, layer in base_projs.items():
+            setattr(dsa_mod, n, layer)
+            layer.quant_method = None
+            layer.gather_output = False
+        dsa_mod.n_local_groups = 4
+        load_impl = self._impl(n_local_groups=4)
+        for n, layer in base_projs.items():
+            setattr(load_impl, n, layer)
+        dsa_mod.dsa_attn = SimpleNamespace(impl=load_impl)
+        model = SimpleNamespace(modules=lambda: [dsa_mod])
+
+        tag_dsa_lora_constraints(model)
+        self.assertEqual(base_projs["wo_a"]._ascend_dsa_n_local_groups, 4)
+        self.assertTrue(base_projs["wo_b"]._ascend_dsa_wo_b)
+
+        wrapped_projs = {n: _lora_wrapper(base_layer=layer) for n, layer in base_projs.items()}
+        rebind_dsa_projection_layers(SimpleNamespace(model=model, modules=wrapped_projs))
+        for n in self.PROJECTIONS:
+            self.assertIs(getattr(dsa_mod, n), wrapped_projs[n])
+            self.assertIs(getattr(load_impl, n), wrapped_projs[n])
 
     def test_wo_a_delta_skip_small_m_and_runtime_guards(self):
         x, out = torch.zeros(4, 2, 8), torch.zeros(4, 2, 8)
-        self.assertIs(self._impl()._add_wo_a_lora_delta(x, out), out)
+        self.assertIs(apply_dsa_wo_a_lora_delta(self._impl().wo_a, x, out, n_local_groups=1), out)
         impl_idle = self._impl(n_local_groups=2)
         impl_idle.wo_a = _lora_wrapper(punica_wrapper=SimpleNamespace(no_lora=True))
-        with patch(f"{DSA_MOD}.oproj_tp_enable", return_value=True):
-            self.assertIs(impl_idle._add_wo_a_lora_delta(x, out), out)
+        with patch(f"{LORA_DSA_MOD}.oproj_tp_enable", return_value=True):
+            self.assertIs(apply_dsa_wo_a_lora_delta(impl_idle.wo_a, x, out, n_local_groups=2), out)
 
         # A wq_a-only adapter activates the batch (no_lora=False) while wo_a has no loaded slot.
         impl_wq_only = self._impl(n_local_groups=2)
@@ -96,9 +133,9 @@ class TestDsaLoRAProjectionRebind(TestBase):
             punica_wrapper=SimpleNamespace(no_lora=False, active_lora_slots={0}),
             _lora_slots=set(),
         )
-        self.assertIs(impl_wq_only._add_wo_a_lora_delta(x, out), out)
+        self.assertIs(apply_dsa_wo_a_lora_delta(impl_wq_only.wo_a, x, out, n_local_groups=2), out)
         impl_wq_only.wo_a._lora_slots = {1}
-        self.assertIs(impl_wq_only._add_wo_a_lora_delta(x, out), out)
+        self.assertIs(apply_dsa_wo_a_lora_delta(impl_wq_only.wo_a, x, out, n_local_groups=2), out)
 
         small_impl = self._impl(n_local_groups=1)
         small_impl.support_fp8_attention = False
@@ -118,18 +155,18 @@ class TestDsaLoRAProjectionRebind(TestBase):
             bad = self._impl(n_local_groups=n_g)
             bad.wo_a = _lora_wrapper(sharded=sharded, punica_wrapper=SimpleNamespace(no_lora=False))
             with (
-                patch(f"{DSA_MOD}.oproj_tp_enable", return_value=otp),
+                patch(f"{LORA_DSA_MOD}.oproj_tp_enable", return_value=otp),
                 self.assertRaisesRegex(NotImplementedError, msg),
             ):
-                bad._add_wo_a_lora_delta(x, out)
+                apply_dsa_wo_a_lora_delta(bad.wo_a, x, out, n_local_groups=n_g)
 
     def test_prolog_lora_disables_overlap_w8a8_prequant_and_wo_b_bypass(self):
         from vllm_ascend.quantization.methods.w8a8 import AscendW8A8DynamicLinearMethod
 
         impl = self._impl()
-        self.assertTrue(not impl._prolog_uses_lora() and impl._dsv4_overlap_enabled())
+        self.assertTrue(not dsa_prolog_uses_lora(impl) and impl._dsv4_overlap_enabled())
         impl.indexer = SimpleNamespace(wq_b=_lora_wrapper())
-        self.assertTrue(impl._prolog_uses_lora() and not impl._dsv4_overlap_enabled())
+        self.assertTrue(dsa_prolog_uses_lora(impl) and not impl._dsv4_overlap_enabled())
 
         impl.wq_a = MagicMock(return_value=torch.ones(2, 8, dtype=torch.bfloat16), quant_method=None)
         impl.wkv = MagicMock(quant_method=None)

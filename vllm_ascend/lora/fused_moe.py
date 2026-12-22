@@ -30,13 +30,13 @@ the MoE wrapper is mapped.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed import get_ep_group
+from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
+from vllm.distributed import get_ep_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
@@ -45,7 +45,7 @@ from vllm.lora.layers.utils import _get_lora_device
 from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -93,7 +93,9 @@ def _collective_lora_slots(lora_context):
 def _is_lora_graph_capturing() -> bool:
     if not is_forward_context_available():
         return False
-    return bool(getattr(get_forward_context(), "capturing", False) or getattr(_EXTRA_CTX, "capturing", False))
+    ctx = get_forward_context()
+    extra = getattr(ctx, "additional_kwargs", None)
+    return bool(getattr(ctx, "capturing", False) or (isinstance(extra, dict) and extra.get("capturing", False)))
 
 
 def has_moe_lora(lora_context, *, collective: bool = False) -> bool:
@@ -184,6 +186,137 @@ def slice_local_lora_indices(
     if missing > 0:
         sliced = torch.nn.functional.pad(sliced, (0, missing), value=-1)
     return sliced.to(dtype=torch.long, device=target_device)
+
+
+def slice_ep_sp_lora_indices(
+    lora_context,
+    local_sp_tokens: int,
+    tp_size: int,
+    tp_rank: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Slice local SP-shard per-token LoRA indices respecting uneven EP SP layouts."""
+    total_sp_tokens, sp_offset = local_sp_tokens * tp_size, tp_rank * local_sp_tokens
+    if tp_size > 1 and is_forward_context_available():
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is not None:
+            from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
+
+            ep_group = get_ep_group()
+            local_sizes = _get_ep_local_sizes(dp_metadata, ep_group)
+            if local_sizes is not None:
+                group_start = (ep_group.rank_in_group // tp_size) * tp_size
+                sp_sizes = local_sizes[group_start : group_start + tp_size]
+                if len(sp_sizes) == tp_size and 0 <= tp_rank < tp_size and sp_sizes[tp_rank] == local_sp_tokens:
+                    total_sp_tokens, sp_offset = sum(sp_sizes), sum(sp_sizes[:tp_rank])
+    lora_indices = slice_local_lora_indices(lora_context, num_tokens=total_sp_tokens, device=device)
+    if tp_size > 1:
+        lora_indices = lora_indices[sp_offset : sp_offset + local_sp_tokens]
+    return lora_indices.contiguous()
+
+
+def is_uneven_ep_experts(vllm_config, ep_size: int, is_draft_model: bool = False) -> bool:
+    """Return True when EP splits global experts unevenly across ranks."""
+    model_config = getattr(vllm_config, "model_config", None)
+    if is_draft_model:
+        draft_cfg = getattr(getattr(vllm_config, "speculative_config", None), "draft_model_config", None)
+        if draft_cfg is not None:
+            model_config = draft_cfg
+    get_num_experts = getattr(model_config, "get_num_experts", None)
+    num_experts = get_num_experts() if callable(get_num_experts) else 0
+    return (
+        isinstance(ep_size, int)
+        and isinstance(num_experts, int)
+        and ep_size > 1
+        and num_experts > 0
+        and num_experts % ep_size != 0
+    )
+
+
+def select_lora_moe_comm_method(
+    vllm_config,
+    ep_size: int,
+    *,
+    cudagraph_runtime_mode: CUDAGraphMode,
+    is_draft_model: bool = False,
+) -> MoECommType | None:
+    """Select the LoRA-compatible EP MoE communication method, or None to defer to hardware policy."""
+    if is_uneven_ep_experts(vllm_config, ep_size, is_draft_model):
+        # Uneven EP cannot reshape AllToAll per-expert counts into (ep_size, local_num_experts);
+        # routed-expert LoRA is skipped while attention/shared-expert LoRA stays on AllGather.
+        return MoECommType.ALLGATHER
+    if getattr(vllm_config.parallel_config, "data_parallel_size", 1) == 1:
+        # Draft multi-step decode and graph recording can pass NONE while capturing
+        # FULL graphs; only the recording stream captures AlltoAllV's host wait.
+        full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL or (
+            cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
+        )
+        # MC2 and FusedMC2 lack routed-expert LoRA hooks.
+        return MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
+    # DP > 1 skips routed-expert LoRA wrapping and keeps the hardware policy.
+    return None
+
+
+def should_dispatch_with_quant_for_lora(lora_context, inputs, with_quant: bool) -> bool:
+    """Keep EP ranks aligned: quantized LoRA/unfused batches stay floating-point across dispatch."""
+    quant_type = inputs.quant.quant_type
+    if inputs.quant.is_quant and (
+        has_collective_moe_lora(lora_context) or should_use_unfused_quant_moe_for_lora(lora_context, quant_type)
+    ):
+        from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
+
+        validate_quant_moe_lora_activation_input(
+            quant_type=quant_type,
+            hidden_states=inputs.hidden_states,
+            dynamic_scale=inputs.routing.pertoken_scale,
+        )
+        return False
+    return with_quant
+
+
+def uses_precast_router_weight(gate: nn.Module) -> bool:
+    """Return whether ``gate`` can bypass ``forward`` via its pre-cast FP32 weight."""
+    return hasattr(gate, "weight_fp32") and not isinstance(gate, BaseLayerWithLoRA)
+
+
+def forward_router_gate_with_lora(
+    gate: nn.Module,
+    router_input: torch.Tensor,
+    *,
+    moe_config=None,
+    gathered_input: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run router gate, gathering SP shards when a LoRA wrapper needs full-batch Punica rows."""
+    if (
+        isinstance(gate, BaseLayerWithLoRA)
+        and getattr(moe_config, "is_sequence_parallel", False)
+        and moe_config.tp_group.world_size > 1
+    ):
+        tp_group = moe_config.tp_group
+        tp_size = tp_group.world_size
+        local_rows = router_input.shape[0]
+        full_input = (
+            gathered_input if gathered_input is not None else tensor_model_parallel_all_gather(router_input, dim=0)
+        )
+        total_padded = full_input.shape[0]
+        num_tokens = getattr(_EXTRA_CTX, "num_tokens", None)
+        active_rows = num_tokens if isinstance(num_tokens, int) and 0 < num_tokens <= total_padded else total_padded
+        gate_out = gate(full_input[:active_rows])
+        full_logits = gate_out[0] if isinstance(gate_out, tuple) else gate_out
+        if active_rows < total_padded:
+            pad = full_logits.new_zeros((total_padded - active_rows, full_logits.shape[-1]))
+            full_logits = torch.cat((full_logits, pad), dim=0)
+        return torch.tensor_split(full_logits, tp_size, dim=0)[tp_group.rank_in_group][:local_rows]
+    gate_out = gate(router_input)
+    return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+
+
+def has_wrapped_shared_expert_lora(layer: Any) -> bool:
+    """Return whether any shared-expert linear projection on ``layer`` is LoRA-wrapped."""
+    return layer is not None and any(
+        isinstance(getattr(layer, attr, None), BaseLayerWithLoRA)
+        for attr in ("gate_up_proj", "down_proj", "expert_gate")
+    )
 
 
 def prepare_lora_indices(

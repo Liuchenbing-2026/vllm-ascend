@@ -416,10 +416,12 @@ def test_ascend_gate_linear_wraps_rebinds_moe_runner_and_applies_fp32_lora() -> 
                 assert isinstance(wrapped_gate, expected_cls) and isinstance(wrapped_gate, BaseLayerWithLoRA)
 
                 # Rebind aliased MoERunner.gate when load guard installs.
+                from vllm_ascend.lora.fused_moe import uses_precast_router_weight
+
                 _guarded_worker(mgr)
                 runner = model.model.layers[0].mlp.experts.base_layer
                 assert runner.gate is wrapped_gate and runner._gate is wrapped_gate
-                assert not AscendMoERunner._uses_precast_router_weight(wrapped_gate)
+                assert not uses_precast_router_weight(wrapped_gate)
 
                 # Set LoRA weights and verify FP32 router logits include LoRA delta for active row only.
                 lora_a = torch.ones(8, 8, dtype=torch.bfloat16)
@@ -449,11 +451,11 @@ def test_ascend_gate_linear_wraps_rebinds_moe_runner_and_applies_fp32_lora() -> 
                     runner.moe_config.is_sequence_parallel = True
                     with (
                         patch(
-                            "vllm_ascend.ops.fused_moe.fused_moe.tensor_model_parallel_all_gather",
+                            "vllm_ascend.lora.fused_moe.tensor_model_parallel_all_gather",
                             return_value=full_x,
                         ) as mock_ag,
                         patch(
-                            "vllm_ascend.ops.fused_moe.fused_moe._EXTRA_CTX",
+                            "vllm_ascend.lora.fused_moe._EXTRA_CTX",
                             SimpleNamespace(num_tokens=3),
                         ),
                     ):
