@@ -25,6 +25,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
 from vllm.logger import logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.activation import (
     SiluAndMul,
     SiluAndMulWithClamp,
@@ -198,6 +199,7 @@ class AscendSharedExperts:
         self.situ_activation = layer.act_fn if isinstance(layer.act_fn, SituAndMul) else None
         self.quant_type = quant_type
         self.lora_context = None
+        self._force_lora_linear_path = False
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.enable_block_fp8_swiglu_mx = False
@@ -785,8 +787,17 @@ class AscendSharedExperts:
         self._megamoe_shared_parts.clear()
         self._megamoe_shared_fusion.weights = None
 
+    def _refresh_force_lora_linear_path(self) -> None:
+        """Keep wrapped shared-expert linears on ``LINEAR_WRAPPER`` for base/LoRA numeric parity."""
+        layer = getattr(self, "layer", None)
+        self._force_lora_linear_path = layer is not None and any(
+            isinstance(getattr(layer, attr, None), BaseLayerWithLoRA)
+            for attr in ("gate_up_proj", "down_proj", "expert_gate")
+        )
+
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
+        self._refresh_force_lora_linear_path()
 
     def validate_consistency(self):
         """Validate that split shared expert computation matches integrated computation."""
@@ -1106,6 +1117,7 @@ class AscendSharedExperts:
         if not self.multistream_overlap:
             return None
 
+        self._refresh_force_lora_linear_path()
         mode = self.parallel_mode()
         milestones = RoutedMoEMilestones(shared_input_ready=shared_input_ready)
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
@@ -1139,7 +1151,11 @@ class AscendSharedExperts:
         hidden_states: LinearInput,
     ) -> LinearInput:
         """Run scheme-owned Vector/AIV preparation before a stage barrier."""
-        if not self.multistream_overlap or has_lora(self.lora_context):
+        if (
+            not self.multistream_overlap
+            or has_lora(self.lora_context)
+            or getattr(self, "_force_lora_linear_path", False)
+        ):
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
             # Activation may have already quantized the Down input and scale.
@@ -1490,8 +1506,9 @@ class AscendSharedExperts:
         the generic wrapper path. Active LoRA uses the wrapper path to
         preserve its adapters.
         """
+        uses_lora_linear = has_lora(self.lora_context) or getattr(self, "_force_lora_linear_path", False)
         has_quantized_shared_without_lora = (
-            not has_lora(self.lora_context)
+            not uses_lora_linear
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
@@ -1524,7 +1541,7 @@ class AscendSharedExperts:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and (
+        if not uses_lora_linear and (
             quant_type == QuantType.W8A8MXFP or self._block_fp8_down_mx_scheme() is not None
         ):
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
@@ -1553,6 +1570,7 @@ class AscendSharedExperts:
                 "were released for MegaMoe shared-expert fusion. Reload the weights and "
                 "re-run process_weights_after_loading() before calling standalone forward."
             )
+        self._refresh_force_lora_linear_path()
         mode = self.parallel_mode()
         if submitted_gate_up is None:
             with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):

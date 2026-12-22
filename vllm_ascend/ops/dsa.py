@@ -32,6 +32,7 @@ from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.v1.attention.backend import AttentionMetadata
 
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoA
 from vllm_ascend.models.layer.attention.layer import DSAAttention
 
 
@@ -107,6 +108,8 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         self.wkv = dsa_modules.wkv
         self.kv_norm = dsa_modules.kv_norm
         self.wo_a = dsa_modules.wo_a
+        if not isinstance(self.wo_a, AscendDeepseekV4GroupedWoA):
+            self.wo_a._ascend_dsa_n_local_groups = self.n_local_groups
         self.wo_b = dsa_modules.wo_b
         self.attn_sink = dsa_modules.attn_sink
         self.indexer = dsa_modules.indexer
@@ -181,6 +184,11 @@ def dsa_forward(
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
     attn_metadata = forward_context.attn_metadata
+    # LoRA activation replaces the linear modules in the model tree after the
+    # impl was built; keep the impl's cached projections pointing at them.
+    sync_projection_layers = getattr(self.dsa_attn.impl, "sync_projection_layers", None)
+    if sync_projection_layers is not None:
+        sync_projection_layers(self)
 
     # A fully qualified LoRA target can replace only the model's canonical
     # projection, leaving this wrapper's aliases unchanged. Resolve from that
