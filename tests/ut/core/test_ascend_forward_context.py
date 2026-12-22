@@ -884,20 +884,47 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
 
 
 @pytest.mark.parametrize(
-    ("cudagraph_mode", "dp_size", "expected"),
+    ("runtime_mode", "capturing", "dp_size", "expected"),
     [
-        ("NONE", 1, MoECommType.ALLTOALL),
-        ("PIECEWISE", 1, MoECommType.ALLGATHER),
-        ("FULL_DECODE_ONLY", 1, MoECommType.ALLGATHER),
-        ("NONE", 2, MoECommType.MC2),
+        ("NONE", False, 1, MoECommType.ALLTOALL),
+        ("PIECEWISE", True, 1, MoECommType.ALLTOALL),
+        ("FULL", True, 1, MoECommType.ALLGATHER),
+        ("NONE", True, 1, MoECommType.ALLGATHER),
+        ("NONE", False, 2, MoECommType.MC2),
     ],
 )
-def test_select_moe_comm_method_lora_ep_follows_cudagraph_and_dp(monkeypatch, cudagraph_mode, dp_size, expected):
-    from vllm.config.compilation import CUDAGraphMode
-
-    assert afc._lora_ep_keeps_alltoall(SimpleNamespace()) is True
+def test_select_moe_comm_method_lora_ep_follows_cudagraph_and_dp(
+    monkeypatch, runtime_mode, capturing, dp_size, expected
+):
     _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, capacity=128, ep_world_size=8)
+    monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: capturing)
     vllm_config = _make_vllm_config(enable_expert_parallel=True, data_parallel_size=dp_size)
     vllm_config.lora_config = SimpleNamespace(max_loras=1)
-    vllm_config.compilation_config.cudagraph_mode = getattr(CUDAGraphMode, cudagraph_mode)
-    assert afc.select_moe_comm_method(16, vllm_config) == expected
+    assert afc.select_moe_comm_method(16, vllm_config, cudagraph_runtime_mode=getattr(CUDAGraphMode, runtime_mode)) == (
+        expected
+    )
+
+
+def test_select_moe_comm_method_lora_uneven_ep_forces_allgather_in_eager(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, capacity=128, ep_world_size=2)
+    for dp_size in (1, 2):
+        vllm_config = _make_vllm_config(enable_expert_parallel=True, data_parallel_size=dp_size, num_experts=5)
+        vllm_config.lora_config = SimpleNamespace(max_loras=1)
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        assert afc.select_moe_comm_method(512, vllm_config) == MoECommType.ALLGATHER
+
+    # Uneven draft MoE experts also avoid AllToAll reshape failure in eager mode.
+    vllm_config.model_config = SimpleNamespace(get_num_experts=lambda: 8)
+    vllm_config.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace(get_num_experts=lambda: 5))
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    assert afc.select_moe_comm_method(512, vllm_config, is_draft_model=True) == MoECommType.ALLGATHER
+
+    # Short-circuit: when enable_expert_parallel=False, get_ep_group() must not be touched.
+    def _fail_ep_group():
+        raise AssertionError("EP group uninitialized")
+
+    vllm_config_no_ep = _make_vllm_config(enable_expert_parallel=False, data_parallel_size=1, num_experts=0)
+    monkeypatch.setattr(afc, "get_ep_group", _fail_ep_group)
+    assert afc.select_moe_comm_method(16, vllm_config_no_ep) == MoECommType.ALLGATHER

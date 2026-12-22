@@ -314,7 +314,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
         y_org = y
         y = y.view(-1, y.shape[-1])
-        if w_t_all.is_floating_point() and x.dtype != w_t_all.dtype:
+        if not self._use_triton_lora and w_t_all.is_floating_point() and x.dtype != w_t_all.dtype:
             x = x.to(w_t_all.dtype)
         shrink_fun: Callable = self._shrink_prefill if self._use_sgmv() else self._shrink_decode
         shrink_fun(y, x, w_t_all, scale)
@@ -656,7 +656,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         Python-level branching needed.
         """
         del sorted_token_ids, num_tokens_post_padded, max_lora_rank
-        del shrink_config, expand_config, fully_sharded
+        del shrink_config, expand_config
+        if fully_sharded:
+            raise NotImplementedError("Ascend fused MoE LoRA does not support fully_sharded_loras with tp_size > 1.")
         assert top_k_num == 1, "Ascend MoE LoRA v1 expects pre-expanded rows (top_k_num=1)."
         if not lora_a_stacked or not lora_b_stacked:
             return
@@ -706,7 +708,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             shrink_idx = shared_idx if a.shape[1] == 1 else per_expert_idx
             expand_idx = shared_idx if b.shape[1] == 1 else per_expert_idx
 
-            x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
+            x_in = (
+                x2d
+                if self._use_triton_lora or not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype
+                else x2d.to(a_flat.dtype)
+            )
             self.bgmv_shrink(x_in, a_flat, shrink_out, shrink_idx, 1.0)
 
             delta = shrink_out
@@ -797,7 +803,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
             warmup_logits(x, lora_a_stacked, buffer, lora_b_stacked, y, scale)
         x_in = x
-        if lora_a_stacked.is_floating_point() and x.dtype != lora_a_stacked.dtype:
+        if not self._use_triton_lora and lora_a_stacked.is_floating_point() and x.dtype != lora_a_stacked.dtype:
             x_in = x.to(lora_a_stacked.dtype)
         self.bgmv_shrink(x_in, lora_a_stacked, buffer, indices, scale)
         _expand_with_dtype_guard(

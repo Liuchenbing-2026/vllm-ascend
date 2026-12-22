@@ -303,10 +303,33 @@ def sync_lora_context(quant_method, lora_context):
         quant_method.set_lora_context(lora_context)
 
 
+def get_uneven_ep_moe_lora_reason(moe_config) -> str | None:
+    """Return an error reason when EP splits global experts unevenly across ranks."""
+    if moe_config is None:
+        return None
+    moe_parallel = getattr(moe_config, "moe_parallel_config", None)
+    use_ep = bool(getattr(moe_config, "use_ep", getattr(moe_parallel, "use_ep", False)))
+    if not use_ep:
+        return None
+    ep_size = getattr(moe_parallel, "ep_size", 1)
+    num_experts = getattr(moe_config, "num_experts", 0)
+    if isinstance(ep_size, int) and isinstance(num_experts, int) and ep_size > 1 and num_experts > 0:
+        if num_experts % ep_size != 0:
+            return (
+                "Ascend routed-expert MoE LoRA requires global_num_experts to be evenly "
+                f"divisible by ep_size (got num_experts={num_experts}, ep_size={ep_size}). "
+                "Adjust --tensor-parallel-size / --enable-expert-parallel or drop routed-expert weights."
+            )
+    return None
+
+
 def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
     moe_config = getattr(base_layer, "moe_config", None)
     if moe_config is not None:
         assert_moe_lora_dp1_supported(getattr(moe_config, "dp_size", 1))
+        uneven_ep_reason = get_uneven_ep_moe_lora_reason(moe_config)
+        if uneven_ep_reason is not None:
+            raise NotImplementedError(uneven_ep_reason)
     vllm_config = get_current_vllm_config_or_none()
     enable_eplb = bool(
         (vllm_config is not None and vllm_config.parallel_config.enable_eplb)
@@ -336,9 +359,8 @@ def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
     """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
     num_tokens = topk_ids.shape[0]
     slots = getattr(lora_context, "gathered_lora_indices", None)
-    if lora_context.dp_size > 1 and (
-        slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None
-    ):
+    dp_size = getattr(lora_context, "dp_size", 1 if getattr(lora_context, "replicated_batch", True) else 2)
+    if dp_size > 1 and (slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None):
         raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
     if slots is None:
         slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
@@ -349,14 +371,32 @@ def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
 
     # A shorter replay only overwrites the live prefix of the captured slot
     # buffer. The runner's mask is local; cross-DP slots are padded before gather.
-    if lora_context.dp_size == 1 and is_forward_context_available():
+    if dp_size == 1 and is_forward_context_available():
         padding = get_forward_context().is_padding
         if padding is not None and padding.shape == slots.shape:
             slots = slots.masked_fill(padding, -1)
 
     # Match the contiguous active_expert_range used by AllGather dispatch.
     count = lora_context.local_num_experts
-    experts = topk_ids.reshape(-1) - lora_context.ep_rank * count
+    flat_topk = topk_ids.reshape(-1)
+    expert_map = getattr(lora_context, "expert_map", None)
+    if expert_map is not None:
+        if expert_map.device != flat_topk.device:
+            expert_map = expert_map.to(flat_topk.device)
+        valid_global = (flat_topk >= 0) & (flat_topk < expert_map.numel())
+        mapped = expert_map[flat_topk.clamp(0, expert_map.numel() - 1)].to(torch.long)
+        experts = torch.where(valid_global, mapped, torch.full_like(mapped, -1))
+    else:
+        ep_rank = getattr(lora_context, "ep_rank", 0)
+        ep_size = getattr(lora_context, "ep_size", 1)
+        global_num_experts = getattr(lora_context, "global_num_experts", 0)
+        if ep_size > 1 and global_num_experts > 0:
+            base_experts = global_num_experts // ep_size
+            remainder = global_num_experts % ep_size
+            ep_offset = ep_rank * base_experts + min(ep_rank, remainder)
+        else:
+            ep_offset = ep_rank * count
+        experts = flat_topk.to(torch.long) - ep_offset
     expanded = expanded_row_idx.reshape(-1)
     # Sort remote and dropped routes last without changing the graph shape.
     local = (expanded >= 0) & (experts >= 0) & (experts < count)
@@ -385,10 +425,6 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
     inv_perm = torch.argsort(expanded)
     active_row = flat_expanded[inv_perm] >= 0
     expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
-    if getattr(lora_context, "use_ep", False):
-        ep_offset = getattr(lora_context, "ep_rank", 0) * getattr(lora_context, "local_num_experts", 0)
-        if ep_offset:
-            expert_per_row = expert_per_row - ep_offset
 
     gathered = getattr(lora_context, "gathered_lora_indices", None)
     token_lora_indices = (
@@ -463,6 +499,7 @@ def moe_lora_apply_w13(lora_context, *, gate_up_out, hidden_states, lora_routing
         lora_b_stacked=lora_context.w13_lora_b_stacked,
         expert_ids=expert_per_row,
         adapter_enabled=lora_context.adapter_enabled,
+        fully_sharded=bool(getattr(lora_context, "fully_sharded", False) and getattr(lora_context, "tp_size", 1) > 1),
         token_lora_mapping=lora_per_row,
     )
 
@@ -486,6 +523,9 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
             lora_b_stacked=lora_context.w2_lora_b_stacked,
             expert_ids=expert_per_row,
             adapter_enabled=lora_context.adapter_enabled,
+            fully_sharded=bool(
+                getattr(lora_context, "fully_sharded", False) and getattr(lora_context, "tp_size", 1) > 1
+            ),
             token_lora_mapping=lora_per_row,
         )
     finally:
@@ -499,6 +539,9 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
 class AscendMoELoRAContext(MoELoRAContext):
     use_ep: bool = False
     ep_rank: int = 0
+    ep_size: int = 1
+    global_num_experts: int = 0
+    expert_map: torch.Tensor | None = None
     layer_lora_slots: set[int] | None = None
     ep_lora_slots: set[int] | None = None
     replicated_batch: bool = True
@@ -540,6 +583,8 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.device = _get_lora_device(base_layer)
         if vllm_version_is("0.35.0"):
             self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
+        else:
+            self._enable_aux_cuda_stream = False
         # _build_lora_context is inherited from vLLM, whose GPU constructor
         # normally initializes these fields. Ascend deliberately skips it.
         self._lora_stream = None
@@ -558,6 +603,15 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         shared_experts = getattr(base_layer, "_shared_experts", None)
         if shared_experts is not None:
             self._shared_experts = shared_experts
+
+    def _verify_lora_config(self, lora_config: LoRAConfig) -> None:
+        super()._verify_lora_config(lora_config)
+        if self.fully_sharded and self.tp_size > 1:
+            raise NotImplementedError(
+                "Ascend routed-expert MoE LoRA does not support --fully-sharded-loras "
+                f"with MoE tensor parallelism (tp_size={self.tp_size}). "
+                "Disable --fully-sharded-loras or drop routed-expert weights from the adapter."
+            )
 
     def _validate_expert_placement(self) -> None:
         # Match upstream FusedMoEWithLoRA._ep_check for expert placement while
@@ -623,6 +677,24 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
             self._lora_slots.discard(index)
             self._ep_lora_slots.discard(index)
 
+    def _apply_local_lora_slot(self, index: int, module_lora) -> bool:
+        """Apply or reset local slot weights without issuing an EP collective."""
+        prev = self._in_set_lora
+        self._in_set_lora = True
+        try:
+            if not module_lora:
+                super().reset_lora(index)
+                self._lora_slots.discard(index)
+                return False
+            super().set_lora(index, module_lora.lora_a, module_lora.lora_b)
+            self._lora_slots.add(index)
+            return True
+        except Exception:
+            self._lora_slots.discard(index)
+            raise
+        finally:
+            self._in_set_lora = prev
+
     def reset_lora(self, index: int) -> None:
         # Upstream FusedMoEWithLoRA.set_lora internally invokes reset_lora(index);
         # suppress the inner sync so set_lora and reset_lora each enter once.
@@ -677,20 +749,31 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
 
     def _build_lora_context(self):
         lora_context = super()._build_lora_context()
-        parallel = self.moe_config.moe_parallel_config
-        dp_size = getattr(parallel, "dp_size", getattr(self.moe_config, "dp_size", 1))
-        extra = {
-            "use_ep": parallel.use_ep,
-            "ep_rank": parallel.ep_rank,
-            "dp_size": dp_size,
-            "layer_lora_slots": self._lora_slots,
-            "ep_lora_slots": self._ep_lora_slots,
-            "replicated_batch": dp_size == 1,
-        }
+        routed_experts = getattr(self.base_layer, "routed_experts", None)
+        expert_map = (
+            getattr(routed_experts, "ascend_expert_map", None)
+            if routed_experts is not None
+            else getattr(self.base_layer, "expert_map", None)
+        )
+        if expert_map is None:
+            expert_map = getattr(self.base_layer, "expert_map", None)
+        moe_parallel = getattr(self.moe_config, "moe_parallel_config", None)
+        dp_size = int(getattr(moe_parallel, "dp_size", getattr(self.moe_config, "dp_size", 1)))
         # Keep the LoRA weight tensors and Punica wrapper shared with the upstream
         # context. dataclasses.asdict() would deep-copy them.
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
-        return AscendMoELoRAContext(**upstream_fields, **extra)
+        return AscendMoELoRAContext(
+            **upstream_fields,
+            use_ep=bool(getattr(moe_parallel, "use_ep", self.use_ep)),
+            ep_rank=int(getattr(moe_parallel, "ep_rank", 0)),
+            ep_size=int(getattr(moe_parallel, "ep_size", 1)),
+            dp_size=dp_size,
+            global_num_experts=int(getattr(self.moe_config, "num_experts", 0)),
+            expert_map=expert_map,
+            layer_lora_slots=self._lora_slots,
+            ep_lora_slots=self._ep_lora_slots,
+            replicated_batch=dp_size == 1,
+        )
 
     # ------------------------------------------------------------------
     # Mapping
@@ -719,13 +802,29 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
     ) -> bool:
         if not super().can_replace_layer(source_layer, lora_config, packed_modules_list, model_config):
             return False
-        dp_size = getattr(getattr(source_layer, "moe_config", None), "dp_size", 1)
+        moe_config = getattr(source_layer, "moe_config", None)
+        dp_size = getattr(moe_config, "dp_size", 1)
         if dp_size > 1:
             logger.warning_once(
                 "Ascend MoE LoRA does not support data_parallel_size > 1 (dp_size=%d); "
                 "skipping routed-expert LoRA wrapping; routed-expert adapters will be rejected.",
                 dp_size,
             )
+            return False
+        moe_parallel = getattr(moe_config, "moe_parallel_config", None)
+        use_ep = bool(getattr(moe_config, "use_ep", getattr(moe_parallel, "use_ep", False)))
+        moe_tp_size = getattr(moe_parallel, "tp_size", getattr(moe_config, "tp_size", 1))
+        if getattr(lora_config, "fully_sharded_loras", False) and not use_ep and moe_tp_size > 1:
+            logger.warning_once(
+                "Ascend MoE LoRA does not support --fully-sharded-loras with MoE TP > 1 "
+                "(tp_size=%d); skipping routed-expert LoRA wrapping so attention-only adapters "
+                "can still run while routed-expert adapters are rejected on load.",
+                moe_tp_size,
+            )
+            return False
+        uneven_ep_reason = get_uneven_ep_moe_lora_reason(moe_config)
+        if uneven_ep_reason is not None:
+            logger.warning_once("%s", uneven_ep_reason)
             return False
         return True
 

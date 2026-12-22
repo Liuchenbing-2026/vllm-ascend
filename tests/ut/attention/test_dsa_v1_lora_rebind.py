@@ -171,3 +171,179 @@ class TestDsaLoRAProjectionRebind(TestBase):
             impl_b._forward_o_proj(torch.ones(2, 1, 4), torch.zeros(2, 4)), torch.full((2, 4), 4.0)
         )
         wo_b.custom_op.apply_into.assert_not_called()
+
+    def test_finegrained_oproj_tp_rejects_wrapped_wo_b_and_flashmla_disables_prepacked_qkv_for_lora(self):
+        # 1. Runtime guard in _forward_o_proj rejects wrapped wo_b under fine-grained o_proj TP.
+        impl_otp = self._impl(n_local_groups=2)
+        impl_otp.wo_b = _lora_wrapper()
+        impl_otp._wo_a_bmm = MagicMock(side_effect=lambda t: t)
+        impl_otp._oproj_send_buf = torch.zeros(2, 2, 1, 2)
+        impl_otp._oproj_recv_buf = torch.zeros(2, 2, 1, 2)
+        with (
+            patch(f"{DSA_MOD}.oproj_tp_enable", return_value=True),
+            patch(f"{DSA_MOD}.get_otp_group", return_value=SimpleNamespace(world_size=2, device_group=None)),
+            patch(f"{DSA_MOD}.get_potential_max_tokens", return_value=2),
+            patch(f"{DSA_MOD}.dist.all_to_all_single"),
+            self.assertRaisesRegex(NotImplementedError, "wo_b"),
+        ):
+            impl_otp._forward_o_proj(torch.ones(2, 2, 2), torch.zeros(2, 4))
+
+        # 2. FlashMLA prepacked decode/prefill QKV and overlap/fused-QW paths stand down when prolog uses LoRA.
+        from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl
+
+        flash_impl = object.__new__(AscendDSAV41FlashMLAImpl)
+        flash_impl.multistream_dsv4_dsa_overlap = True
+        flash_impl.role = SimpleNamespace(is_index_source=True)
+        attn_lora = SimpleNamespace(
+            wq_a=_lora_wrapper(),
+            wq_b=_plain_layer(),
+            wkv=_plain_layer(),
+            packed_qkv_weight=torch.ones(2, 2),
+            flashmla_prefill_qkv=True,
+            indexer=SimpleNamespace(wq_b=_plain_layer(), weights_proj=_plain_layer(), fused_prologue_qw=object()),
+        )
+        swa_decode = SimpleNamespace(num_prefills=0, num_decodes=2, num_actual_reqs=2, num_reqs=2)
+        swa_prefill = SimpleNamespace(num_prefills=1, num_decodes=0, num_actual_reqs=1, num_reqs=1)
+        meta_dec = SimpleNamespace(swa=swa_decode, positions=torch.zeros(2, dtype=torch.long))
+        meta_pre = SimpleNamespace(swa=swa_prefill, positions=torch.zeros(2, dtype=torch.long))
+        x_bf16 = torch.ones(2, 4, dtype=torch.bfloat16)
+        self.assertIsNone(flash_impl._fused_qkv(attn_lora, x_bf16, None, None, meta_dec))
+        self.assertIsNone(flash_impl._project_prefill_qkv(attn_lora, x_bf16, meta_pre))
+        self.assertFalse(flash_impl._overlap_enabled(attn_lora))
+        self.assertFalse(flash_impl._use_fused_prologue_qw(attn_lora))
+
+        # 3. FlashMLA fused Wo tags wo_a/wo_b as unsupported and fails fast at runtime if wrapped.
+        from vllm_ascend.attention.dsa_v41_flashmla import project_wo
+        from vllm_ascend.lora.utils import _get_unsupported_lora_module_reason
+        from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
+
+        def _mxfp_layer():
+            qm = object.__new__(AscendLinearMethod)
+            scheme = object.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
+            scheme.quant_method = "ascend"
+            scheme.group_size = 32
+            qm.quant_method = scheme
+            return SimpleNamespace(quant_method=qm, weight_scale=torch.ones(1))
+
+        proj = SimpleNamespace(support_fp8_attention=True, n_local_groups=8, wo_a=_mxfp_layer(), wo_b=_mxfp_layer())
+        with patch(
+            "vllm_ascend.attention.dsa_v41_flashmla.is_pd_decode_recompute_scheduler_enabled",
+            return_value=True,
+        ):
+            AscendDSAV41FlashMLAImpl.configure_output_projection(proj, SimpleNamespace())
+        assert "FlashMLA fused Wo" in (_get_unsupported_lora_module_reason(proj.wo_b, None) or "")
+        bad_proj = SimpleNamespace(wo_a=_plain_layer(), wo_b=_lora_wrapper())
+        with self.assertRaisesRegex(NotImplementedError, "FlashMLA fused Wo"):
+            project_wo(bad_proj, torch.zeros(1), torch.zeros(1), torch.zeros(1))
+
+        # 4. FlashMLA grouped prefill with tail-group-first reuse defers wrapped wo_b to one full-batch call.
+        from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillRequestRange
+
+        wo_b_calls: list[torch.Tensor] = []
+        lora_mask = torch.cat([torch.ones(18, 1), torch.zeros(6, 1)], dim=0)
+
+        def _wo_b_forward(x_full: torch.Tensor) -> torch.Tensor:
+            wo_b_calls.append(x_full.clone())
+            assert x_full.shape[0] == 24, "wo_b must see full 24-row batch, not per-group slice"
+            return x_full + 2.0 * lora_mask
+
+        wo_b_lora = _lora_wrapper(forward=_wo_b_forward)
+        prefill_impl = object.__new__(AscendDSAV41FlashMLAImpl)
+        prefill_impl.role = SimpleNamespace(is_kv_source=False)
+        prefill_impl.kv_ops = SimpleNamespace(gather=MagicMock())
+        prefill_impl.flashmla = SimpleNamespace(prefill=MagicMock())
+        prefill_impl._call_fused = lambda _fn, _a, q_slice, *_args, **_kw: (q_slice, torch.ones(q_slice.shape[0]))
+        q = torch.arange(24 * 4, dtype=torch.float32).reshape(24, 4)
+        fake_mgr = SimpleNamespace(
+            get_simultaneous=lambda spec, *rest: (
+                (torch.zeros(spec[0], dtype=spec[1]),)
+                if not rest
+                else (torch.zeros(spec[0], dtype=spec[1]), torch.zeros(rest[0][0], dtype=rest[0][1]))
+            ),
+            get_retained=lambda _k, shape, dtype: (torch.zeros(shape, dtype=dtype), True),
+        )
+        long_table = torch.zeros(2, 2, dtype=torch.int32)
+        long_cache = torch.zeros(4, 2, 4, dtype=torch.float32)
+        source_key = (
+            1,
+            "s0",
+            q.dtype,
+            q.shape[-1],
+            tuple((t.data_ptr(), t.shape, t.stride()) for t in (long_cache, long_table)),
+        )
+        tail_geom = (PrefillRequestRange(1, 18, 24, 0, 6, 3),)
+        shared = SimpleNamespace(
+            flashmla_prefill_epoch=1,
+            flashmla_prefill_last_group=(source_key, 1, tail_geom),
+            flashmla_prefill_plans={},
+            flashmla_prefill_positions={},
+        )
+        attn_prefill = SimpleNamespace(
+            window_size=64,
+            shared_state=shared,
+            flashmla_prefill_workspace=SimpleNamespace(kv_rows=28, query_rows=64, index_width=128),
+        )
+        swa = SimpleNamespace(
+            num_actual_reqs=2,
+            num_reqs=2,
+            query_start_loc=torch.tensor([0, 18, 24], dtype=torch.int32),
+            query_start_loc_cpu=torch.tensor([0, 18, 24], dtype=torch.int32),
+            seq_lens=torch.tensor([18, 6], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([18, 6], dtype=torch.int32),
+            block_table=torch.zeros(2, 2, dtype=torch.int32),
+        )
+        meta = SimpleNamespace(swa=swa, attention=SimpleNamespace(block_table=long_table, compress_ratio=2))
+        out_buf = torch.zeros(24, 4, dtype=torch.float32)
+        projector = SimpleNamespace(wo_a=_plain_layer(), wo_b=wo_b_lora)
+        exec_order: list[int] = []
+
+        def _fake_wo_a(_p, values, _scale):
+            exec_order.append(values.shape[0])
+            return values
+
+        stub_calls: list[int] = []
+        out_stub = torch.zeros_like(q)
+
+        def _fake_wo(_p, values, _scale):
+            stub_calls.append(values.shape[0])
+            return values
+
+        with (
+            patch(
+                "vllm_ascend.attention.dsa_v41_flashmla.torch.npu.current_stream",
+                return_value=SimpleNamespace(npu_stream="s0"),
+            ),
+            patch("vllm_ascend.attention.dsa_v41_flashmla.current_workspace_manager", return_value=fake_mgr),
+            patch(
+                "vllm_ascend.attention.dsa_v41_flashmla._resolve_window_indices",
+                return_value=(torch.zeros(24, 4, dtype=torch.int32), torch.ones(24, dtype=torch.int32)),
+            ),
+            patch(
+                "vllm_ascend.attention.dsa_v41_flashmla.build_prefill_plan",
+                return_value=SimpleNamespace(swa_segments=None, long_segments=None),
+            ),
+            patch("vllm_ascend.attention.dsa_v41_flashmla.combine_prefill_indices"),
+            patch("vllm_ascend.attention.dsa_v41_flashmla.project_wo_a_from_fp8", side_effect=_fake_wo_a),
+            patch("vllm_ascend.attention.dsa_v41_flashmla.project_wo_from_fp8", side_effect=_fake_wo),
+        ):
+            prefill_args = (
+                attn_prefill,
+                q,
+                torch.arange(24, dtype=torch.int32),
+                meta,
+                torch.zeros(4, 2, 4),
+                long_cache,
+                torch.zeros(24, 4, dtype=torch.int32),
+                torch.ones(24, dtype=torch.int32),
+            )
+            prefill_impl._prefill(*prefill_args, projector, out_buf)
+            # Stub projectors without `wo_b` must fall back to per-group projection without AttributeError.
+            prefill_impl._prefill(*prefill_args, SimpleNamespace(), out_stub)
+        # Tail group (6 rows) ran first, head group (18 rows) ran second, and wo_b ran once on full [0..24).
+        self.assertEqual(exec_order, [6, 18])
+        self.assertEqual(len(wo_b_calls), 1)
+        torch.testing.assert_close(wo_b_calls[0], q)
+        torch.testing.assert_close(out_buf, q + 2.0 * lora_mask)
+        self.assertEqual(sorted(stub_calls), [6, 18])
+        torch.testing.assert_close(out_stub, q)

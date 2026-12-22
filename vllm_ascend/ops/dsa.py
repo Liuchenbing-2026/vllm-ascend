@@ -111,6 +111,7 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         if not isinstance(self.wo_a, AscendDeepseekV4GroupedWoA):
             self.wo_a._ascend_dsa_n_local_groups = self.n_local_groups
         self.wo_b = dsa_modules.wo_b
+        self.wo_b._ascend_dsa_wo_b = True
         self.attn_sink = dsa_modules.attn_sink
         self.indexer = dsa_modules.indexer
         self.compressor = dsa_modules.compressor

@@ -454,7 +454,15 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             global_num_experts = len(expert_map) + global_redundant_expert_num
             mask = expert_map[topk_ids] != -1
             topk_weights = topk_weights * mask
-            first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
+            ep_group = get_ep_group()
+            ep_rank = ep_group.rank_in_group
+            ep_size = getattr(ep_group, "world_size", None)
+            if isinstance(ep_size, int) and ep_size > 1 and global_redundant_expert_num == 0:
+                base_experts = global_num_experts // ep_size
+                remainder = global_num_experts % ep_size
+                first_expert_idx = ep_rank * base_experts + min(ep_rank, remainder)
+            else:
+                first_expert_idx = ep_rank * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
             first_expert_idx = 0

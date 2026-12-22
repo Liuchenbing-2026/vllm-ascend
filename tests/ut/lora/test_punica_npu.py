@@ -902,3 +902,37 @@ def test_expand_dtype_guard_overwrite_preserves_inactive_rows_and_neighbors(is_p
     y_emb = torch.full((4, 4), 2.25, dtype=torch.float32)
     wrapper.add_lora_embedding(y_emb, x, w_b, add_inputs=False)
     torch.testing.assert_close(y_emb[2], torch.full((4,), 2.25, dtype=torch.float32), atol=0.0, rtol=0.0)
+
+
+def test_triton_lora_mixed_dtype_shrink_avoids_fp16_overflow() -> None:
+    """On A3/A5 Triton backend, mixed BF16 input x FP16 LoRA-A stays uncast so FP32 fallback avoids FP16 overflow."""
+    wrapper = _make_wrapper(is_prefill=False, device_type=AscendDeviceType.A3)
+    wrapper._use_triton_lora = True
+    wrapper.bgmv_shrink = triton_ops.bgmv_shrink
+    wrapper.bgmv_expand = triton_ops.bgmv_expand
+    wrapper.bgmv_expand_slice = triton_ops.bgmv_expand_slice
+    wrapper._token_lora_indices = torch.tensor([0, -1], dtype=torch.int64)
+    wrapper._sampler_indices = torch.tensor([0, -1], dtype=torch.int64)
+
+    x_bf16 = torch.tensor([[131072.0], [131072.0]], dtype=torch.bfloat16)
+    a_fp16 = torch.full((1, 1, 1, 1), 2.0**-12, dtype=torch.float16)
+    b_fp16 = torch.ones((1, 1, 1, 1), dtype=torch.float16)
+    buf = torch.zeros((2, 1), dtype=torch.float32)
+    wrapper._apply_shrink(buf, x_bf16, a_fp16, 1.0)
+    torch.testing.assert_close(buf, torch.tensor([[32.0], [0.0]], dtype=torch.float32), atol=0.0, rtol=0.0)
+
+    y_logits = torch.zeros((2, 1), dtype=torch.float32)
+    wrapper.add_lora_logits(y_logits, x_bf16, a_fp16, b_fp16, 1.0)
+    torch.testing.assert_close(y_logits, torch.tensor([[32.0], [0.0]], dtype=torch.float32), atol=0.0, rtol=0.0)
+
+    y_moe = torch.zeros((2, 1), dtype=torch.float32)
+    wrapper.add_lora_fused_moe(
+        y_moe,
+        x_bf16,
+        (a_fp16,),
+        (b_fp16,),
+        expert_ids=torch.tensor([0, 0], dtype=torch.long),
+        adapter_enabled=torch.tensor([1], dtype=torch.bool),
+        token_lora_mapping=torch.tensor([0, -1], dtype=torch.long),
+    )
+    torch.testing.assert_close(y_moe, torch.tensor([[32.0], [0.0]], dtype=torch.float32), atol=0.0, rtol=0.0)

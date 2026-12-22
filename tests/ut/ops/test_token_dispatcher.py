@@ -1203,3 +1203,30 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
                 self._run_a2a_lora(QuantType.W4A8MXFP)
             self.mock_npu_dynamic_quant.assert_not_called()
             self.mock_async_all_to_all.assert_not_called()
+
+    def test_allgather_dispatch_uneven_ep_active_expert_range(self):
+        """5 experts split across EP=2 must pass active_expert_range=[0, 3] on rank 0 and [3, 5] on rank 1."""
+        for ep_rank, local_n, emap, expected_range in (
+            (0, 3, torch.tensor([0, 1, 2, -1, -1], dtype=torch.int32), [0, 3]),
+            (1, 2, torch.tensor([-1, -1, -1, 0, 1], dtype=torch.int32), [3, 5]),
+        ):
+            dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=5, num_local_experts=local_n)
+            dispatch_input = build_token_dispatch_input_fixture(
+                hidden_states=torch.randn(2, 8),
+                topk_weights=torch.ones(2, 1),
+                topk_ids=torch.tensor([[3], [4]], dtype=torch.int32),
+                expert_map=emap,
+            )
+            fake_out = (torch.randn(2, 8), torch.tensor([0, 1]), torch.zeros(local_n, dtype=torch.int64), None)
+            with (
+                patch(
+                    "vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group",
+                    return_value=MagicMock(rank_in_group=ep_rank, world_size=2),
+                ),
+                patch(
+                    "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+                    return_value=fake_out,
+                ) as mock_init_routing,
+            ):
+                dispatcher.token_dispatch(dispatch_input)
+            self.assertEqual(mock_init_routing.call_args.kwargs["active_expert_range"], expected_range)

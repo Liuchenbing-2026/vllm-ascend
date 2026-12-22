@@ -25,9 +25,11 @@ from vllm.distributed import (
     get_dp_group,
     get_ep_group,
     get_tp_group,
+    tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import ForwardContext
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
@@ -268,6 +270,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             or (self.moe_config.tp_group.world_size > 1 and (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0])
             or not self._megamoe_shared_expert_fused
             or not self.is_internal_router
+            or isinstance(self.gate, BaseLayerWithLoRA)
             or not self.routed_experts.can_use_mega_gate(backend, self.gate, x, image_token_mask)
         ):
             return None
@@ -507,8 +510,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     @property
     def _shared_gate_add_enabled(self) -> bool:
         shared = getattr(self, "ascend_shared_experts", None)
+        if shared is not None and hasattr(shared, "_refresh_force_lora_linear_path"):
+            shared._refresh_force_lora_linear_path()
         return (
             shared is not None
+            and not getattr(shared, "_force_lora_linear_path", False)
             and not self._megamoe_shared_expert_fused
             and self._plain_tail_add
             and (
@@ -716,6 +722,41 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared_experts.wait_for_output()
         return fused_output
 
+    @staticmethod
+    def _uses_precast_router_weight(gate: torch.nn.Module) -> bool:
+        return hasattr(gate, "weight_fp32") and not isinstance(gate, BaseLayerWithLoRA)
+
+    def _forward_router_gate(
+        self,
+        gate: torch.nn.Module,
+        router_input: torch.Tensor,
+        *,
+        gathered_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run router gate, gathering SP shards when a LoRA wrapper needs full-batch Punica rows."""
+        if (
+            isinstance(gate, BaseLayerWithLoRA)
+            and getattr(self.moe_config, "is_sequence_parallel", False)
+            and self.moe_config.tp_group.world_size > 1
+        ):
+            tp_group = self.moe_config.tp_group
+            tp_size = tp_group.world_size
+            local_rows = router_input.shape[0]
+            full_input = (
+                gathered_input if gathered_input is not None else tensor_model_parallel_all_gather(router_input, dim=0)
+            )
+            total_padded = full_input.shape[0]
+            num_tokens = getattr(_EXTRA_CTX, "num_tokens", None)
+            active_rows = num_tokens if isinstance(num_tokens, int) and 0 < num_tokens <= total_padded else total_padded
+            gate_out = gate(full_input[:active_rows])
+            full_logits = gate_out[0] if isinstance(gate_out, tuple) else gate_out
+            if active_rows < total_padded:
+                pad = full_logits.new_zeros((total_padded - active_rows, full_logits.shape[-1]))
+                full_logits = torch.cat((full_logits, pad), dim=0)
+            return torch.tensor_split(full_logits, tp_size, dim=0)[tp_group.rank_in_group][:local_rows]
+        gate_out = gate(router_input)
+        return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+
     def _prepare_router_input(
         self,
         hidden_states: torch.Tensor,
@@ -724,20 +765,24 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """Prepare only the input needed by a pre-cast FP32 router gate."""
         gate = self.gate
         assert gate is not None
-        if not hasattr(gate, "weight_fp32"):
+        if not self._uses_precast_router_weight(gate):
             return hidden_states
         return router_logits if router_logits.dtype == torch.float32 else hidden_states.float()
 
-    def _apply_router_linear(self, router_input: torch.Tensor) -> torch.Tensor:
+    def _apply_router_linear(
+        self,
+        router_input: torch.Tensor,
+        *,
+        gathered_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Apply the internal router gate to an already prepared input."""
         gate = self.gate
         assert gate is not None
         # Gates without pre-cast FP32 weights keep their registered forward
         # path and its dtype semantics.
-        if hasattr(gate, "weight_fp32"):
+        if self._uses_precast_router_weight(gate):
             return F.linear(router_input, gate.weight_fp32)
-        gate_out = gate(router_input)
-        return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+        return self._forward_router_gate(gate, router_input, gathered_input=gathered_input)
 
     def _compute_router_logits(
         self,
@@ -753,9 +798,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """
         gate = self.gate
         assert gate is not None
-        if not hasattr(gate, "weight_fp32"):
-            gate_out = gate(hidden_states)
-            return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+        if not self._uses_precast_router_weight(gate):
+            return self._forward_router_gate(gate, hidden_states)
 
         # AscendUnquantizedLinearMethod normally pre-casts the weight so the
         # hot path only needs to materialize the FP32 activation when required.
@@ -800,7 +844,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 prepared_shared_input,
                 shared_input_ready,
             )
-            router_logits = self._apply_router_linear(router_input)
+            shared_mode = self._get_shared_expert_parallel_mode()
+            gathered_router_input = (
+                prepared_shared_input.hidden_states
+                if prepared_shared_input.is_gathered
+                and shared_mode is not SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+                else None
+            )
+            router_logits = (
+                self._apply_router_linear(router_input, gathered_input=gathered_router_input)
+                if gathered_router_input is not None
+                else self._apply_router_linear(router_input)
+            )
             router_output_ready = maybe_record_event()
         else:
             shared_input_ready = maybe_record_event()
@@ -860,6 +915,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 backend is not None
                 and self._megamoe_shared_expert_fused
                 and self.is_internal_router
+                and not isinstance(self.gate, BaseLayerWithLoRA)
                 and self.routed_experts.can_use_mega_gate(backend, self.gate, hidden_states, image_token_mask)
             ):
                 routed_out, _ = self.routed_experts.forward_impl(

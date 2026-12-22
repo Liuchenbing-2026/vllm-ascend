@@ -13,6 +13,7 @@ from vllm.triton_utils import triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.dsa_v1 import _is_lora_wrapped
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     dsv4_dsa_overlap_stream,
@@ -102,10 +103,14 @@ class _FlashMLAWoLinearMethod(AscendLinearMethod):
         prepare_wo_weight(layer, self.block_size)
 
 
-def project_wo_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+def project_wo_a_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     if scale.dtype == torch.int16:
         scale = scale.contiguous().view(torch.uint8).unflatten(-1, (-1, 2))
     wo_a = projector.wo_a
+    if _is_lora_wrapped(wo_a):
+        raise NotImplementedError(
+            "LoRA on FlashMLA wo_a is not supported (8 local groups). Drop wo_a from the adapter."
+        )
     projected = torch_npu.npu_transpose_quant_batchmatmul(
         values,
         wo_a.weight,
@@ -118,10 +123,19 @@ def project_wo_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) ->
         perm_x2=(0, 1, 2),
         perm_y=(1, 0, 2),
     )
-    return projector.wo_b(projected.flatten(1))
+    return projected.flatten(1)
+
+
+def project_wo_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return projector.wo_b(project_wo_a_from_fp8(projector, values, scale))
 
 
 def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
+    if _is_lora_wrapped(projector.wo_a) or _is_lora_wrapped(projector.wo_b):
+        raise NotImplementedError(
+            "LoRA on FlashMLA fused Wo (wo_a/wo_b) is not supported. "
+            "Disable PD decode recompute fused Wo or drop wo_a/wo_b from the adapter."
+        )
     project = load_deepgemm().experimental.v41f_wv_o_proj
     wa = (projector.wo_a.weight, projector.wo_a.weight_scale)
     wb = (projector.wo_b.weight, projector.wo_b.weight_scale)
@@ -222,6 +236,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             and hidden_states.dtype == torch.bfloat16
             and hasattr(attn, "packed_qkv_weight")
             and self._pure_decode(local_metadata.swa)
+            and not self._prolog_uses_lora(attn)
         ):
             return project_decode_qkv(
                 self, attn, hidden_states, local_metadata.swa, local_metadata.positions, packed_input=packed_input
@@ -236,6 +251,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             and hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
             and getattr(attn, "flashmla_prefill_qkv", False)
+            and not self._prolog_uses_lora(attn)
         ):
             return project_qkv(
                 hidden_states,
@@ -333,6 +349,10 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     raise ValueError("FlashMLA fused Wo requires a DeepSeek MXFP8 linear method")
                 layer.quant_method = _FlashMLAWoLinearMethod(method.quant_method)
                 layer._flashmla_fused_wo = True
+                layer._ascend_lora_unsupported_reason = (
+                    "LoRA on FlashMLA fused Wo (wo_a/wo_b) is not supported. "
+                    "Disable PD decode recompute fused Wo or drop wo_a/wo_b from the adapter."
+                )
 
     @classmethod
     def _normalize_kv(cls, attn, projected_kv, cos, sin):
@@ -382,7 +402,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         )
         if fused_qkv is not None:
             q, qr = fused_qkv
-        elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+        elif hidden_states.shape[0] and self._overlap_enabled(attn):
             if prefill_qkv is None:
                 q, qr, finish_swa_cache_write = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
                 if finish_swa_cache_write is not None:
@@ -393,7 +413,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             if hidden_states.shape[0]:
                 q_a = attn.wq_a(hidden_states) if prefill_qkv is None else prefill_qkv[0]
                 qr = attn.q_norm(q_a)
-                if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+                if self._use_fused_prologue_qw(attn):
                     projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
                     qr = projection.quantize(qr)
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
@@ -710,6 +730,13 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 # Consume the previous layer's tail before another group takes it over.
                 indexed_groups.insert(0, indexed_groups.pop(retained_index))
 
+        # Grouped prefill splits tokens across groups (and may run the previous
+        # layer's tail group first); when wo_b is LoRA-wrapped, collect every
+        # group's wo_a output at its original [start:stop] rows and run wo_b
+        # once on the full batch so Punica SGMV/BGMV mappings stay aligned.
+        defer_wo_b = len(groups) > 1 and _is_lora_wrapped(getattr(projector, "wo_b", None))
+        wo_a_buffer: torch.Tensor | None = None
+
         for group_index, (group, total_rows) in indexed_groups:
             start, stop = group[0].query_start, group[-1].query_end
             group_geometry = tuple(group)
@@ -761,9 +788,18 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 kv=gathered.unsqueeze(1),
                 indices=indices.unsqueeze(1),
             )
-            output[start:stop] = project_wo_from_fp8(projector, values, scale)
+            if defer_wo_b:
+                wo_a_out = project_wo_a_from_fp8(projector, values, scale)
+                if wo_a_buffer is None:
+                    wo_a_buffer = wo_a_out.new_empty((q.shape[0], wo_a_out.shape[-1]))
+                wo_a_buffer[start:stop] = wo_a_out
+            else:
+                output[start:stop] = project_wo_from_fp8(projector, values, scale)
             if source is not None:
                 shared.flashmla_prefill_last_group = (source, group_index, group_geometry)
+
+        if wo_a_buffer is not None:
+            output[: q.shape[0]] = projector.wo_b(wo_a_buffer)
 
     def forward(self, attn, positions, hidden_states, output=None, *, packed_input=None):
         if output is None:

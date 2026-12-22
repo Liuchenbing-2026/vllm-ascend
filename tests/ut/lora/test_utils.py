@@ -83,7 +83,7 @@ def _fake_moe_model(*, dp_size: int = 1, multimodal: bool = False) -> torch.nn.M
         experts_per_token=1,
         is_act_and_mul=True,
         is_lora_enabled=True,
-        moe_parallel_config=SimpleNamespace(tp_size=1, tp_rank=0, ep_rank=0, use_ep=False),
+        moe_parallel_config=SimpleNamespace(tp_size=1, tp_rank=0, ep_rank=0, ep_size=1, use_ep=False),
     )
     moe.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(is_monolithic=False))
     moe._shared_experts, moe.set_lora_context, l0.mlp.experts = sh, MagicMock(), moe
@@ -105,6 +105,7 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         classes = list(lora_utils._all_lora_classes)
         expected = [
             au.AscendReplicatedLinearWithLoRA,
+            au.AscendGateLinearWithLoRA,
             au.AscendRowParallelLinearWithLoRA,
             au.AscendColumnParallelLinearWithLoRA,
             au.AscendMergedColumnParallelLinearWithLoRA,
@@ -268,5 +269,209 @@ def test_unsupported_wo_a_skips_wrapping_allows_wq_a_and_rejects_wo_a_adapter() 
                 assert wm._load_adapter(_req(1, "model.layers.0.self_attn.wq_a")).id == 1
                 with pytest.raises(NotImplementedError, match="wo_a"):
                     wm._load_adapter(_req(2, "model.layers.0.self_attn.wq_a", "model.layers.0.self_attn.wo_a"))
+    finally:
+        lora_utils._all_lora_classes = original
+
+
+def test_finegrained_oproj_tp_guards_wo_b_and_fully_sharded_tp_moe() -> None:
+    punica = _cpu_punica()
+
+    def _row_wo_b(prefix: str) -> torch.nn.Module:
+        layer = object.__new__(maybe_get_oot_by_class(lin.RowParallelLinear))
+        torch.nn.Module.__init__(layer)
+        layer.__dict__.update(
+            input_size=8,
+            input_size_per_partition=8,
+            output_size=8,
+            tp_size=1,
+            tp_rank=0,
+            skip_bias_add=False,
+            return_bias=False,
+            reduce_results=True,
+            bias=None,
+            prefix=prefix,
+            quant_method=None,
+            _ascend_dsa_wo_b=True,
+        )
+        layer.weight = torch.nn.Parameter(torch.zeros(8, 8, dtype=torch.bfloat16))
+        return layer
+
+    original = lora_utils._all_lora_classes
+    try:
+        au.refresh_all_lora_classes()
+        # 1. Fine-grained o_proj TP skips wrapping wo_b and rejects wo_b adapters on load.
+        model_otp = _fake_moe_model(dp_size=1)
+        model_otp.model.layers[0].self_attn.wo_b = _row_wo_b("model.layers.0.self_attn.wo_b")
+        cfg_otp = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16, max_cpu_loras=2)
+        with (
+            patch("vllm_ascend.lora.utils.oproj_tp_enable", return_value=True),
+            patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+            patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+        ):
+            mgr_otp = _mgr(model_otp, cfg_otp, punica)
+            assert "model.layers.0.self_attn.wq_a" in mgr_otp.modules
+            assert "model.layers.0.self_attn.wo_b" not in mgr_otp.modules
+            wm_otp = _guarded_worker(mgr_otp)
+            assert wm_otp._load_adapter(_req(1, "model.layers.0.self_attn.wq_a")).id == 1
+            with pytest.raises(NotImplementedError, match="wo_b"):
+                wm_otp._load_adapter(_req(2, "model.layers.0.self_attn.wo_b"))
+
+        # 2. TP > 1 + --fully-sharded-loras skips routed MoE wrapping, keeps attention, rejects routed adapters.
+        model_fs = _fake_moe_model(dp_size=1)
+        model_fs.model.layers[0].mlp.experts.moe_config.tp_size = 2
+        model_fs.model.layers[0].mlp.experts.moe_config.moe_parallel_config.tp_size = 2
+        cfg_fs = LoRAConfig(
+            max_loras=1,
+            max_lora_rank=16,
+            lora_dtype=torch.bfloat16,
+            max_cpu_loras=2,
+            fully_sharded_loras=True,
+        )
+        with patch("vllm_ascend.lora.utils.oproj_tp_enable", return_value=False):
+            mgr_fs = _mgr(model_fs, cfg_fs, punica)
+            assert "model.layers.0.self_attn.wq_a" in mgr_fs.modules
+            assert "model.layers.0.mlp.experts" not in mgr_fs.modules
+            wm_fs = _guarded_worker(mgr_fs)
+            assert wm_fs._load_adapter(_req(3, "model.layers.0.self_attn.wq_a")).id == 3
+            with pytest.raises(NotImplementedError, match="fully-sharded-loras"):
+                wm_fs._load_adapter(_req(4, "model.layers.0.mlp.experts.0.gate_proj"))
+    finally:
+        lora_utils._all_lora_classes = original
+
+
+def test_ascend_gate_linear_wraps_rebinds_moe_runner_and_applies_fp32_lora() -> None:
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+    from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+
+    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+    from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
+    from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
+
+    def _make_gate_model():
+        model = _fake_moe_model(dp_size=1)
+        gate = object.__new__(AscendGateLinear)
+        torch.nn.Module.__init__(gate)
+        gate.input_size = 8
+        gate.output_size = 8
+        gate.tp_size = 1
+        gate.tp_rank = 0
+        gate.bias = None
+        gate.skip_bias_add = False
+        gate.return_bias = False
+        gate.is_unquantized = True
+        gate.out_dtype = torch.float32
+        gate.prefix = "model.layers.0.mlp.gate"
+        gate.quant_method = SimpleNamespace(
+            apply=lambda layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias)
+        )
+        gate.weight = torch.nn.Parameter(torch.eye(8, dtype=torch.float32))
+        gate.weight_fp32 = torch.eye(8, dtype=torch.float32)
+        model.model.layers[0].mlp.gate = gate
+        # Alias gate on MoERunner just like DeepseekV41MoE -> FusedMoEFactory(gate=self.gate).
+        model.model.layers[0].mlp.experts.gate = gate
+        model.model.layers[0].mlp.experts._gate = gate
+        return model
+
+    original = lora_utils._all_lora_classes
+    try:
+        au.refresh_all_lora_classes()
+        for max_loras, expected_cls in (
+            (1, au.AscendReplicatedLinearWithLoRA),
+            (2, au.AscendGateLinearWithLoRA),
+        ):
+            model = _make_gate_model()
+            punica = object.__new__(PunicaWrapperNPU)
+            PunicaWrapperBase.__init__(punica, 8, 4, torch.device("cpu"))
+            punica._single_lora_slot = False
+            punica._single_lora_mask = torch.tensor([[1.0], [0.0]], dtype=torch.bfloat16) if max_loras == 1 else None
+            punica._token_lora_indices = torch.tensor([0, -1], dtype=torch.long)
+            punica.no_lora = False
+            punica.is_prefill = False
+            punica._use_torch_ops = True
+            from vllm.lora.ops.torch_ops import bgmv_expand, bgmv_expand_slice, bgmv_shrink
+
+            from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS
+
+            punica._max_num_batched_tokens = 8
+            punica._lora_shrink_buffers = {}
+            punica._wrapper_id = next(_LORA_WRAPPER_IDS)
+            _LORA_WRAPPERS[punica._wrapper_id] = punica
+            punica.bgmv_shrink = bgmv_shrink
+            punica.bgmv_expand = bgmv_expand
+            punica.bgmv_expand_slice = bgmv_expand_slice
+
+            cfg = LoRAConfig(max_loras=max_loras, max_lora_rank=8, lora_dtype=torch.bfloat16, max_cpu_loras=2)
+            with (
+                patch("vllm_ascend.lora.utils.oproj_tp_enable", return_value=False),
+                patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+                patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+                patch(
+                    "vllm_ascend.lora.utils.maybe_get_oot_by_class",
+                    side_effect=lambda c: AscendGateLinear if c is au.GateLinear else maybe_get_oot_by_class(c),
+                ),
+            ):
+                mgr = _mgr(model, cfg, punica)
+                assert "model.layers.0.mlp.gate" in mgr.modules
+                wrapped_gate = mgr.modules["model.layers.0.mlp.gate"]
+                assert isinstance(wrapped_gate, expected_cls) and isinstance(wrapped_gate, BaseLayerWithLoRA)
+
+                # Rebind aliased MoERunner.gate when load guard installs.
+                _guarded_worker(mgr)
+                runner = model.model.layers[0].mlp.experts.base_layer
+                assert runner.gate is wrapped_gate and runner._gate is wrapped_gate
+                assert not AscendMoERunner._uses_precast_router_weight(wrapped_gate)
+
+                # Set LoRA weights and verify FP32 router logits include LoRA delta for active row only.
+                lora_a = torch.ones(8, 8, dtype=torch.bfloat16)
+                lora_b = torch.ones(8, 8, dtype=torch.bfloat16) * 0.25
+                wrapped_gate.set_lora(0, lora_a, lora_b)
+                x = torch.zeros(2, 8, dtype=torch.bfloat16)
+                x[0, 0] = 1.0
+                x[1, 1] = 1.0
+                out = AscendMoERunner._compute_router_logits(runner, x, x)
+                assert out.dtype == torch.float32
+                expected_row0 = torch.full((8,), 2.0, dtype=torch.float32)
+                expected_row0[0] = 3.0
+                expected_row1 = torch.zeros(8, dtype=torch.float32)
+                expected_row1[1] = 1.0
+                torch.testing.assert_close(out[0], expected_row0)
+                torch.testing.assert_close(out[1], expected_row1)
+
+                # SP=True with TP=2 and odd token count (3 active tokens padded to 4):
+                # rank 0 sees tokens [0 (LoRA), 1 (Base)], rank 1 sees [2 (Base), pad].
+                if max_loras == 1:
+                    punica._single_lora_mask = torch.tensor([[1.0], [0.0], [0.0]], dtype=torch.bfloat16)
+                    punica._token_lora_indices = torch.tensor([0, -1, -1], dtype=torch.long)
+                    full_x = torch.zeros(4, 8, dtype=torch.bfloat16)
+                    full_x[0, 0] = 1.0
+                    full_x[1, 1] = 1.0
+                    full_x[2, 2] = 1.0
+                    runner.moe_config.is_sequence_parallel = True
+                    with (
+                        patch(
+                            "vllm_ascend.ops.fused_moe.fused_moe.tensor_model_parallel_all_gather",
+                            return_value=full_x,
+                        ) as mock_ag,
+                        patch(
+                            "vllm_ascend.ops.fused_moe.fused_moe._EXTRA_CTX",
+                            SimpleNamespace(num_tokens=3),
+                        ),
+                    ):
+                        for tp_rank, shard in ((0, full_x[:2]), (1, full_x[2:])):
+                            runner.moe_config.tp_group = SimpleNamespace(world_size=2, rank_in_group=tp_rank)
+                            sp_out = AscendMoERunner._compute_router_logits(runner, shard, shard)
+                            assert sp_out.dtype == torch.float32 and sp_out.shape == (2, 8)
+                            if tp_rank == 0:
+                                torch.testing.assert_close(sp_out[0], expected_row0)
+                                torch.testing.assert_close(sp_out[1], expected_row1)
+                            else:
+                                expected_row2 = torch.zeros(8, dtype=torch.float32)
+                                expected_row2[2] = 1.0
+                                torch.testing.assert_close(sp_out[0], expected_row2)
+                                torch.testing.assert_close(sp_out[1], torch.zeros(8, dtype=torch.float32))
+                        assert mock_ag.call_count == 2
+                        # Reusing already-gathered shared input skips redundant all_gather.
+                        reused = AscendMoERunner._apply_router_linear(runner, full_x[2:], gathered_input=full_x)
+                        assert mock_ag.call_count == 2 and reused.shape == (2, 8)
     finally:
         lora_utils._all_lora_classes = original

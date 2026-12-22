@@ -1,6 +1,6 @@
 # LoRA Adapters
 
-This document describes how to enable and configure LoRA adapters for vLLM-Ascend serving, covering supported hardware, LoRA parameters, the single-slot fast path, and base and LoRA request examples. It applies to users deploying LoRA adapters on Atlas A2 and Atlas A3.
+This document describes how to enable and configure LoRA adapters for vLLM-Ascend serving, covering supported hardware, LoRA parameters, the single-slot fast path, and base and LoRA request examples. It applies to users deploying LoRA adapters on Atlas A2, Atlas A3, and Atlas A5.
 
 ## Feature Introduction
 
@@ -10,7 +10,7 @@ Argument semantics and adapter file layout follow the [vLLM LoRA guide](https://
 
 ## Supported Hardware
 
-LoRA on vLLM-Ascend is supported on Atlas 300I Duo, Atlas A2, and Atlas A3.
+LoRA on vLLM-Ascend is supported on Atlas 300I Duo, Atlas A2, Atlas A3, and Atlas A5.
 
 LoRA applies to both dense models and mixture-of-experts (MoE) models. The base model stays frozen. Each request selects an adapter by the `name` registered at startup. The current MoE support status is as follows:
 
@@ -18,9 +18,9 @@ LoRA applies to both dense models and mixture-of-experts (MoE) models. The base 
 | --- | --- | --- |
 | Non-quantized | Supported | Supported |
 | W8A8 dynamic quantization | Supported | Supported |
-| W4A8 dynamic quantization (per-channel) | Supported | Supported (AllGather in graph mode, All-to-All in eager mode) |
+| W4A8 dynamic quantization (per-channel) | Supported | Supported (AllGather in FULL graph mode, AlltoAllV in eager/piecewise mode) |
 
-Other MoE quantization methods (including per-group W4A8 and weights with antiquant offsets), routed-expert MoE LoRA under data parallelism (`data_parallel_size > 1`), Fused MC2, and EPLB are not supported with LoRA (`data_parallel_size > 1` skips MoE expert wrapping so attention and shared-expert adapters can still run while rejecting expert adapter weights on load).
+Other MoE quantization methods (including per-group W4A8 and weights with antiquant offsets), routed-expert MoE LoRA under data parallelism (`data_parallel_size > 1`), uneven expert parallelism (`global_num_experts % ep_size != 0`), or `--fully-sharded-loras` with MoE tensor parallelism (`tp_size > 1`), Fused MC2, and EPLB are not supported with LoRA (`data_parallel_size > 1`, uneven EP, and TP-sharded `--fully-sharded-loras` skip MoE expert wrapping so attention and shared-expert adapters can still run while rejecting expert adapter weights on load). On recent vLLM main, MoE DP LoRA additionally requires internal load balancing, `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`, and `max_cpu_loras == max_loras`.
 
 ### LoRA with expert parallelism
 
@@ -43,7 +43,7 @@ For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-exper
 | `--enable-lora` | flag | off | Enables LoRA and loads the adapters given by `--lora-modules`. |
 | `--lora-modules` | JSON | none | Registers an adapter. Fields are `name`, `path`, and `base_model_name`. A MoE adapter may also set `is_3d_lora_weight`. |
 | `--max-loras` | int | 1 | Maximum number of adapters active in one batch. |
-| `--max-lora-rank` | int | 16 | Upper bound on the adapter rank `r`. Must be one of 8, 16, 32, 64, and must be greater than or equal to `r`. |
+| `--max-lora-rank` | int | 16 | Upper bound on the adapter rank `r`. Upstream allows `{1, 8, 16, 32, 64, 128, 256, 320, 512}` (`>= 128` uses the Torch ops fallback on Ascend); Ascend's custom kernels and single-slot fast path are validated for `{8, 16, 32, 64}`. Must be `>= r`. |
 | `--fully-sharded-loras` | flag | off | Shards the full LoRA computation across tensor-parallel ranks. By default only part of that computation is sharded. |
 
 ### --enable-lora
@@ -54,11 +54,11 @@ For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-exper
 
 `name` is the value the client sends as `model`. `path` is the PEFT adapter directory, which contains `adapter_config.json` and the weight file. `base_model_name` records the base checkpoint the adapter was trained on. The client does not send `base_model_name`.
 
-For a fused PEFT MoE adapter, set `is_3d_lora_weight` to `true`. The expert LoRA weights are then one stacked tensor, such as `experts.gate_up_proj` and `experts.down_proj`. Per-expert keys use `false`. Non-MoE models ignore this field. Layout rules are in the upstream [vLLM LoRA guide](https://docs.vllm.ai/en/latest/features/lora/).
+For a fused PEFT MoE adapter, set `is_3d_lora_weight` to `true`. In vLLM's 3D-to-2D mixed MoE loader (`_convert_3d_to_2d_moe_lora`), stacked expert adapters use `experts.base_layer` (gate/up) and `experts` (down) module keys. Per-expert 2D keys use `false`. Non-MoE models ignore this field. Layout rules are in the upstream [vLLM LoRA guide](https://docs.vllm.ai/en/latest/features/lora/).
 
 ### --max-loras and --max-lora-rank
 
-`--max-lora-rank` must be one of 8, 16, 32, or 64, and it must be at least the rank `r` in `adapter_config.json`. `--max-loras 1` keeps a single device slot. That is the setting used by the fast path in the next section.
+`--max-lora-rank` accepts vLLM's allowed ranks `{1, 8, 16, 32, 64, 128, 256, 320, 512}` (must be at least `r` in `adapter_config.json`). Ranks `{8, 16, 32, 64}` are the validated hardware-accelerated range on Atlas A2, Atlas A3, and Atlas A5; ranks `>= 128` fall back to Torch ops. `--max-loras 1` keeps a single device slot. That is the setting used by the fast path in the next section.
 
 ### --fully-sharded-loras
 
@@ -66,7 +66,7 @@ Without this flag, tensor parallelism shards only part of the LoRA computation. 
 
 ## Performance
 
-**Single-slot fast path.** On Atlas A2 and Atlas A3, `--max-loras 1`, `--fully-sharded-loras` left off, BF16 weights, a rank in {8, 16, 32, 64}, and at most 128 tokens select two kernels. Shrink splits the long input dimension (split-K) so more compute units work on a small token count. Expand is fused: it reduces those partials, applies the adapter mask and scale, multiplies by B, and adds the delta into the base output in one launch. More than one active adapter, `--fully-sharded-loras`, or a rank outside that set stays on the general SGMV/BGMV path.
+**Single-slot fast path.** On Atlas A2 and Atlas A3 during graph capture, `--max-loras 1`, `--fully-sharded-loras` left off, contiguous BF16 inputs/outputs/weights, a rank in {8, 16, 32, 64}, and width/rank token thresholds (output width `< 5120`: `<= 128` tokens; `[5120, 8192)`: `<= 128` for rank 8 and `<= 64` for ranks 16/32/64; `>= 8192`: `<= 32` for ranks 8/16 and `<= 64` for ranks 32/64) select two Triton kernels. Shrink splits the long input dimension (split-K) so more compute units work on a small token count. Expand is fused: it reduces those partials, applies the adapter mask and scale, multiplies by B, and adds the delta into the base output in one launch. On Atlas A2 (and other non-Triton-SGMV SoCs), other single-slot non-fully-sharded packed linear shapes and narrow single-slot slices (`output_slice < max_lora_rank` when the single-slot mask is available) fall back to the masked matmul path; on Atlas A3, same-dtype unpadded single-slot packed linears (`add_inputs=True`, `output_slice >= rank`, with Triton available) that miss the specialized fast-path thresholds also fall back to masked matmul, while on Atlas A3/A5 mismatched dtypes, padded outputs, overwrite (`add_inputs=False`), narrow slices, multiple active adapters, `--fully-sharded-loras`, and unpacked linears route through the general Triton SGMV/BGMV backend (with Torch fallback for unsupported shapes/ranks), and Atlas A2 / other SoCs use Ascend custom ops (or Torch ops when `--max-lora-rank >= 128` or custom LoRA ops are unavailable).
 
 **Fully sharded LoRA.** Add `--fully-sharded-loras` when partial sharding is the limiter. This path does not use the fused single-slot kernels above.
 
@@ -87,19 +87,19 @@ To use the fully sharded path, add `--fully-sharded-loras` on the same command.
 
 ### DeepSeek-V4.1
 
-This path enables language-model LoRA projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `gate_up_proj`, `down_proj`, and shared experts) on DeepSeek-V4.1:
+This path enables language-model LoRA projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, router `gate`, `gate_up_proj`, `down_proj`, and shared experts) on DeepSeek-V4.1:
 
 - HF text-backbone `.attn.`, `.ffn.`, `.w1.`, `.w2.`, and `.w3.` names map onto `self_attn`, `mlp`, `gate_proj`, `down_proj`, and `up_proj` under `language_model.`. Vision and aligner modules stay frozen.
 - **MoE adapter formats**:
     - **2D per-expert keys (default)**: e.g. `model.layers.<L>.mlp.experts.<E>.{gate_proj,up_proj,down_proj}.lora_{A,B}.weight` or HF-spelled `model.layers.<L>.ffn.experts.<E>.{w1,w2,w3}.lora_{A,B}.weight`.
-    - **3D fused expert keys**: requires `--enable-mixed-moe-lora-format` and `"is_3d_lora_weight": true` in `--lora-modules` (or the dynamic load request).
+    - **3D fused expert keys**: requires `--enable-mixed-moe-lora-format` and `"is_3d_lora_weight": true` in `--lora-modules` (or the dynamic load request), using vLLM's `experts.base_layer` / `experts` 3D layout.
 - **Graph capture & parallel mode**:
-    - LoRA + EP uses AllGather when ACL graph capture is enabled and All-to-All under `--enforce-eager` (MC2/Fused MC2 are unsupported).
+    - LoRA + EP uses AllGather during `FULL` graph execution (including captured decode under `FULL_DECODE_ONLY`) and AlltoAllV for eager and piecewise execution (MC2/Fused MC2 are unsupported).
     - Set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` when running LoRA under `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
 - **Quantization & constraints**:
     - W4A8 MoE LoRA requires per-channel weight scales without antiquant offsets or EPLB. On 8-way TP, W4A8 MoE checkpoints require `--enable-expert-parallel`.
-    - Active `wo_a` adapters require `n_local_groups == 1`, no fine-grained o_proj TP, and `--fully-sharded-loras` disabled. Under unsupported topologies, Ascend skips wrapping `wo_a` at startup so non-`wo_a` adapters can still start and serve while rejecting adapters that contain `wo_a` weights on load with `NotImplementedError`.
-    - Routed-expert MoE LoRA requires `data_parallel_size=1` (TP and TP + EP are supported). Under `data_parallel_size > 1`, Ascend skips wrapping `MoERunner` layers so attention and shared-expert adapters can run while rejecting routed-expert adapter weights on load with `NotImplementedError`.
+    - Active `wo_a` adapters require `n_local_groups == 1`, no fine-grained o_proj TP, and `--fully-sharded-loras` disabled. Active `wo_b` adapters also require fine-grained o_proj TP disabled. Under unsupported topologies, Ascend skips wrapping `wo_a` (and `wo_b` under fine-grained o_proj TP) at startup so unaffected adapters can still start and serve while rejecting unsupported target weights on load with `NotImplementedError`.
+    - Routed-expert MoE LoRA requires `data_parallel_size=1` (TP and evenly divisible TP + EP with `global_num_experts % ep_size == 0` are supported) and `--fully-sharded-loras` disabled with both `--enable-expert-parallel` (mutually exclusive upstream) and MoE TP > 1. Under `data_parallel_size > 1`, uneven EP (`global_num_experts % ep_size != 0`), or TP-sharded `--fully-sharded-loras`, Ascend skips wrapping `MoERunner` layers so attention and shared-expert adapters can run while rejecting routed-expert adapter weights on load with `NotImplementedError` (explicitly listing an unwrapped module in `--lora-target-modules` fails fast at startup with `ValueError`). For `data_parallel_size > 1` on recent vLLM main, also use internal load balancing, `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`, and `max_cpu_loras == max_loras`.
 
 Set `WEIGHTS_DIR` and `ADAPTER_ROOT` to compatible local artifacts before launching:
 

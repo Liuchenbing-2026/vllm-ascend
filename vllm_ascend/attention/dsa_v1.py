@@ -2454,6 +2454,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # Quantization stays after all-to-all; communication buffers keep their input dtype.
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(oproj_tp_size * exchange_num_tokens, -1)
+            if _is_lora_wrapped(self.wo_b):
+                raise NotImplementedError(
+                    "LoRA on wo_b does not support fine-grained o_proj TP. "
+                    "Disable fine-grained o_proj TP or drop wo_b from the adapter."
+                )
             o_proj_output = self.wo_b(o_proj_input)
             # reduce_scatter via a raw dist collective into an address-stable
             # static buffer. oproj_group.reduce_scatter is a list-based wrapper
