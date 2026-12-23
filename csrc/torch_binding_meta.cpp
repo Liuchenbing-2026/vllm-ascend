@@ -62,6 +62,10 @@ void bgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_
 void bgmv_fused_shrink_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
                                    const c10::optional<at::Tensor>&, double, int64_t, int64_t, bool) {}
 
+void bgmv_fused_shrink_expand_2slice_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                                          at::Tensor&, at::Tensor&, at::Tensor&, const c10::optional<at::Tensor>&,
+                                          double, int64_t, int64_t, int64_t, bool) {}
+
 void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, double) {}
 
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
@@ -1697,6 +1701,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Bgmv expand
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("bgmv_fused_shrink_expand", &vllm_ascend::meta::bgmv_fused_shrink_expand_meta);
+    ops.impl("bgmv_fused_shrink_expand_2slice", &vllm_ascend::meta::bgmv_fused_shrink_expand_2slice_meta);
     // Sgmv expand
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
 #endif
@@ -1733,6 +1738,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("bgmv_fused_shrink_expand", &vllm_ascend::meta::bgmv_fused_shrink_expand_meta);
+    ops.impl("bgmv_fused_shrink_expand_2slice", &vllm_ascend::meta::bgmv_fused_shrink_expand_2slice_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
 #endif

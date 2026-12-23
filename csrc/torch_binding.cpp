@@ -677,6 +677,11 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     cmd.Run();
 }
 
+static int64_t lora_slot_count(const at::Tensor &weight)
+{
+    return weight.dim() == 3 ? weight.size(0) : weight.size(0) * weight.size(1);
+}
+
 void bgmv_fused_shrink_expand(at::Tensor &x, at::Tensor &weight_a, at::Tensor &weight_b,
                               at::Tensor &indices_a, at::Tensor &indices_b, at::Tensor &y,
                               const c10::optional<at::Tensor> &routed_weights, double scale,
@@ -708,6 +713,12 @@ void bgmv_fused_shrink_expand(at::Tensor &x, at::Tensor &weight_a, at::Tensor &w
     if (batch_size == 0) {
         return;
     }
+    int64_t slots_a = lora_slot_count(weight_a);
+    int64_t slots_b = lora_slot_count(weight_b);
+    TORCH_CHECK(slots_a > 0 && slots_b > 0,
+                "weight_a and weight_b must have non-zero slot capacities");
+    uint64_t num_slots_a_u64 = static_cast<uint64_t>(slots_a);
+    uint64_t num_slots_b_u64 = static_cast<uint64_t>(slots_b);
     int64_t input_hidden_dim = x.size(1);
     int64_t lora_rank = weight_a.size(-2);
     int64_t weight_b_stride_rows = weight_b.size(-2);
@@ -755,15 +766,157 @@ void bgmv_fused_shrink_expand(at::Tensor &x, at::Tensor &weight_a, at::Tensor &w
     cmd.Name("bgmv_fused_shrink_expand");
     cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_a_ptr, weight_b_ptr, indices_a_ptr, indices_b_ptr,
                           indices_size, y_ptr, routed_weights_ptr, batch_size_u32, input_hidden_u32, lora_rank_u32,
-                          slice_size_u32, weight_b_stride_u32, slice_offset_u32, output_full_u32, scale_f,
-                          add_inputs, has_routed_weights, device_id]() -> int {
+                          slice_size_u32, weight_b_stride_u32, num_slots_a_u64, num_slots_b_u64, slice_offset_u32,
+                          output_full_u32, scale_f, add_inputs, has_routed_weights, device_id]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
         int64_t aiv_num = get_cached_aiv_num(device_id >= 0 ? device_id : 0);
         bgmv_fused_shrink_expand_impl(dtype, stream, x_ptr, weight_a_ptr, weight_b_ptr, indices_a_ptr, indices_b_ptr,
                                       indices_size, y_ptr, y_ptr, routed_weights_ptr, batch_size_u32,
                                       static_cast<uint32_t>(aiv_num), input_hidden_u32, lora_rank_u32,
-                                      slice_size_u32, weight_b_stride_u32, slice_offset_u32, output_full_u32,
+                                      slice_size_u32, weight_b_stride_u32, num_slots_a_u64, num_slots_b_u64,
+                                      slice_offset_u32, output_full_u32,
                                       scale_f, add_inputs, has_routed_weights);
+        return 0;
+    });
+    cmd.Run();
+}
+
+static uint64_t validate_and_get_lora_slot_stride(const at::Tensor &weight, const char *name)
+{
+    TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
+                name, " should be 3D [num_slots, rows, cols] or 4D [num_loras, num_experts, rows, cols]");
+    int64_t rows = weight.size(-2);
+    int64_t cols = weight.size(-1);
+    int64_t min_stride = rows * cols;
+    TORCH_CHECK(weight.stride(-1) == 1 && weight.stride(-2) == cols,
+                name, " last two dimensions must be contiguous");
+    if (weight.dim() == 3) {
+        if (weight.size(0) <= 1) {
+            return static_cast<uint64_t>(min_stride);
+        }
+        TORCH_CHECK(weight.stride(0) >= min_stride, name, " slot stride must be >= rows * cols");
+        return static_cast<uint64_t>(weight.stride(0));
+    }
+    if (weight.size(1) == 1) {
+        if (weight.size(0) <= 1) {
+            return static_cast<uint64_t>(min_stride);
+        }
+        TORCH_CHECK(weight.stride(0) >= min_stride, name, " slot stride must be >= rows * cols");
+        return static_cast<uint64_t>(weight.stride(0));
+    }
+    TORCH_CHECK(weight.stride(1) >= min_stride &&
+                    (weight.size(0) <= 1 || weight.stride(0) == weight.size(1) * weight.stride(1)),
+                name, " 4D tensor must have uniform per-expert slot stride");
+    return static_cast<uint64_t>(weight.stride(1));
+}
+
+void bgmv_fused_shrink_expand_2slice(at::Tensor &x, at::Tensor &weight_a0, at::Tensor &weight_a1,
+                                     at::Tensor &weight_b0, at::Tensor &weight_b1,
+                                     at::Tensor &indices_a, at::Tensor &indices_b, at::Tensor &y,
+                                     const c10::optional<at::Tensor> &routed_weights, double scale,
+                                     int64_t slice_offset, int64_t slice_size0, int64_t slice_size1,
+                                     bool add_inputs)
+{
+    at::ScalarType scalar_type = x.scalar_type();
+#ifdef ASCEND_PLATFORM_310P
+    TORCH_CHECK(scalar_type == torch::kHalf, "bgmv_fused_shrink_expand_2slice only supports half on Atlas 300I DUO");
+#else
+    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
+#endif
+    TORCH_CHECK(weight_a0.scalar_type() == scalar_type && weight_a1.scalar_type() == scalar_type &&
+                    weight_b0.scalar_type() == scalar_type && weight_b1.scalar_type() == scalar_type &&
+                    y.scalar_type() == scalar_type,
+                "x, weights, and y must share dtype");
+    TORCH_CHECK(x.dim() == 2 && y.dim() == 2, "x and y should be 2D");
+    TORCH_CHECK(indices_a.dim() == 1 && indices_b.dim() == 1, "indices_a and indices_b should be 1D");
+    TORCH_CHECK(indices_a.scalar_type() == torch::kLong && indices_b.scalar_type() == torch::kLong,
+                "indices_a and indices_b must be int64");
+    TORCH_CHECK(x.is_contiguous() && indices_a.is_contiguous() && indices_b.is_contiguous() && y.is_contiguous(),
+                "x, indices, and y must be contiguous");
+    int64_t batch_size = x.size(0);
+    TORCH_CHECK(y.size(0) == batch_size && indices_a.size(0) == batch_size && indices_b.size(0) == batch_size,
+                "batch dimension mismatch across x, y, indices_a, indices_b");
+    if (batch_size == 0) {
+        return;
+    }
+    uint64_t a0_stride = validate_and_get_lora_slot_stride(weight_a0, "weight_a0");
+    uint64_t a1_stride = validate_and_get_lora_slot_stride(weight_a1, "weight_a1");
+    uint64_t b0_stride = validate_and_get_lora_slot_stride(weight_b0, "weight_b0");
+    uint64_t b1_stride = validate_and_get_lora_slot_stride(weight_b1, "weight_b1");
+    int64_t slots_a0 = lora_slot_count(weight_a0);
+    int64_t slots_a1 = lora_slot_count(weight_a1);
+    int64_t slots_b0 = lora_slot_count(weight_b0);
+    int64_t slots_b1 = lora_slot_count(weight_b1);
+    TORCH_CHECK(slots_a0 > 0 && slots_a0 == slots_a1 && slots_b0 > 0 && slots_b0 == slots_b1,
+                "2-slice weights must have matching non-zero slot capacities");
+    uint64_t num_slots_a_u64 = static_cast<uint64_t>(slots_a0);
+    uint64_t num_slots_b_u64 = static_cast<uint64_t>(slots_b0);
+
+    int64_t input_hidden_dim = x.size(1);
+    int64_t lora_rank = weight_a0.size(-2);
+    int64_t output_full_dim = y.size(1);
+    TORCH_CHECK(weight_a0.size(-1) == input_hidden_dim && weight_a1.size(-1) == input_hidden_dim,
+                "weight_a hidden_in mismatch");
+    TORCH_CHECK(weight_a1.size(-2) == lora_rank && weight_b0.size(-1) == lora_rank &&
+                    weight_b1.size(-1) == lora_rank,
+                "lora rank mismatch across 2-slice weights");
+    TORCH_CHECK(lora_rank == 8 || lora_rank == 16 || lora_rank == 32 || lora_rank == 64,
+                "bgmv_fused_shrink_expand_2slice supports rank in {8, 16, 32, 64}");
+    TORCH_CHECK(input_hidden_dim > lora_rank, "input_hidden_dim should be greater than lora_rank");
+    TORCH_CHECK(slice_offset >= 0 && slice_size0 >= lora_rank && slice_size1 >= lora_rank &&
+                    (slice_offset + slice_size0 + slice_size1) <= output_full_dim,
+                "invalid slice_offset/slice_size0/slice_size1 for y");
+    TORCH_CHECK(weight_b0.size(-2) >= slice_size0 && weight_b1.size(-2) >= slice_size1,
+                "weight_b rows must be >= slice_size");
+    TORCH_CHECK(input_hidden_dim % 16 == 0 && slice_size0 % 16 == 0 && slice_size1 % 16 == 0 &&
+                    slice_offset % 16 == 0 && output_full_dim % 16 == 0,
+                "input_hidden_dim, slice sizes, slice_offset, and output_full_dim must be multiples of 16");
+
+    bool has_routed_weights = routed_weights.has_value();
+    void* routed_weights_ptr = x.data_ptr();
+    if (has_routed_weights) {
+        const at::Tensor &rw = routed_weights.value();
+        TORCH_CHECK(rw.dim() == 1 && rw.size(0) == batch_size && rw.scalar_type() == torch::kFloat &&
+                        rw.is_contiguous(),
+                    "routed_weights must be contiguous float32 [batch_size]");
+        routed_weights_ptr = rw.data_ptr();
+    }
+
+    void* x_ptr = x.data_ptr();
+    void* wa0_ptr = weight_a0.data_ptr();
+    void* wa1_ptr = weight_a1.data_ptr();
+    void* wb0_ptr = weight_b0.data_ptr();
+    void* wb1_ptr = weight_b1.data_ptr();
+    void* indices_a_ptr = indices_a.data_ptr();
+    void* indices_b_ptr = indices_b.data_ptr();
+    void* y_ptr = y.data_ptr();
+    uint32_t indices_size = static_cast<uint32_t>(indices_a.size(0));
+    uint32_t batch_size_u32 = static_cast<uint32_t>(batch_size);
+    uint32_t input_hidden_u32 = static_cast<uint32_t>(input_hidden_dim);
+    uint32_t lora_rank_u32 = static_cast<uint32_t>(lora_rank);
+    uint32_t slice_size0_u32 = static_cast<uint32_t>(slice_size0);
+    uint32_t slice_size1_u32 = static_cast<uint32_t>(slice_size1);
+    uint32_t slice_offset_u32 = static_cast<uint32_t>(slice_offset);
+    uint32_t output_full_u32 = static_cast<uint32_t>(output_full_dim);
+    float scale_f = static_cast<float>(scale);
+    int device_id = static_cast<int>(x.device().index());
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("bgmv_fused_shrink_expand_2slice");
+    cmd.SetCustomHandler([scalar_type, stream, x_ptr, wa0_ptr, wa1_ptr, wb0_ptr, wb1_ptr,
+                          indices_a_ptr, indices_b_ptr, indices_size, y_ptr, routed_weights_ptr,
+                          batch_size_u32, input_hidden_u32, lora_rank_u32, slice_size0_u32, slice_size1_u32,
+                          a0_stride, a1_stride, b0_stride, b1_stride, num_slots_a_u64, num_slots_b_u64,
+                          slice_offset_u32, output_full_u32, scale_f, add_inputs, has_routed_weights, device_id]() -> int {
+        auto dtype = get_dtype_from_torch(scalar_type);
+        int64_t aiv_num = get_cached_aiv_num(device_id >= 0 ? device_id : 0);
+        bgmv_fused_shrink_expand_2slice_impl(
+            dtype, stream, x_ptr, wa0_ptr, wa1_ptr, wb0_ptr, wb1_ptr,
+            indices_a_ptr, indices_b_ptr, indices_size, y_ptr, y_ptr, routed_weights_ptr,
+            batch_size_u32, static_cast<uint32_t>(aiv_num), input_hidden_u32, lora_rank_u32,
+            slice_size0_u32, slice_size1_u32, a0_stride, a1_stride, b0_stride, b1_stride,
+            num_slots_a_u64, num_slots_b_u64,
+            slice_offset_u32, output_full_u32, scale_f, add_inputs, has_routed_weights);
         return 0;
     });
     cmd.Run();
@@ -3045,6 +3198,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int slice_offset, int slice_size, bool add_inputs=True) -> ()");
     ops.impl("bgmv_fused_shrink_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_fused_shrink_expand);
 
+    ops.def(
+        "bgmv_fused_shrink_expand_2slice("
+        "Tensor x, Tensor weight_a0, Tensor weight_a1, Tensor weight_b0, Tensor weight_b1,"
+        "Tensor indices_a, Tensor indices_b, Tensor(a!) y,"
+        "Tensor? routed_weights, float scale,"
+        "int slice_offset, int slice_size0, int slice_size1, bool add_inputs=True) -> ()");
+    ops.impl("bgmv_fused_shrink_expand_2slice", torch::kPrivateUse1, &vllm_ascend::bgmv_fused_shrink_expand_2slice);
+
     ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
     ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
 
@@ -3206,6 +3367,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? routed_weights, float scale,"
         "int slice_offset, int slice_size, bool add_inputs=True) -> ()");
     ops.impl("bgmv_fused_shrink_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_fused_shrink_expand);
+
+    ops.def(
+        "bgmv_fused_shrink_expand_2slice("
+        "Tensor x, Tensor weight_a0, Tensor weight_a1, Tensor weight_b0, Tensor weight_b1,"
+        "Tensor indices_a, Tensor indices_b, Tensor(a!) y,"
+        "Tensor? routed_weights, float scale,"
+        "int slice_offset, int slice_size0, int slice_size1, bool add_inputs=True) -> ()");
+    ops.impl("bgmv_fused_shrink_expand_2slice", torch::kPrivateUse1, &vllm_ascend::bgmv_fused_shrink_expand_2slice);
 
     ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
     ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);

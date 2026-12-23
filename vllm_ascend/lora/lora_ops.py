@@ -35,12 +35,179 @@ except ImportError:
 
 _BGMV_FUSED_SUPPORTED_RANKS = (8, 16, 32, 64)
 _BGMV_FUSED_DENSE_MAX_TOKENS = 48
+# During graph capture, 2-launch Triton amortizes A0+A1 across BLOCK_M=32 via
+# tl.dot; real A2 microbenchmarks show 1-launch 2-slice AscendC wins 1.40-1.68x
+# at M<=16 while Triton wins at M>=24 (eager decode has no Triton, so up to 48).
+_BGMV_FUSED_DENSE_2SLICE_CAPTURE_MAX_TOKENS = 16
 
 
 def has_bgmv_fused_shrink_expand() -> bool:
     """Return whether the compiled _C_ascend extension exposes bgmv_fused_shrink_expand."""
     c_ascend = getattr(torch.ops, "_C_ascend", None)
     return c_ascend is not None and hasattr(c_ascend, "bgmv_fused_shrink_expand")
+
+
+def has_bgmv_fused_shrink_expand_2slice() -> bool:
+    """Return whether the compiled _C_ascend extension exposes bgmv_fused_shrink_expand_2slice."""
+    c_ascend = getattr(torch.ops, "_C_ascend", None)
+    return c_ascend is not None and hasattr(c_ascend, "bgmv_fused_shrink_expand_2slice")
+
+
+def _is_valid_lora_2slice_weight(weight: torch.Tensor) -> bool:
+    """Match C++ validate_and_get_lora_slot_stride invariants for 3D/4D LoRA slices."""
+    if weight.dim() not in (3, 4):
+        return False
+    rows, cols = weight.size(-2), weight.size(-1)
+    min_stride = rows * cols
+    if weight.stride(-1) != 1 or weight.stride(-2) != cols:
+        return False
+    if weight.dim() == 3:
+        return weight.size(0) <= 1 or weight.stride(0) >= min_stride
+    if weight.size(1) == 1:
+        return weight.size(0) <= 1 or weight.stride(0) >= min_stride
+    return weight.stride(1) >= min_stride and (
+        weight.size(0) <= 1 or weight.stride(0) == weight.size(1) * weight.stride(1)
+    )
+
+
+def _lora_slot_count(weight: torch.Tensor) -> int:
+    return weight.size(0) if weight.dim() == 3 else weight.size(0) * weight.size(1)
+
+
+def can_use_bgmv_fused_shrink_expand_2slice(
+    inputs: torch.Tensor,
+    lora_a0: torch.Tensor,
+    lora_a1: torch.Tensor,
+    lora_b0: torch.Tensor,
+    lora_b1: torch.Tensor,
+    indices_a: torch.Tensor,
+    indices_b: torch.Tensor,
+    output_tensor: torch.Tensor,
+    routed_weights: torch.Tensor | None,
+    slice_offset: int,
+    slice_size0: int,
+    slice_size1: int,
+    add_inputs: bool = True,
+) -> bool:
+    """Validate hardware alignment, dtype, stride, and rank invariants for 2-slice fused BGMV."""
+    if not add_inputs:
+        return False
+    if inputs.dim() != 2 or output_tensor.dim() != 2:
+        return False
+    if not (
+        _is_valid_lora_2slice_weight(lora_a0)
+        and _is_valid_lora_2slice_weight(lora_a1)
+        and _is_valid_lora_2slice_weight(lora_b0)
+        and _is_valid_lora_2slice_weight(lora_b1)
+    ):
+        return False
+    slots_a0 = _lora_slot_count(lora_a0)
+    slots_a1 = _lora_slot_count(lora_a1)
+    slots_b0 = _lora_slot_count(lora_b0)
+    slots_b1 = _lora_slot_count(lora_b1)
+    if slots_a0 <= 0 or slots_a0 != slots_a1 or slots_b0 <= 0 or slots_b0 != slots_b1:
+        return False
+    if indices_a.dim() != 1 or indices_b.dim() != 1:
+        return False
+    dtype = inputs.dtype
+    if dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if (
+        lora_a0.dtype != dtype
+        or lora_a1.dtype != dtype
+        or lora_b0.dtype != dtype
+        or lora_b1.dtype != dtype
+        or output_tensor.dtype != dtype
+    ):
+        return False
+    if indices_a.dtype != torch.long or indices_b.dtype != torch.long:
+        return False
+    if not (
+        inputs.is_contiguous()
+        and indices_a.is_contiguous()
+        and indices_b.is_contiguous()
+        and output_tensor.is_contiguous()
+    ):
+        return False
+    batch_size = inputs.size(0)
+    if batch_size == 0:
+        return False
+    if output_tensor.size(0) != batch_size or indices_a.size(0) != batch_size or indices_b.size(0) != batch_size:
+        return False
+    hidden_in = inputs.size(1)
+    rank = lora_a0.size(-2)
+    output_full_dim = output_tensor.size(1)
+    if rank not in _BGMV_FUSED_SUPPORTED_RANKS:
+        return False
+    if (
+        lora_a0.size(-1) != hidden_in
+        or lora_a1.size(-1) != hidden_in
+        or lora_a1.size(-2) != rank
+        or lora_b0.size(-1) != rank
+        or lora_b1.size(-1) != rank
+    ):
+        return False
+    if (
+        hidden_in <= rank
+        or slice_offset < 0
+        or slice_size0 < rank
+        or slice_size1 < rank
+        or (slice_offset + slice_size0 + slice_size1) > output_full_dim
+    ):
+        return False
+    if lora_b0.size(-2) < slice_size0 or lora_b1.size(-2) < slice_size1:
+        return False
+    if (
+        (hidden_in & 15) != 0
+        or (slice_size0 & 15) != 0
+        or (slice_size1 & 15) != 0
+        or (slice_offset & 15) != 0
+        or (output_full_dim & 15) != 0
+    ):
+        return False
+    return routed_weights is None or (
+        routed_weights.dim() == 1
+        and routed_weights.size(0) == batch_size
+        and routed_weights.dtype == torch.float32
+        and routed_weights.is_contiguous()
+    )
+
+
+def bgmv_fused_shrink_expand_2slice(
+    inputs: torch.Tensor,
+    lora_a0: torch.Tensor,
+    lora_a1: torch.Tensor,
+    lora_b0: torch.Tensor,
+    lora_b1: torch.Tensor,
+    indices_a: torch.Tensor,
+    indices_b: torch.Tensor,
+    output_tensor: torch.Tensor,
+    routed_weights: torch.Tensor | None = None,
+    scaling: float = 1.0,
+    slice_offset: int = 0,
+    slice_size0: int | None = None,
+    slice_size1: int | None = None,
+    add_inputs: bool = True,
+) -> torch.Tensor:
+    actual_size0 = lora_b0.size(-2) if slice_size0 is None else slice_size0
+    actual_size1 = lora_b1.size(-2) if slice_size1 is None else slice_size1
+    torch.ops._C_ascend.bgmv_fused_shrink_expand_2slice(
+        inputs,
+        lora_a0,
+        lora_a1,
+        lora_b0,
+        lora_b1,
+        indices_a,
+        indices_b,
+        output_tensor,
+        routed_weights,
+        scaling,
+        slice_offset,
+        actual_size0,
+        actual_size1,
+        add_inputs,
+    )
+    return output_tensor
 
 
 def can_use_bgmv_fused_shrink_expand(
@@ -61,6 +228,8 @@ def can_use_bgmv_fused_shrink_expand(
     if inputs.dim() != 2 or output_tensor.dim() != 2:
         return False
     if lora_a_weights.dim() not in (3, 4) or lora_b_weights.dim() not in (3, 4):
+        return False
+    if _lora_slot_count(lora_a_weights) <= 0 or _lora_slot_count(lora_b_weights) <= 0:
         return False
     if indices_a.dim() != 1 or indices_b.dim() != 1:
         return False
@@ -715,6 +884,32 @@ def _lora_linear_impl(
     if use_kernel:
         wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, add_inputs)
     else:
+        fused_dense_limit = (
+            _BGMV_FUSED_DENSE_2SLICE_CAPTURE_MAX_TOKENS
+            if len(lora_a_stacked) == 2 and _lora_is_capturing()
+            else _BGMV_FUSED_DENSE_MAX_TOKENS
+        )
+        if (
+            wrapper._single_lora_slot
+            and add_inputs
+            and len(lora_a_stacked) in (1, 2)
+            and x.device.type == "npu"
+            and y.device.type == "npu"
+            and x.ndim >= 2
+            and y.ndim >= 2
+            and x.view(-1, x.shape[-1]).size(0) <= fused_dense_limit
+            and hasattr(wrapper, "_try_lora_linear_fused_bgmv")
+            and wrapper._try_lora_linear_fused_bgmv(
+                y,
+                x,
+                lora_a_stacked,
+                lora_b_stacked,
+                scale,
+                output_slices,
+                add_inputs=add_inputs,
+            )
+        ):
+            return
         if wrapper._single_lora_slot and _try_lora_linear_triton(
             wrapper,
             y,
@@ -726,27 +921,6 @@ def _lora_linear_impl(
             packed_lora_a,
             packed_lora_b,
             add_inputs,
-        ):
-            return
-        if (
-            wrapper._single_lora_slot
-            and add_inputs
-            and len(lora_a_stacked) == 1
-            and x.device.type == "npu"
-            and y.device.type == "npu"
-            and x.ndim >= 2
-            and y.ndim >= 2
-            and x.view(-1, x.shape[-1]).size(0) <= _BGMV_FUSED_DENSE_MAX_TOKENS
-            and hasattr(wrapper, "_try_lora_linear_fused_bgmv")
-            and wrapper._try_lora_linear_fused_bgmv(
-                y,
-                x,
-                lora_a_stacked,
-                lora_b_stacked,
-                scale,
-                output_slices,
-                add_inputs=add_inputs,
-            )
         ):
             return
         wrapper._lora_linear_matmul(
