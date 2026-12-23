@@ -570,9 +570,40 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(pertoken_scale)
 
         if should_gather_allgather_lora_indices(self.lora_context):
-            tp_size, tp_rank = get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank()
-            lora_indices = slice_ep_sp_lora_indices(self.lora_context, local_sp_tokens, tp_size, tp_rank, device)
-            self.lora_context.gathered_lora_indices = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(lora_indices)
+            cached_gathered = None
+            cache_key = None
+            cache_dict = None
+            if is_forward_context_available():
+                fwd_ctx = get_forward_context()
+                extra_kwargs = getattr(fwd_ctx, "additional_kwargs", None)
+                punica_wrapper = getattr(self.lora_context, "punica_wrapper", None)
+                tok_idx = getattr(punica_wrapper, "token_lora_indices", None)
+                if isinstance(extra_kwargs, dict) and isinstance(tok_idx, torch.Tensor):
+                    cache_dict = extra_kwargs.setdefault("_ascend_ep_sp_gathered_lora_indices", {})
+                    cache_key = (
+                        tok_idx.data_ptr(),
+                        getattr(punica_wrapper, "_token_lora_indices_version", None),
+                        bool(getattr(punica_wrapper, "no_lora", False)),
+                        bool(getattr(fwd_ctx, "capturing", False)),
+                        local_sp_tokens,
+                        self.num_tokens,
+                        device,
+                    )
+                    cached_gathered = cache_dict.get(cache_key)
+            if cached_gathered is not None:
+                self.lora_context.gathered_lora_indices = cached_gathered
+            else:
+                lora_indices = slice_ep_sp_lora_indices(
+                    self.lora_context,
+                    local_sp_tokens,
+                    get_tensor_model_parallel_world_size(),
+                    get_tensor_model_parallel_rank(),
+                    device,
+                )
+                gathered = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(lora_indices)
+                self.lora_context.gathered_lora_indices = gathered
+                if cache_dict is not None and cache_key is not None:
+                    cache_dict[cache_key] = gathered
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,

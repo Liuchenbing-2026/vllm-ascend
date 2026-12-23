@@ -187,7 +187,7 @@ def _apply_moe_activation(
         approximate = "tanh" if activation == MoEActivation.GELU_TANH else "none"
         return torch.nn.functional.gelu(gate, approximate=approximate) * up
     if swiglu_limit > 0:
-        if gate_up_out.is_contiguous():
+        if gate_up_out.is_contiguous() and hasattr(torch_npu, "npu_clipped_swiglu"):
             return torch_npu.npu_clipped_swiglu(
                 gate_up_out,
                 interleaved=False,
@@ -300,7 +300,7 @@ def _apply_dynamic_int8_moe_lora(
         use_mxfp_quant=False,
     )
     # Per-channel W4A8 loader squeezes w13 scale to [E, N]; unsqueeze(-2) restores [E, 1, N] for A8W4 GMM.
-    w1_scale_t = w1_scale[0].to(w2_scale[0].dtype)
+    w1_scale_t = w1_scale[0] if w1_scale[0].dtype == w2_scale[0].dtype else w1_scale[0].to(w2_scale[0].dtype)
     gmm1_kwargs: dict[str, Any] = dict(
         x=[quantized_input],
         weight=w1,

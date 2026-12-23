@@ -90,6 +90,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._dense_lora_shrink_buffers: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
         self._graph_pinned_buffers: set[int] = set()
         self._single_lora_all_active_tokens: int = 0
+        self._token_lora_indices_version: int = 0
         self._replay_token_lora_indices: torch.Tensor | None = None
         self._replay_single_lora_mask: torch.Tensor | None = None
         self.lora_config = kwargs.get("lora_config")
@@ -386,6 +387,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
             self._token_lora_indices = replay_token_lora
             self.indices_len[0] = total_rows
+            self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
             all_active_kept = (
                 orig_len is not None
                 and orig_all_active >= orig_len > 0
@@ -401,6 +403,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._single_lora_mask = orig_mask
             self.indices_len[0] = orig_len
             self._single_lora_all_active_tokens = orig_all_active
+            self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
             if orig_is_prefill:
                 (
                     seq_start,
@@ -446,6 +449,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             if old_samples and samples < old_samples:
                 self._sampler_indices[samples:old_samples].fill_(-1)
         self._single_lora_all_active_tokens = 0
+        self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
         if self._single_lora_mask is not None:
             token_count = self.indices_len[0]
             assert token_count is not None
@@ -1121,14 +1125,26 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         offset: int,
         topk_weights: torch.Tensor | None,
         mul_routed_weight: bool,
+        lora_a_flat: tuple[torch.Tensor, ...] | None = None,
+        lora_b_flat: tuple[torch.Tensor, ...] | None = None,
     ) -> None:
         rank = lora_a_stacked[0].shape[-2]
         shrink_out = self._get_moe_lora_shrink_buffer(x2d.shape[0], rank, x2d.device)
         cur_offset = offset
-        for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True):
+        for slice_idx, (a, b) in enumerate(zip(lora_a_stacked, lora_b_stacked, strict=True)):
             out_size = b.shape[-2]
-            a_flat = a.reshape(-1, a.shape[-2], a.shape[-1]).contiguous()
-            b_flat = b.reshape(-1, out_size, b.shape[-1]).contiguous()
+            if lora_a_flat is not None and slice_idx < len(lora_a_flat):
+                a_flat = lora_a_flat[slice_idx]
+            else:
+                a_flat = a.reshape(-1, a.shape[-2], a.shape[-1])
+                if not a_flat.is_contiguous():
+                    a_flat = a_flat.contiguous()
+            if lora_b_flat is not None and slice_idx < len(lora_b_flat):
+                b_flat = lora_b_flat[slice_idx]
+            else:
+                b_flat = b.reshape(-1, out_size, b.shape[-1])
+                if not b_flat.is_contiguous():
+                    b_flat = b_flat.contiguous()
             shrink_idx = shared_idx if a.shape[1] == 1 else per_expert_idx
             expand_idx = shared_idx if b.shape[1] == 1 else per_expert_idx
 
@@ -1138,28 +1154,32 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 shrink_out.mul_(topk_weights.view(-1, 1))
             delta = shrink_out
 
-            def _run_expand_slice(
-                out: torch.Tensor,
-                inp: torch.Tensor,
-                slice_off: int,
-                add_in: bool,
-                *,
-                b_w: torch.Tensor = b_flat,
-                e_idx: torch.Tensor = expand_idx,
-                slice_len: int = out_size,
-            ) -> None:
-                self.bgmv_expand_slice(inp, b_w, out, e_idx, slice_off, slice_len, add_inputs=add_in)
+            if y2d.dtype == b_flat.dtype and delta.dtype == torch.float32:
+                self.bgmv_expand_slice(delta, b_flat, y2d, expand_idx, cur_offset, out_size, add_inputs=True)
+            else:
 
-            self._expand_with_dtype_guard(
-                y2d,
-                delta,
-                b_flat,
-                _run_expand_slice,
-                y_offset=cur_offset,
-                y_slice_size=out_size,
-                add_inputs=True,
-                token_indices=expand_idx,
-            )
+                def _run_expand_slice(
+                    out: torch.Tensor,
+                    inp: torch.Tensor,
+                    slice_off: int,
+                    add_in: bool,
+                    *,
+                    b_w: torch.Tensor = b_flat,
+                    e_idx: torch.Tensor = expand_idx,
+                    slice_len: int = out_size,
+                ) -> None:
+                    self.bgmv_expand_slice(inp, b_w, out, e_idx, slice_off, slice_len, add_inputs=add_in)
+
+                self._expand_with_dtype_guard(
+                    y2d,
+                    delta,
+                    b_flat,
+                    _run_expand_slice,
+                    y_offset=cur_offset,
+                    y_slice_size=out_size,
+                    add_inputs=True,
+                    token_indices=expand_idx,
+                )
             cur_offset += out_size
 
     def add_lora_fused_moe(
@@ -1184,6 +1204,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         token_lora_mapping: torch.Tensor | None = None,
         lora_a_packed: torch.Tensor | None = None,
         lora_b_packed: torch.Tensor | None = None,
+        lora_a_flat: tuple[torch.Tensor, ...] | None = None,
+        lora_b_flat: tuple[torch.Tensor, ...] | None = None,
         precomputed_indices: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None:
         """Apply Ascend MoE LoRA with fixed-address workspaces and fused 2-slice w13 BGMV."""
@@ -1258,6 +1280,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 offset=offset,
                 topk_weights=topk_weights,
                 mul_routed_weight=mul_routed_weight,
+                lora_a_flat=lora_a_flat,
+                lora_b_flat=lora_b_flat,
             )
         return (per_expert_idx, shared_idx if has_shared_factor else None, expand_2x_idx, num_experts)
 

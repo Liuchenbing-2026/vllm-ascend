@@ -41,7 +41,6 @@ from vllm_ascend.lora.punica_npu import (
     estimate_moe_lora_workspace_bytes,
 )
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
-from vllm_ascend.utils import AscendDeviceType
 
 
 def _make_wrapper(
@@ -726,3 +725,224 @@ def test_ascend_fused_moe_zero_copy_w13_packing_and_prealloc() -> None:
     layer.reset_lora(0)
     assert layer._w13_lora_a_packed[0].count_nonzero() == 0
     assert layer._w13_lora_b_packed[0].count_nonzero() == 0
+
+
+def test_optd_compact_allgather_metadata_and_capture_guard() -> None:
+    """optD P1: 3D MoE need_raw_routing=False cuts meta_buf 3xN -> 1xN and guards capture."""
+    wrapper = _make_wrapper(max_num_batched_tokens=64, max_loras=1, max_lora_rank=8)
+    wrapper._single_lora_all_active_tokens = 16
+    num_rows = 24  # 4 tokens * top_k=6
+    experts = 8
+    w13_a = (torch.randn(1, experts, 8, 32, dtype=torch.bfloat16),)
+    w13_b = (torch.randn(1, experts, 32, 8, dtype=torch.bfloat16),)
+    w2_a = (torch.randn(1, experts, 8, 16, dtype=torch.bfloat16),)
+    w2_b = (torch.randn(1, experts, 32, 8, dtype=torch.bfloat16),)
+    ctx = SimpleNamespace(
+        punica_wrapper=wrapper,
+        w13_lora_a_stacked=w13_a,
+        w13_lora_b_stacked=w13_b,
+        w2_lora_a_stacked=w2_a,
+        w2_lora_b_stacked=w2_b,
+        adapter_enabled=torch.tensor([1], dtype=torch.int32),
+        top_k=6,
+        replicated_batch=True,
+    )
+    flat_exp = Mock()
+    flat_exp.device = SimpleNamespace(type="npu")
+    flat_exp.numel.return_value = num_rows
+    topk_flat = torch.zeros(num_rows, dtype=torch.int32)
+    tok_lora = torch.zeros(4, dtype=torch.long)
+
+    meta_sizes: list[int] = []
+    op_calls: list[tuple] = []
+
+    def _fake_meta_buf(n: int, dev):
+        meta_sizes.append(n)
+        return torch.empty(n, dtype=torch.long)
+
+    def _fake_build_op(*args):
+        op_calls.append(args)
+
+    # Ensure the custom op module is already registered before swapping fm_mod.torch.ops.
+    import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
+
+    with (
+        patch.object(fm_mod, "HAS_TRITON", True),
+        patch.object(wrapper, "_get_moe_lora_meta_buffer", side_effect=_fake_meta_buf),
+        patch.object(
+            fm_mod.torch,
+            "ops",
+            SimpleNamespace(vllm=SimpleNamespace(build_allgather_moe_lora_indices=_fake_build_op)),
+        ),
+    ):
+        # 1) Eager + need_raw_routing=False -> 1xN slot, write_expert_lora=False, all_slot0_active=True
+        with patch.object(wrapper, "_is_capturing", return_value=False):
+            fm_mod._try_fused_allgather_moe_lora_indices(
+                ctx, flat_exp, topk_flat, tok_lora, ep_offset=0, need_raw_routing=False
+            )
+        assert meta_sizes[-1] == num_rows
+        assert op_calls[-1][-2] is False  # write_expert_lora
+        assert op_calls[-1][-1] is True  # all_slot0_active
+
+        # 2) Capture + need_raw_routing=False -> MUST disable all_slot0_active for replay safety!
+        with patch.object(wrapper, "_is_capturing", return_value=True):
+            fm_mod._try_fused_allgather_moe_lora_indices(
+                ctx, flat_exp, topk_flat, tok_lora, ep_offset=0, need_raw_routing=False
+            )
+        assert meta_sizes[-1] == num_rows
+        assert op_calls[-1][-2] is False
+        assert op_calls[-1][-1] is False
+
+        # 3) Legacy need_raw_routing=True -> preserves 3xN slots and write_expert_lora=True.
+        with patch.object(wrapper, "_is_capturing", return_value=False):
+            fm_mod._try_fused_allgather_moe_lora_indices(
+                ctx, flat_exp, topk_flat, tok_lora, ep_offset=0, need_raw_routing=True
+            )
+        assert meta_sizes[-1] == 3 * num_rows
+        assert op_calls[-1][-2] is True
+
+
+def test_optd_ep_sp_lora_indices_step_cache_and_invalidation() -> None:
+    """optD P2: _prepare_with_ep_group caches gathered_lora_indices per step and invalidates on replay."""
+    from vllm_ascend.ops.fused_moe import prepare_finalize as pf_mod
+
+    wrapper = _make_wrapper(max_num_batched_tokens=16, max_loras=1, max_lora_rank=8)
+    wrapper._token_lora_indices[:4].fill_(0)
+    wrapper.indices_len[0] = 4
+    wrapper._token_lora_indices_version = 1
+
+    moe_cfg = SimpleNamespace(is_sequence_parallel=True, dp_size=1)
+    with patch.object(pf_mod, "get_dynamic_mx_quant_scale_alg", return_value=0):
+        pf = pf_mod.PrepareAndFinalizeWithAllGather(moe_cfg)
+    ctx = SimpleNamespace(
+        punica_wrapper=wrapper,
+        ep_lora_slots={0},
+        layer_lora_slots={0},
+        replicated_batch=True,
+    )
+    pf.set_lora_context(ctx)
+
+    fwd_ctx = SimpleNamespace(additional_kwargs={}, dp_metadata=None, capturing=False)
+    lora_gather_calls = 0
+
+    def _fake_all_gather(tensor: torch.Tensor):
+        nonlocal lora_gather_calls
+        if tensor.dtype == torch.long:
+            lora_gather_calls += 1
+        return tensor
+
+    h = torch.randn(4, 16, dtype=torch.bfloat16)
+    r = torch.randn(4, 8, dtype=torch.bfloat16)
+
+    with (
+        patch.object(pf_mod, "is_forward_context_available", return_value=True),
+        patch.object(pf_mod, "get_forward_context", return_value=fwd_ctx),
+        patch.object(pf_mod, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(pf_mod, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(pf_mod, "should_gather_allgather_lora_indices", return_value=True),
+        patch.object(pf_mod, "should_use_unfused_quant_moe_for_lora", return_value=True),
+        patch.object(
+            pf_mod,
+            "slice_local_lora_indices",
+            side_effect=lambda c, num_tokens, device: wrapper.token_lora_indices[:num_tokens],
+        ),
+        patch.object(torch.ops.vllm, "maybe_all_gather_and_maybe_unpad", side_effect=_fake_all_gather, create=True),
+    ):
+        # 3 MoE layers in the same step -> only 1 AllGather!
+        pf._prepare_with_ep_group(h, r)
+        first = ctx.gathered_lora_indices
+        pf._prepare_with_ep_group(h, r)
+        pf._prepare_with_ep_group(h, r)
+        assert lora_gather_calls == 1
+        assert ctx.gathered_lora_indices is first
+
+        # Inside compact_for_replay -> version/data_ptr changes -> cache MUST miss!
+        with wrapper.compact_for_replay(torch.tensor([0, 2]), num_actual_rows=2, num_padded_rows=4):
+            pf._prepare_with_ep_group(h, r)
+            assert lora_gather_calls == 2
+            assert ctx.gathered_lora_indices is not first
+
+
+def test_optd_decode_graph_triton_threshold_and_3d_flat_views() -> None:
+    """optD P2: Close c=8+DSpark5 token_count=48 graph escape and reuse 3D flat weight views."""
+    wrapper = _make_wrapper(max_num_batched_tokens=128, max_loras=1, max_lora_rank=8)
+    # Use a fake NPU-tagged tensor wrapper only for shape/threshold check via _try_lora_linear_triton.
+    fake_npu = SimpleNamespace(type="npu")
+    a = torch.randn(1, 1, 8, 64, dtype=torch.bfloat16)
+    b = torch.randn(1, 1, 8192, 8, dtype=torch.bfloat16)
+
+    def _run_triton_probe(tokens: int) -> bool:
+        x_t = torch.randn(tokens, 64, dtype=torch.bfloat16)
+        y_t = torch.randn(tokens, 8192, dtype=torch.bfloat16)
+        x_mock = Mock(wraps=x_t)
+        x_mock.device = fake_npu
+        x_mock.dtype = torch.bfloat16
+        x_mock.shape = x_t.shape
+        x_mock.view.return_value = x_t
+        y_mock = Mock(wraps=y_t)
+        y_mock.device = fake_npu
+        y_mock.dtype = torch.bfloat16
+        y_mock.shape = y_t.shape
+        y_mock.view.return_value = y_t
+        with (
+            patch.object(lora_ops, "_HAS_TRITON", True),
+            patch.object(
+                lora_ops,
+                "triton",
+                SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
+                create=True,
+            ),
+            patch.object(lora_ops, "_lora_is_capturing", return_value=True),
+            patch.object(lora_ops, "_lora_shrink_splitk_kernel", create=True) as shrink_k,
+            patch.object(lora_ops, "_lora_expand_kernel", create=True) as expand_k,
+        ):
+            shrink_k.__getitem__.return_value = Mock()
+            expand_k.__getitem__.return_value = Mock()
+            return lora_ops._try_lora_linear_triton(wrapper, y_mock, x_mock, [a], [b], 1.0, [8192], None, None, True)
+
+    # token_count=48 (c=8 * 6 DSpark) at output_size=8192 MUST stay on Triton path; 65 MUST reject.
+    assert _run_triton_probe(48) is True
+    assert _run_triton_probe(65) is False
+
+    # Verify _apply_unfused_moe_slices reuses pre-cached flat views and bypasses _expand_with_dtype_guard.
+    num_rows, hidden, inter, rank, experts = 6, 32, 16, 8, 4
+    w_a = torch.randn(1, experts, rank, hidden, dtype=torch.bfloat16)
+    w_b = torch.randn(1, experts, inter, rank, dtype=torch.bfloat16)
+    a_flat = w_a.reshape(-1, rank, hidden).contiguous()
+    b_flat = w_b.reshape(-1, inter, rank).contiguous()
+    x = torch.randn(num_rows, hidden, dtype=torch.bfloat16)
+    y = torch.randn(num_rows, inter, dtype=torch.bfloat16)
+    eids = torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.long)
+    mapping = torch.zeros(num_rows, dtype=torch.long)
+    enabled = torch.tensor([1], dtype=torch.int32)
+    seen_a_ptrs: list[int] = []
+    seen_b_ptrs: list[int] = []
+
+    def _rec_shrink(inp, w, out, idx, scale):
+        seen_a_ptrs.append(w.data_ptr())
+        return _ascendc_bgmv_shrink_sim(inp, w, out, idx, scale)
+
+    def _rec_expand(inp, w, out, idx, off, sz, add_inputs=True):
+        seen_b_ptrs.append(w.data_ptr())
+        return _ascendc_bgmv_expand_slice_sim(inp, w, out, idx, off, sz, add_inputs)
+
+    with (
+        patch.object(wrapper, "bgmv_shrink", side_effect=_rec_shrink),
+        patch.object(wrapper, "bgmv_expand_slice", side_effect=_rec_expand),
+        patch("vllm_ascend.lora.punica_npu._expand_with_dtype_guard") as guard_mock,
+    ):
+        wrapper.add_lora_fused_moe(
+            y,
+            x,
+            (w_a,),
+            (w_b,),
+            expert_ids=eids,
+            adapter_enabled=enabled,
+            token_lora_mapping=mapping,
+            lora_a_flat=(a_flat,),
+            lora_b_flat=(b_flat,),
+        )
+    assert seen_a_ptrs == [a_flat.data_ptr()]
+    assert seen_b_ptrs == [b_flat.data_ptr()]
+    guard_mock.assert_not_called()
+

@@ -48,6 +48,8 @@ if HAS_TRITON:
         WRITE_SHARED: tl.constexpr,
         WRITE_EXPAND_2X: tl.constexpr,
         EXPAND_2X_SHARED: tl.constexpr,
+        WRITE_EXPERT_LORA: tl.constexpr,
+        ALL_SLOT0_ACTIVE: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         """Scatter AllGather routing and build combined/shared/2x-expand indices in one launch."""
@@ -59,19 +61,23 @@ if HAS_TRITON:
         valid_dst = mask & (dst >= 0) & (dst < num_rows)
 
         expert_id = tl.load(topk_ids_ptr + flat_idx, mask=valid_dst, other=-1).to(tl.int32) - ep_offset
-        orig_tok = flat_idx // TOP_K
-        has_lora_table = num_token_lora > 0
-        safe_tok = tl.minimum(orig_tok, tl.maximum(num_token_lora - 1, 0))
-        lora_id = tl.load(token_lora_ptr + safe_tok, mask=valid_dst & has_lora_table, other=-1).to(tl.int32)
-        lora_id = tl.where(has_lora_table, lora_id, -1)
+        if ALL_SLOT0_ACTIVE:
+            lora_id = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+        else:
+            orig_tok = flat_idx // TOP_K
+            has_lora_table = num_token_lora > 0
+            safe_tok = tl.minimum(orig_tok, tl.maximum(num_token_lora - 1, 0))
+            lora_id = tl.load(token_lora_ptr + safe_tok, mask=valid_dst & has_lora_table, other=-1).to(tl.int32)
+            lora_id = tl.where(has_lora_table, lora_id, -1)
 
-        tl.store(expert_out_ptr + dst, expert_id.to(expert_out_ptr.dtype.element_ty), mask=valid_dst)
-        tl.store(lora_out_ptr + dst, lora_id.to(lora_out_ptr.dtype.element_ty), mask=valid_dst)
+        if WRITE_EXPERT_LORA:
+            tl.store(expert_out_ptr + dst, expert_id.to(expert_out_ptr.dtype.element_ty), mask=valid_dst)
+            tl.store(lora_out_ptr + dst, lora_id.to(lora_out_ptr.dtype.element_ty), mask=valid_dst)
 
         valid_expert = (expert_id >= 0) & (expert_id < NUM_EXPERTS)
         if NUM_SLOTS == 1:
             enabled = tl.load(adapter_enabled_ptr) != 0
-            active = (lora_id == 0) & valid_expert & enabled
+            active = valid_expert & enabled if ALL_SLOT0_ACTIVE else (lora_id == 0) & valid_expert & enabled
             combined = tl.where(active, expert_id, -1)
         else:
             valid_slot = (lora_id >= 0) & (lora_id < NUM_SLOTS)
@@ -187,12 +193,22 @@ def build_allgather_moe_lora_indices(
     write_shared: bool,
     write_expand_2x: bool,
     expand_2x_shared: bool,
+    write_expert_lora: bool = True,
+    all_slot0_active: bool = False,
 ) -> None:
     """Fuse AllGather routing scatter and MoE LoRA index construction into preallocated buffers."""
-    expanded = expanded_row_idx.reshape(-1).contiguous()
-    topk_flat = topk_ids.reshape(-1).contiguous()
-    token_lora = token_lora_indices.reshape(-1).contiguous()
-    enabled_flat = adapter_enabled.reshape(-1).contiguous()
+    expanded = expanded_row_idx.reshape(-1)
+    if not expanded.is_contiguous():
+        expanded = expanded.contiguous()
+    topk_flat = topk_ids.reshape(-1)
+    if not topk_flat.is_contiguous():
+        topk_flat = topk_flat.contiguous()
+    token_lora = token_lora_indices.reshape(-1)
+    if not token_lora.is_contiguous():
+        token_lora = token_lora.contiguous()
+    enabled_flat = adapter_enabled.reshape(-1)
+    if not enabled_flat.is_contiguous():
+        enabled_flat = enabled_flat.contiguous()
     _check_int_index_tensor(expanded, "expanded_row_idx")
     _check_int_index_tensor(topk_flat, "topk_ids")
     _check_int_index_tensor(token_lora, "token_lora_indices")
@@ -207,6 +223,7 @@ def build_allgather_moe_lora_indices(
         return
     if not HAS_TRITON:
         raise RuntimeError("build_allgather_moe_lora_indices custom op requires Triton.")
+    use_all_slot0 = bool(all_slot0_active and enabled_flat.numel() == 1 and token_lora.numel() > 0)
     grid = (triton.cdiv(num_rows, MOE_LORA_META_BLOCK_SIZE),)
     _build_allgather_moe_lora_indices_kernel[grid](
         expanded,
@@ -227,6 +244,8 @@ def build_allgather_moe_lora_indices(
         WRITE_SHARED=write_shared,
         WRITE_EXPAND_2X=write_expand_2x,
         EXPAND_2X_SHARED=expand_2x_shared,
+        WRITE_EXPERT_LORA=write_expert_lora,
+        ALL_SLOT0_ACTIVE=use_all_slot0,
         BLOCK_SIZE=MOE_LORA_META_BLOCK_SIZE,
     )
 
@@ -247,6 +266,8 @@ def _build_allgather_moe_lora_indices_fake(
     write_shared: bool,
     write_expand_2x: bool,
     expand_2x_shared: bool,
+    write_expert_lora: bool = True,
+    all_slot0_active: bool = False,
 ) -> None:
     return None
 
