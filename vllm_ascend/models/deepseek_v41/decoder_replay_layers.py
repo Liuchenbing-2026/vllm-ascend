@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import weakref
 from collections.abc import Callable
-from contextlib import AbstractContextManager
-from typing import TYPE_CHECKING
+from contextlib import AbstractContextManager, nullcontext
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
@@ -16,6 +17,13 @@ if TYPE_CHECKING:
     from .model import DeepseekV41Model
 
 
+def _maybe_weakref(obj: Any) -> Callable[[], Any]:
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return lambda: obj
+
+
 class AscendDecoderReplayLayers:
     """Gather and scatter the MRV2 decoder sub-batch, including sharded states."""
 
@@ -26,6 +34,7 @@ class AscendDecoderReplayLayers:
         row_buffers: list[torch.Tensor],
         write_batch_kv: Callable[..., None] | None = None,
         first_swa_prefix: str | None = None,
+        lora_module_root: Callable[[], Any] | None = None,
     ) -> None:
         self.window = window
         self.run_layers = run_layers
@@ -34,6 +43,8 @@ class AscendDecoderReplayLayers:
         self.output_row_buffers: list[torch.Tensor] = []
         self.write_batch_kv = write_batch_kv
         self.first_swa_prefix = first_swa_prefix
+        self._lora_module_root = lora_module_root
+        self._punica_wrapper: Any = None
         self.rows: torch.Tensor | None = None
         self.skip_decoder: bool = False
         self.context_factory: Callable[[], AbstractContextManager[None]] | None = None
@@ -42,6 +53,21 @@ class AscendDecoderReplayLayers:
         self.sequence_parallel = False
         self.smla_plan_ratios: tuple[int, ...] | None = None
         self.first_swa_plan_ratios: tuple[int, ...] | None = None
+
+    def _resolve_punica_wrapper(self) -> Any:
+        if self._punica_wrapper is not None:
+            return self._punica_wrapper
+        if self._lora_module_root is None:
+            return None
+        root = self._lora_module_root()
+        if root is None or not hasattr(root, "modules"):
+            return None
+        for module in root.modules():
+            wrapper = getattr(module, "punica_wrapper", None)
+            if wrapper is not None and hasattr(wrapper, "compact_for_replay"):
+                self._punica_wrapper = wrapper
+                return wrapper
+        return None
 
     def forward(
         self,
@@ -115,7 +141,18 @@ class AscendDecoderReplayLayers:
                     padding = self.num_padded_rows - state.shape[0]
                     state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
                 replay_states.append(state)
-            row_outputs = self.run_layers(*replay_states)
+            punica_wrapper = self._resolve_punica_wrapper()
+            lora_cm = (
+                punica_wrapper.compact_for_replay(
+                    rows,
+                    num_actual_rows=self.num_actual_rows,
+                    num_padded_rows=self.num_padded_rows,
+                )
+                if punica_wrapper is not None
+                else nullcontext()
+            )
+            with lora_cm:
+                row_outputs = self.run_layers(*replay_states)
             for buffer in self.output_row_buffers:
                 # Clone before clearing: packed values may overlap their final rows.
                 values = buffer[: self.num_actual_rows].clone()
@@ -191,8 +228,6 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
             f"the drafter (sliding window {draft_window}) reads hidden states "
             f"outside the target's {model.config.sliding_window}-token window"
         )
-    elif config.lora_config is not None:
-        reason = "LoRA token mappings need to follow the replay batch"
     else:
         model.decoder_replay_start = replay_start
         row_buffers = []
@@ -214,12 +249,14 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
             model.end_layer - 1,
             model.config.sliding_window,
         )
+        lora_module_root = _maybe_weakref(model) if config.lora_config is not None else None
         replay = AscendDecoderReplayLayers(
             model.config.sliding_window,
             model._run_replay_layers,
             row_buffers,
             write_batch_kv=write_batch_kv,
             first_swa_prefix=first_swa_prefix,
+            lora_module_root=lora_module_root,
         )
         replay.sequence_parallel = model.use_sequence_parallel
         ratios = getattr(model.config, "compress_ratios", None)
