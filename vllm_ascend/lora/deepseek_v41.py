@@ -4,52 +4,77 @@
 
 from __future__ import annotations
 
+import regex as re
 from torch import nn
 from vllm.model_executor.models.utils import WeightsMapper
 
 DEEPSEEK_V41_LORA_SKIP_PREFIXES: tuple[str, ...] = ("vision.", "aligner.")
 
+ENGRAM_WKV_LORA_UNSUPPORTED_REASON = (
+    "LoRA on DeepSeek-V4.1 Engram wkv is not supported "
+    "(SP-sharded and packed MXFP8 Engram lookups cannot apply LoRA deltas). "
+    "Drop engram.wkv from the adapter."
+)
+
 # HF text-backbone adapter spellings mapped onto Ascend's module tree (aligned
-# with AscendDeepseekV41LLMForCausalLM.hf_to_vllm_mapper).
-_HF_TO_ASCEND_SUBSTR: dict[str, str] = {
-    ".attn.": ".self_attn.",
-    ".ffn.": ".mlp.",
-    ".w1.": ".gate_proj.",
-    ".w2.": ".down_proj.",
-    ".w3.": ".up_proj.",
-}
+# with AscendDeepseekV41LLMForCausalLM.hf_to_vllm_mapper). Unnumbered
+# ``experts.w1/w2/w3`` are preserved for ``--enable-moe-shared-loras``.
+_HF_TO_ASCEND_REGEX: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"(?<!\.experts)(?<!^experts)\.w1(?=\.|$)"), ".gate_proj"),
+    (re.compile(r"(?<!\.experts)(?<!^experts)\.w2(?=\.|$)"), ".down_proj"),
+    (re.compile(r"(?<!\.experts)(?<!^experts)\.w3(?=\.|$)"), ".up_proj"),
+)
 
-_HF_TO_ASCEND_SUFFIX: dict[str, str] = {
-    ".w1": ".gate_proj",
-    ".w2": ".down_proj",
-    ".w3": ".up_proj",
-}
+_HF_TO_ASCEND_SUBSTR: tuple[tuple[str, str], ...] = (
+    (".attn.", ".self_attn."),
+    (".ffn.", ".mlp."),
+)
 
-_HF_TO_VL_PREFIX: dict[str, str] = {
-    "model.layers.": "language_model.model.layers.",
-    "layers.": "language_model.model.layers.",
-    "model.hc_head": "language_model.model.hc_head",
-    "hc_head": "language_model.model.hc_head",
-    "lm_head.": "language_model.lm_head.",
-}
+_HF_TO_VL_PREFIX: tuple[tuple[str, str], ...] = (
+    ("model.layers.", "language_model.model.layers."),
+    ("layers.", "language_model.model.layers."),
+    ("model.hc_head", "language_model.model.hc_head"),
+    ("hc_head", "language_model.model.hc_head"),
+    ("lm_head.", "language_model.lm_head."),
+)
 
 
 def build_deepseek_v41_lora_weights_mapper() -> WeightsMapper:
     """Map HF DeepSeek-V4.1 adapter keys onto the VL wrapper's language model."""
     return WeightsMapper(
+        orig_to_new_regex=dict(_HF_TO_ASCEND_REGEX),
         orig_to_new_substr=dict(_HF_TO_ASCEND_SUBSTR),
-        orig_to_new_suffix=dict(_HF_TO_ASCEND_SUFFIX),
         orig_to_new_prefix=dict(_HF_TO_VL_PREFIX),
     )
 
 
+def _tag_engram_wkv_unsupported(model: nn.Module) -> None:
+    """Mark Engram wkv projections unsupported before LoRA wrapping without touching attention wkv."""
+    if not isinstance(getattr(model, "_modules", None), dict):
+        return
+    engram_cls = None
+    for module in model.modules():
+        if not (hasattr(module, "wkv") and hasattr(module, "supports_packed_lookup")):
+            continue
+        if engram_cls is None:
+            from vllm_ascend.models.deepseek_v41.engram.layer import AscendEngram
+
+            engram_cls = AscendEngram
+        if not isinstance(module, engram_cls):
+            continue
+        wkv = getattr(module, "wkv", None)
+        if wkv is not None:
+            wkv._ascend_lora_unsupported_reason = ENGRAM_WKV_LORA_UNSUPPORTED_REASON
+
+
 def configure_deepseek_v41_lora_model(model: nn.Module) -> None:
-    """Attach DeepSeek-V4.1 VL LoRA mapper and frozen-tower skip prefixes.
+    """Attach DeepSeek-V4.1 VL LoRA mapper, skip prefixes, and Engram guards.
 
     Kept out of ``AscendDeepseekV41ForCausalLM.__init__`` so non-LoRA startup
     (including quantization config resolution and encoder-only loading) never
     observes a LoRA-only ``hf_to_vllm_mapper`` on the wrapper.
     """
+    _tag_engram_wkv_unsupported(model)
     language_model = getattr(model, "language_model", None)
     if language_model is None:
         return

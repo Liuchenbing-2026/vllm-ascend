@@ -103,18 +103,20 @@ def quant_moe_output_dtype(
     quant_method,
     *,
     is_w4a8: bool = False,
+    weights=None,
 ) -> torch.dtype:
     """Resolve the unified floating-point output dtype across all EP ranks."""
     quant_type = getattr(getattr(mlp_compute_input, "quant", None), "quant_type", None)
     if is_w4a8 or quant_type == QuantType.W4A8:
         return torch.bfloat16
-    weights = getattr(mlp_compute_input, "weights", None)
-    layer = getattr(mlp_compute_input, "layer", None)
-    if quant_method is not None and layer is not None:
-        get_mlp_weights = getattr(quant_method, "get_mlp_weights", None)
-        if callable(get_mlp_weights):
-            with suppress(NotImplementedError):
-                weights = get_mlp_weights(layer)
+    if weights is None:
+        weights = getattr(mlp_compute_input, "weights", None)
+        layer = getattr(mlp_compute_input, "layer", None)
+        if quant_method is not None and layer is not None:
+            get_mlp_weights = getattr(quant_method, "get_mlp_weights", None)
+            if callable(get_mlp_weights):
+                with suppress(NotImplementedError):
+                    weights = get_mlp_weights(layer)
     w2_scale = getattr(weights, "w2_scale", None)
     scale_tensor = w2_scale[0] if isinstance(w2_scale, (list, tuple)) and w2_scale else w2_scale
     if isinstance(scale_tensor, torch.Tensor) and scale_tensor.is_floating_point():
@@ -145,7 +147,13 @@ def quant_apply_mlp_with_moe_lora(
     quant_method=None,
 ) -> tuple[torch.Tensor, torch.npu.Event | None]:
     """Dispatch an active quantized MoE LoRA batch to its backend."""
-    return _get_quant_moe_lora_impl(mlp_compute_input.quant.quant_type).apply(mlp_compute_input, quant_method)
+    impl = _get_quant_moe_lora_impl(mlp_compute_input.quant.quant_type)
+    output, before_gmm2_evt = impl.apply(mlp_compute_input, quant_method)
+    if isinstance(output, torch.Tensor) and impl.apply not in (_apply_dynamic_int8_moe_lora, _apply_w4a8_moe_lora):
+        out_dtype = quant_moe_output_dtype(mlp_compute_input, quant_method)
+        if output.dtype != out_dtype:
+            output = output.to(out_dtype)
+    return output, before_gmm2_evt
 
 
 def validate_quant_moe_lora_activation_input(
@@ -400,6 +408,14 @@ def _apply_dynamic_int8_moe_lora(
         silu_out=activated,
         lora_routing=lora_routing,
     )
+    out_dtype = quant_moe_output_dtype(
+        mlp_compute_input,
+        quant_method,
+        is_w4a8=is_w4a8,
+        weights=weights,
+    )
+    if down_out.dtype != out_dtype:
+        down_out = down_out.to(out_dtype)
     return down_out, before_gmm2_evt
 
 
