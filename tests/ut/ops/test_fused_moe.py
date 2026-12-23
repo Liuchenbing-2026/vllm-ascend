@@ -1545,6 +1545,7 @@ def test_shared_expert_lora_path_and_sedp_mixed_batch(monkeypatch):
             self.output_size_per_partition, self.weight_scale, self.delta, self.mask = 128, torch.ones(128), delta, mask
 
         def forward(self, x: torch.Tensor):
+            assert self.mask is not None
             return (x + self.mask[: x.size(0)].to(x.dtype) * self.delta, None)
 
     se = AscendSharedExperts.__new__(AscendSharedExperts)
