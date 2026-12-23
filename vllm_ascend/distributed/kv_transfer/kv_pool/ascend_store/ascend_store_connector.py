@@ -1,6 +1,7 @@
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 import torch
 from vllm.config import KVTransferConfig, VllmConfig
@@ -53,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_wor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyServer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
@@ -64,6 +66,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
     KVPoolScheduler,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker, KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.wire_metadata import SchedulerWireTracker
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
@@ -272,6 +275,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if role == KVConnectorRole.SCHEDULER:
             assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
+            # What every worker already received, for incremental metadata.
+            self._wire_tracker = SchedulerWireTracker()
+            self._wire_state_id = uuid4().hex
         else:
             if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
                 validate_standalone_memcache_worker_config()
@@ -322,6 +328,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def shutdown(self):
         """Stop store users before closing the backend's native resources."""
+        if hasattr(self, "_wire_tracker"):
+            self._wire_tracker.clear()
         try:
             if self.connector_scheduler is not None:
                 client = self.connector_scheduler.client
@@ -369,7 +377,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.build_connector_meta(scheduler_output)
+        meta = self.connector_scheduler.build_connector_meta(scheduler_output)
+        if isinstance(meta, AscendConnectorMetadata):
+            # The object stays complete here; its serialized form is compacted.
+            self._wire_tracker.retire(scheduler_output.finished_req_ids)
+            meta.use_wire_state(self._wire_tracker, self._wire_state_id)
+        return meta
 
     def request_finished(
         self,

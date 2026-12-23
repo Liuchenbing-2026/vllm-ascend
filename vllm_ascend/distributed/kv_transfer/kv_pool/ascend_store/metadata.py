@@ -75,6 +75,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
     ChunkedTokenDatabase as ChunkedTokenDatabase,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.transfer_metadata import RequestTransferState
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.wire_metadata import (
+    BlockIdsDelta,
+    SchedulerWireTracker,
+    compact_metadata,
+    hydrate_metadata,
+)
 
 
 class TailKeyBoundary(NamedTuple):
@@ -184,6 +190,14 @@ class ReqMeta:
 
     block_hashes: list[BlockHash]
 
+    # Incremental wire encoding, see wire_metadata.py. The scheduler sets both
+    # fields right before serialization; workers reset them after decoding.
+    # Index of ``block_hashes[0]`` in the request's full hash sequence.
+    block_hashes_start: int
+    # Per-group diffs against the worker's previously received block tables.
+    # ``block_ids_by_group`` is empty on the wire while this is set.
+    block_ids_deltas: tuple[BlockIdsDelta, ...] | None
+
     draft_key_suffixes: list[int | str]
 
     # First token that has not been saved before this metadata was built.
@@ -279,6 +293,8 @@ class ReqMeta:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
         self.block_ids_by_group = block_ids_by_group
         self.block_hashes = [] if block_hashes is None else block_hashes
+        self.block_hashes_start = 0
+        self.block_ids_deltas = None
         self.can_save = can_save
         self.load_spec = load_spec
         self.is_last_chunk = is_last_chunk
@@ -435,6 +451,44 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
         self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self.snapshot_batch_id: str | None = None
+        # Incremental wire encoding, see wire_metadata.py. This object always
+        # holds full payloads; only its serialized form is compacted.
+        self._scheduler_wire: SchedulerWireTracker | None = None
+        self._wire_state_id: str | None = None
+        self._wire_state: dict[str, Any] | None = None
+        # Set on a deserialized metadata until its requests are rebuilt.
+        self.wire_state_id: str | None = None
+        self.evicted_req_ids: tuple[str, ...] = ()
+
+    def use_wire_state(self, tracker: SchedulerWireTracker, wire_state_id: str) -> None:
+        """Serialize this metadata as updates against ``tracker``'s last step."""
+        self._scheduler_wire = tracker
+        self._wire_state_id = wire_state_id
+
+    def __getstate__(self) -> dict[str, Any]:
+        if self._scheduler_wire is None:
+            state = self.__dict__.copy()
+            state["_wire_decoded"] = False
+            return state
+        # A step is encoded once, however many times it is serialized.
+        if self._wire_state is None:
+            self._wire_state = compact_metadata(self, self._scheduler_wire, self._wire_state_id)
+        return self._wire_state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.decode_wire_state()
+
+    def decode_wire_state(self) -> None:
+        """Expand incremental updates into full per-request payloads.
+
+        Runs once per deserialized metadata and per worker process, before any
+        consumer reads a request.
+        """
+        if self.wire_state_id is None:
+            return
+        hydrate_metadata(self)
+        self.wire_state_id = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
         """Add a request to the metadata."""
