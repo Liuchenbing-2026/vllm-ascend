@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import functools
 import importlib
 import threading
 import time
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
@@ -53,6 +55,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
+    unqueried_present_pool,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseTransferLayout,
@@ -77,6 +80,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_physical_layer_index,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_intervals import (
+    exists_prefix_until_missing,
+    find_hit_by_intervals,
+    interval_hash_blocks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -117,10 +125,44 @@ def _get_hdk_version() -> Version | None:
     return None
 
 
+def _replace_key_field(key: str, field: str, value: int) -> str:
+    marker = f"@{field}:"
+    start = key.find(marker)
+    if start < 0:
+        return key
+    value_start = start + len(marker)
+    value_end = key.find("@", value_start)
+    if value_end < 0:
+        value_end = len(key)
+    return f"{key[:value_start]}{value}{key[value_end:]}"
+
+
+@functools.cache
+def _rank_key_prefixes(
+    prefix: str, pp_ranks: tuple[int, ...], rank_pairs: tuple[tuple[int, int], ...]
+) -> tuple[str, ...]:
+    """A key prefix in every rank replica's form.
+
+    The result depends only on its inputs, so every worker in the process
+    shares one copy of each (prefix, rank layout) combination.
+    """
+    return tuple(
+        _replace_key_field(
+            _replace_key_field(_replace_key_field(prefix, "dcp", dcp_rank), "head_or_tp_rank", head_or_tp_rank),
+            "pp_rank",
+            pp_rank,
+        )
+        for pp_rank in pp_ranks
+        for head_or_tp_rank, dcp_rank in rank_pairs
+    )
+
+
 class BaseKVPoolWorker(PoolCachePolicy, ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
     shared_pool = None
+    # _init_transfer_policy replaces this with the configured interval.
+    lookup_interval_tokens = 0
 
     def __init__(
         self,
@@ -1071,14 +1113,24 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     hits.append(0)
                     continue
 
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
+                align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+                keys_per_block, remainder = divmod(len(keys), len(starts))
+                if align_state or remainder:
+                    # A recurrent-state page is hit at its last present
+                    # position, so every key decides the answer.
+                    res = self.m_store.exists(keys)  # type: ignore[assignment]
+                else:
+                    # The continuous rule stops at the first missing key.
+                    res = exists_prefix_until_missing(
+                        [keys], starts, self.lookup_interval_tokens, self.m_store.exists, keys_per_block
+                    )[0]
 
                 if use_layerwise:
                     res = self.check_all_layers_exists(
                         res,
                         getattr(self, "layerwise_key_layers", 0) or self.num_layers,
                     )
-                if group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]:
+                if align_state:
                     hit_end = 0
                     for index in range(len(ends) - 1, -1, -1):
                         if (
@@ -1170,17 +1222,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             return pcp_size
         return max(1, self.put_step) * pcp_size
 
-    @staticmethod
-    def _replace_key_field(key: str, field: str, value: int) -> str:
-        marker = f"@{field}:"
-        start = key.find(marker)
-        if start < 0:
-            return key
-        value_start = start + len(marker)
-        value_end = key.find("@", value_start)
-        if value_end < 0:
-            value_end = len(key)
-        return f"{key[:value_start]}{value}{key[value_end:]}"
+    _replace_key_field = staticmethod(_replace_key_field)
 
     def _group_key_head_mode(self, group_id: int) -> KeyHeadMode:
         """The write-side ``head_or_tp_rank`` mapping of a cache group."""
@@ -1193,10 +1235,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             return KeyHeadMode.PCP_TP_IDX
         return KeyHeadMode.TP_STEP
 
-    def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
-        # Keep each rank shard's block/layer keys contiguous to match
-        # lookup_scheduler()'s [rank_shard][block] result slicing.
-        expanded: list[str] = []
+    def _lookup_rank_coordinates(self, group_id: int) -> tuple[Sequence[int], Sequence[tuple[int, int]]]:
+        """The pipeline ranks and ``(head_or_tp_rank, dcp_rank)`` pairs a lookup must cover."""
         pp_ranks = self._group_pp_ranks[group_id] if self._group_pp_ranks is not None else range(self.pp_size)
         if self.tp_mismatch:
             # TP-mismatch peers publish with a different TP layout; keep the
@@ -1215,13 +1255,72 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 self.dcp_size,
                 self.put_step,
             )
-        for pp_rank in pp_ranks:
-            for head_or_tp_rank, dcp_rank in rank_pairs:
-                for key in keys:
-                    rank_key = self._replace_key_field(key, "dcp", dcp_rank)
-                    rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
-                    expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
-        return expanded
+        return pp_ranks, rank_pairs
+
+    @staticmethod
+    def _split_lookup_keys(keys: list[str]) -> tuple[str, list[str]] | None:
+        """Split keys into the part holding the rank coordinates and each key's remainder.
+
+        Rank coordinates sit before the last ``@`` of a lookup key and the
+        remainder, the hash, differs per key. Keys that disagree on the
+        first part cannot share one set of rank prefixes, so None asks for
+        the per-key rewrite.
+        """
+        if not keys:
+            return "", []
+        split = keys[0].rfind("@")
+        if split < 0:
+            return None
+        prefix = keys[0][:split]
+        if not all(key.startswith(prefix) and key[split : split + 1] == "@" for key in keys):
+            return None
+        return prefix, [key[split:] for key in keys]
+
+    def _lookup_key_grid(
+        self,
+        hashes: Sequence[BlockHash],
+        group_ids: Sequence[int],
+        include_all_ranks: bool,
+    ) -> list[tuple[int, list[str], list[str]]]:
+        """Per group: the rank-replica key prefixes and the string form of each hash."""
+        grid = []
+        for group_id in group_ids:
+            # The group prefix ends where a key's hash begins, so its rank
+            # replicas are the key prefixes of every hash in the group.
+            prefix = self.token_database._get_key_prefix(group_id)
+            grid.append(
+                (
+                    group_id,
+                    self._expand_lookup_key_variants(prefix, group_id, include_all_ranks),
+                    [block_hash_to_str(value) for value in hashes],
+                )
+            )
+        return grid
+
+    def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
+        # Keep each rank shard's block/layer keys contiguous to match
+        # lookup_scheduler()'s [rank_shard][block] result slicing.
+        split = self._split_lookup_keys(keys)
+        if split is None:
+            pp_ranks, rank_pairs = self._lookup_rank_coordinates(group_id)
+            expanded: list[str] = []
+            for pp_rank in pp_ranks:
+                for head_or_tp_rank, dcp_rank in rank_pairs:
+                    for key in keys:
+                        rank_key = self._replace_key_field(key, "dcp", dcp_rank)
+                        rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
+                        expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
+            return expanded
+        prefix, suffixes = split
+        if not suffixes:
+            return []
+        pp_ranks, rank_pairs = self._lookup_rank_coordinates(group_id)
+        # The rank coordinates are rewritten once per replica, not once per key.
+        return [
+            rank_prefix + suffix
+            for rank_prefix in _rank_key_prefixes(prefix, tuple(pp_ranks), tuple(rank_pairs))
+            for suffix in suffixes
+        ]
 
     def _expand_lookup_key_variants(self, key: str, group_id: int, include_all_ranks: bool) -> list[str]:
         if not include_all_ranks:
@@ -1281,34 +1380,51 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         if coordinator.enable_partial_hash_hits:
             # Query hash keys, then let Core's cache managers arbitrate a joint
             # recoverable boundary. IO later restores the containing pages.
-            keys, candidates, variant_counts = [], [], []
             hashes = block_hashes[: token_len // self.hash_block_size]
-            for group in coordinator.cacheable_group_ids:
-                prefix = self.token_database._get_key_prefix(group)
-                for value in hashes:
-                    variants = self._expand_lookup_key_variants(
-                        prefix + block_hash_to_str(value),
-                        group,
-                        include_all_ranks,
-                    )
-                    keys.extend(variants)
-                    candidates.append((group, block_hash_to_bytes(value)))
-                    variant_counts.append(len(variants))
-            if not keys:
+            if not hashes or not coordinator.cacheable_group_ids:
                 return StoreLookupResult(0)
-            present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
+            grid = self._lookup_key_grid(hashes, coordinator.cacheable_group_ids, include_all_ranks)
+            hash_values = [block_hash_to_bytes(value) for value in hashes]
+            present: set[tuple[int, bytes]] = set()
+
+            def query(start: int, end: int) -> None:
+                # One interval of the [group][hash][replica] key grid.
+                keys, probed, variant_counts = [], [], []
+                for group_id, rank_prefixes, hash_strs in grid:
+                    for index in range(start, end):
+                        keys.extend(prefix + hash_strs[index] for prefix in rank_prefixes)
+                        probed.append((group_id, hash_values[index]))
+                        variant_counts.append(len(rank_prefixes))
+                present.update(probed[index] for index in self._iter_present_lookup_candidates(keys, variant_counts))
+
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
-            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
-            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
-            # the process-wide roles and this worker sees the AscendStore child role.
-            hit = coordinator.find_partial_hit_tokens(
+
+            def evaluate(cached_block_pool: ExternalCachedBlockPool) -> int:
+                # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
+                # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
+                # the process-wide roles and this worker sees the AscendStore child role.
+                return coordinator.find_partial_hit_tokens(
+                    hashes,
+                    token_len,
+                    cached_block_pool,
+                    hbm_hit_tokens=hbm_hit_tokens,
+                    apply_eagle=self.kv_role != "kv_producer",
+                )
+
+            hit = find_hit_by_intervals(
                 hashes,
-                token_len,
+                interval_hash_blocks(self.lookup_interval_tokens, self.hash_block_size),
                 pool,
-                hbm_hit_tokens=hbm_hit_tokens,
-                apply_eagle=self.kv_role != "kv_producer",
+                unqueried_present_pool(
+                    hashes,
+                    present,
+                    self.hash_block_size,
+                    num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens,
+                ),
+                query,
+                evaluate,
             )
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
@@ -1355,6 +1471,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             query_group_hits,
             log_context="KV pool coordinator lookup",
             hbm_hit_tokens=hbm_hit_tokens,
+            interval_tokens=self.lookup_interval_tokens,
         )
         return StoreLookupResult(hit)
 
@@ -1391,6 +1508,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             )
             if coordinator_hit is not None:
                 return coordinator_hit
+            plans = []
             for group_id in kv_cache_group_ids:
                 keys, starts, ends = self._build_lookup_keys(token_len, block_hashes, group_id)
 
@@ -1398,8 +1516,18 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     return StoreLookupResult(0)
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
+                align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+                plans.append((group_id, keys, starts, ends, multi_tp_keys, align_state))
+            interval_results = (
+                self._exists_group_prefixes(plans)
+                if self.lookup_interval_tokens > 0 and not all(plan[5] for plan in plans)
+                else None
+            )
+            for group_id, keys, starts, ends, multi_tp_keys, align_state in plans:
                 num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
+                res = (
+                    interval_results[group_id] if interval_results is not None else self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
+                )
                 num_block = len(keys)
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -1423,7 +1551,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     list(res[: min(12, len(res))]),  # type: ignore[index]
                     multi_tp_keys[:3],
                 )
-                if group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]:
+                if align_state:
                     group_hits = self.find_all_discontinuous_hit_positions(
                         multi_tp_values, ends, num_block, max_hit_position, self.cache_transfer_granularity
                     )
@@ -1457,6 +1585,53 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             final_hits,
         )
         return StoreLookupResult(final_hits)
+
+    def _exists_group_prefixes(
+        self, plans: list[tuple[int, list[str], list[int], list[int], list[str], bool]]
+    ) -> dict[int, list[int]]:
+        """Existence of every group's rank-expanded keys for one common hit position.
+
+        The groups are queried together, one token interval at a time. A
+        group under the continuous rule ends the common hit at its first
+        missing key, so keys after that interval stay ``0``. One query covers
+        the interval's keys of every rank replica of a group. An interval
+        that every group answers in full doubles the width of the next one.
+        """
+        interval = self.lookup_interval_tokens
+        results = {group_id: [0] * len(multi_tp_keys) for group_id, _, _, _, multi_tp_keys, _ in plans}
+        last_start = max(starts[-1] for _, _, starts, _, _, _ in plans)
+        interval_low, interval_width = 0, interval
+        while interval_low <= last_start:
+            low, high = interval_low, interval_low + interval_width
+            missing = False
+            for group_id, keys, starts, _ends, multi_tp_keys, align_state in plans:
+                # A block owns one key, or one key per layer in a layerwise lookup.
+                num_blocks, num_keys = len(starts), len(keys)
+                keys_per_block = num_keys // num_blocks
+                num_ranks = len(multi_tp_keys) // num_keys
+                first, last = bisect_left(starts, low), bisect_left(starts, high)
+                if first == last:
+                    continue
+                keys = [
+                    key
+                    for rank in range(num_ranks)
+                    for key in multi_tp_keys[
+                        rank * num_keys + first * keys_per_block : rank * num_keys + last * keys_per_block
+                    ]
+                ]
+                values = self.m_store.exists(keys)  # type: ignore[assignment]
+                if values is None or len(values) != len(keys):
+                    raise ValueError("Incomplete Store existence response")
+                width = (last - first) * keys_per_block
+                for rank in range(num_ranks):
+                    base = rank * num_keys + first * keys_per_block
+                    results[group_id][base : base + width] = values[rank * width : (rank + 1) * width]
+                if not align_state and any(value != 1 for value in values):
+                    missing = True
+            if missing:
+                break
+            interval_low, interval_width = high, interval_width * 2
+        return results
 
     @staticmethod
     def _max_intersection_hit_position(hits: list[list[int]]) -> int:

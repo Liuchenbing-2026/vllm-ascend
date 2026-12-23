@@ -16,6 +16,10 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
 from vllm_ascend.utils import vllm_version_is
 
+# One lookup interval holds 256 hash blocks of 16 tokens, so every prompt
+# shorter than 4K tokens still makes a single existence query.
+DEFAULT_LOOKUP_INTERVAL_TOKENS = 4096
+
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
     return kv_role in ("kv_producer", "kv_both") or save_decode_cache
@@ -54,6 +58,7 @@ class PoolCachePolicy:
         self.use_layerwise = use_layerwise
         self.use_eagle = False
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        self.lookup_interval_tokens = _lookup_interval_tokens(extra)
 
     def _init_cache_blocks(
         self,
@@ -107,6 +112,16 @@ def _as_positive_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed > 0 else default
+
+
+def _lookup_interval_tokens(extra: Mapping[str, Any]) -> int:
+    """Tokens per existence-query interval; ``0`` answers a lookup in one query."""
+    value = extra.get("lookup_interval_tokens", DEFAULT_LOOKUP_INTERVAL_TOKENS)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_LOOKUP_INTERVAL_TOKENS
+    return parsed if parsed >= 0 else DEFAULT_LOOKUP_INTERVAL_TOKENS
 
 
 def infer_dcp_mismatch_info(

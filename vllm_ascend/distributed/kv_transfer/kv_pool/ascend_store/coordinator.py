@@ -16,6 +16,10 @@ from vllm.v1.kv_cache_interface import KVCacheGroup, prefix_lookup_groups
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     infer_cacheable_group_ids,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_intervals import (
+    interval_bounds,
+    interval_hash_blocks,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_bytes,
     get_block_hashes,
@@ -94,6 +98,61 @@ class ExternalCachedBlockPool:
     def contains(self, group_id: int, block_hash: BlockHash) -> bool:
         """Check the exact hash key, not merely its containing physical page."""
         return self._exists is not None and (group_id, block_hash_to_bytes(block_hash)) in self._exists
+
+
+class UnqueriedPresentPool(ExternalCachedBlockPool):
+    """The answered blocks, plus every unqueried block as present.
+
+    A hash is unqueried when its position in the lookup's hash list is at or
+    after ``answered_upto``. A repeated hash keeps its last position, which
+    can only report a block as present, never as absent.
+    """
+
+    def __init__(
+        self,
+        hash_block_size: int,
+        exists: set[tuple[int, bytes]],
+        hash_indexes: dict[bytes, int],
+        *,
+        num_hash_lookahead_tokens: int = 0,
+    ) -> None:
+        super().__init__(hash_block_size, exists, num_hash_lookahead_tokens=num_hash_lookahead_tokens)
+        self._hash_indexes = hash_indexes
+        self.answered_upto = 0
+
+    def _is_unqueried(self, block_hash: BlockHash) -> bool:
+        index = self._hash_indexes.get(block_hash_to_bytes(block_hash))
+        return index is not None and index >= self.answered_upto
+
+    def get_cached_block(
+        self,
+        block_hash: BlockHash,
+        group_ids: list[int],
+    ) -> list[KVCacheBlock] | None:
+        if self._is_unqueried(block_hash):
+            return [self._present_block] * len(group_ids)
+        return super().get_cached_block(block_hash, group_ids)
+
+    def contains(self, group_id: int, block_hash: BlockHash) -> bool:
+        if self._is_unqueried(block_hash):
+            return True
+        return super().contains(group_id, block_hash)
+
+
+def unqueried_present_pool(
+    hashes: Sequence[BlockHash],
+    exists: set[tuple[int, bytes]],
+    hash_block_size: int,
+    *,
+    num_hash_lookahead_tokens: int = 0,
+) -> UnqueriedPresentPool:
+    """A pool sharing ``exists`` that reports every hash of ``hashes`` from ``answered_upto`` on as present."""
+    return UnqueriedPresentPool(
+        hash_block_size,
+        exists,
+        {block_hash_to_bytes(value): index for index, value in enumerate(hashes)},
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+    )
 
 
 class AscendStoreCoordinator:
@@ -311,6 +370,7 @@ class AscendStoreCoordinator:
         *,
         log_context: str = "reachable_lookup",
         hbm_hit_tokens: int = 0,
+        interval_tokens: int = 0,
     ) -> int:
         """Reachability-aware external hit lookup shared by both transfer paths.
 
@@ -327,35 +387,95 @@ class AscendStoreCoordinator:
         owns. When ``hbm_hit_tokens`` is provided, the callback only returns
         external hits; locally computed complete blocks are marked lazily for
         the existing managers, including each group's terminal-hash selection.
+
+        ``interval_tokens > 0`` narrows each lookup mask to one token interval
+        at a time and stops once the rest of the prompt cannot extend the
+        hit; the callback then sees one mask per interval.
         """
         aligned_len = cdiv(token_len, self.lcm_block_size) * self.lcm_block_size
         lookup_masks = self.lookup_mask(aligned_len)
-        exists: set[tuple[int, bytes]] = set()
         block_hashes_to_check = block_hashes[: token_len // self.hash_block_size]
+        group_block_hashes = {
+            group_id: get_block_hashes(
+                block_hashes_to_check, self.group_effective_block_sizes[group_id], self.hash_block_size
+            )
+            for group_id in self.cacheable_group_ids
+        }
+        exists: set[tuple[int, bytes]] = set()
 
-        for group_id in self.cacheable_group_ids:
-            group_block_size = self.group_effective_block_sizes[group_id]
-            group_block_hashes = get_block_hashes(block_hashes_to_check, group_block_size, self.hash_block_size)
-            hits = query_group_hits(group_id, group_block_hashes, lookup_masks[group_id])
-            exists.update((group_id, block_hash_to_bytes(hit)) for hit in hits)
+        optimistic: UnqueriedPresentPool | None = None
 
-        if not exists and hbm_hit_tokens <= 0:
-            logger.debug("%s: token_len=%d no pooled blocks found", log_context, token_len)
-            return 0
-        hit_hashes: Sequence[BlockHash] = block_hashes
-        if hbm_hit_tokens > 0:
-            num_hbm_hashes = min(hbm_hit_tokens // self.hash_block_size, token_len // self.hash_block_size)
-            hit_hashes = _HBMPrefixBlockHashes(block_hashes, num_hbm_hashes)
-        _, hit_length = self.find_longest_cache_hit(
-            hit_hashes,
-            token_len,
-            ExternalCachedBlockPool(
+        def hit_length(cached_block_pool: ExternalCachedBlockPool) -> int:
+            # Nothing answered present leaves the managers nothing to hit.
+            # The optimistic pool still derives: a recurrent group can hit
+            # past a block that another group is missing.
+            if cached_block_pool is not optimistic and not exists and hbm_hit_tokens <= 0:
+                logger.debug("%s: token_len=%d no pooled blocks found", log_context, token_len)
+                return 0
+            hit_hashes: Sequence[BlockHash] = block_hashes
+            if hbm_hit_tokens > 0:
+                num_hbm_hashes = min(hbm_hit_tokens // self.hash_block_size, token_len // self.hash_block_size)
+                hit_hashes = _HBMPrefixBlockHashes(block_hashes, num_hbm_hashes)
+            _, length = self.find_longest_cache_hit(hit_hashes, token_len, cached_block_pool, apply_eagle=False)
+            return length
+
+        def answered_pool() -> ExternalCachedBlockPool:
+            return ExternalCachedBlockPool(
                 self.hash_block_size, exists, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens
-            ),
-            apply_eagle=False,
-        )
-        logger.debug("%s: token_len=%d hit_tokens=%d", log_context, token_len, hit_length)
-        return hit_length
+            )
+
+        def query(masks: Sequence[Sequence[bool] | None]) -> None:
+            for group_id in self.cacheable_group_ids:
+                hits = query_group_hits(group_id, group_block_hashes[group_id], masks[group_id])
+                exists.update((group_id, block_hash_to_bytes(hit)) for hit in hits)
+
+        interval = interval_hash_blocks(interval_tokens, self.hash_block_size)
+        if interval > 0 and len(block_hashes_to_check) > interval:
+
+            def interval_masks(start: int, end: int) -> list[list[bool]]:
+                # Group blocks are addressed by their terminal hash, so the
+                # interval also probes the block that straddles its end.
+                masks = []
+                for group_id in self.cacheable_group_ids:
+                    block_size = self.group_effective_block_sizes[group_id]
+                    first = start * self.hash_block_size // block_size
+                    last = -(-end * self.hash_block_size // block_size)
+                    reachable = lookup_masks[group_id]
+                    masks.append(
+                        [
+                            first <= chunk < last and (reachable is None or reachable[chunk])
+                            for chunk in range(aligned_len // block_size)
+                        ]
+                    )
+                return masks
+
+            optimistic = unqueried_present_pool(
+                block_hashes_to_check,
+                exists,
+                self.hash_block_size,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+            )
+            bounds = interval_bounds(len(block_hashes_to_check), interval)
+            for start, end in bounds[:-1]:
+                query(interval_masks(start, end))
+                optimistic.answered_upto = end
+                hit = hit_length(answered_pool())
+                if hit == hit_length(optimistic):
+                    logger.debug(
+                        "%s: token_len=%d hit_tokens=%d decided by hash blocks [0, %d)",
+                        log_context,
+                        token_len,
+                        hit,
+                        end,
+                    )
+                    return hit
+            start, end = bounds[-1]
+            query(interval_masks(start, end))
+        else:
+            query(lookup_masks)
+        hit = hit_length(answered_pool())
+        logger.debug("%s: token_len=%d hit_tokens=%d", log_context, token_len, hit)
+        return hit
 
     def _find_hit_blocks(
         self,
