@@ -151,6 +151,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.bgmv_expand = ops.bgmv_expand
         self.bgmv_expand_slice = ops.bgmv_expand_slice
         self.bgmv_shrink = ops.bgmv_shrink
+        self._default_bgmv_shrink = self.bgmv_shrink
+        self._default_bgmv_expand_slice = self.bgmv_expand_slice
         self.sgmv_expand = ops.sgmv_expand
         self.sgmv_expand_slice = ops.sgmv_expand_slice
         self.sgmv_shrink = ops.sgmv_shrink
@@ -657,21 +659,16 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             **kwargs,
         )
         if self._use_triton_lora:
-            # Upstream updates only the live prefixes. Invalidate retired rows
+            # Upstream updates only the live prefixes. Invalidate retired sampler rows
             # before replaying a graph whose bucket includes padding.
-            tokens, samples = self.indices_len[:2]
-            assert tokens is not None and samples is not None
-            if old_tokens and tokens < old_tokens:
-                self._token_lora_indices[tokens:old_tokens].fill_(-1)
-                if self._single_lora_mask is not None:
-                    self._single_lora_mask[tokens:old_tokens].zero_()
-            if old_samples and samples < old_samples:
+            samples = self.indices_len[1]
+            if old_samples and samples is not None and samples < old_samples:
                 self._sampler_indices[samples:old_samples].fill_(-1)
         self._single_lora_all_active_tokens = 0
         self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
         indices_len = getattr(self, "indices_len", None)
         token_count = int(indices_len[0] or 0) if indices_len else 0
-        prev_watermark = getattr(self, "_token_lora_dirty_watermark", 0)
+        prev_watermark = max(getattr(self, "_token_lora_dirty_watermark", 0), int(old_tokens or 0))
         mask_bool = getattr(self, "_single_lora_mask_bool_buf", None)
         tok_buf = getattr(self, "_token_lora_indices", None)
         if prev_watermark > token_count and tok_buf is not None:
@@ -1064,9 +1061,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if fused_fn is None:
             return False
         if fused_fn is _ascend_lora_ops.bgmv_fused_shrink_expand:
+            default_shrink = getattr(self, "_default_bgmv_shrink", _ascend_lora_ops.bgmv_shrink)
+            default_expand_slice = getattr(self, "_default_bgmv_expand_slice", _ascend_lora_ops.bgmv_expand_slice)
             return (
-                self.bgmv_shrink is _ascend_lora_ops.bgmv_shrink
-                and self.bgmv_expand_slice is _ascend_lora_ops.bgmv_expand_slice
+                self.bgmv_shrink is default_shrink
+                and self.bgmv_expand_slice is default_expand_slice
                 and _ascend_lora_ops.has_bgmv_fused_shrink_expand()
             )
         return True
@@ -1081,9 +1080,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if fused_fn is None:
             return False
         if fused_fn is _ascend_lora_ops.bgmv_fused_shrink_expand_2slice:
+            default_shrink = getattr(self, "_default_bgmv_shrink", _ascend_lora_ops.bgmv_shrink)
+            default_expand_slice = getattr(self, "_default_bgmv_expand_slice", _ascend_lora_ops.bgmv_expand_slice)
             return (
-                self.bgmv_shrink is _ascend_lora_ops.bgmv_shrink
-                and self.bgmv_expand_slice is _ascend_lora_ops.bgmv_expand_slice
+                self.bgmv_shrink is default_shrink
+                and self.bgmv_expand_slice is default_expand_slice
                 and _ascend_lora_ops.has_bgmv_fused_shrink_expand_2slice()
             )
         return True
@@ -1148,7 +1149,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         add_inputs: bool = True,
     ) -> None:
         if not self.is_prefill and self._try_lora_linear_fused_bgmv(
-            y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, add_inputs=True
+            y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, add_inputs=add_inputs
         ):
             return
         lora_a = tuple(lora_a_stacked)

@@ -1785,3 +1785,255 @@ def test_stage_d_prefill_replay_overflows_max_batches_safely() -> None:
         ss, sl, li, bs, ml, tn = w_pf.prefill_metadata
         assert (bs, ml, tn) == (1, 1, 1)
         assert ss.tolist() == [0] and sl.tolist() == [1] and li.tolist() == [1]
+
+
+def test_stage_d_a3_triton_lora_enables_fused_bgmv_dense_and_moe() -> None:
+    """Atlas A3 (_use_triton_lora=True) enables & invokes fused 1-slice and 2-slice AscendC BGMV."""
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.lora import punica_npu as pn_mod
+    from vllm_ascend.lora import triton_ops
+    from vllm_ascend.utils import AscendDeviceType
+
+    fake_profile = SimpleNamespace(supports=lambda cap: cap == HardwareCapability.LORA_CUSTOM_OPS)
+    lora_cfg = SimpleNamespace(max_loras=1, max_lora_rank=8, fully_sharded_loras=False, lora_dtype=torch.bfloat16)
+
+    with (
+        patch.object(pn_mod, "refresh_all_lora_classes"),
+        patch.object(pn_mod, "get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch.object(pn_mod, "get_current_hardware_profile", return_value=fake_profile),
+    ):
+        wrapper = PunicaWrapperNPU(max_num_batched_tokens=32, max_batches=4, device="cpu", lora_config=lora_cfg)
+
+    assert wrapper._use_triton_lora is True
+    assert wrapper._single_lora_slot is True
+    assert wrapper.bgmv_shrink is triton_ops.bgmv_shrink
+    assert wrapper.bgmv_expand_slice is triton_ops.bgmv_expand_slice
+    assert wrapper.bgmv_fused_shrink_expand is lora_ops.bgmv_fused_shrink_expand
+    assert wrapper.bgmv_fused_shrink_expand_2slice is lora_ops.bgmv_fused_shrink_expand_2slice
+
+    wrapper.is_prefill = False
+    wrapper.no_lora = False
+    wrapper._token_lora_indices[:6].copy_(torch.tensor([0, -1, 0, 0, -1, 0], dtype=torch.long))
+    wrapper.indices_len[0] = 6
+
+    fused_1s_calls: list[tuple] = []
+    fused_2s_calls: list[tuple] = []
+
+    def _sim_1s(*args):
+        fused_1s_calls.append(args)
+        return _ascendc_bgmv_fused_sim(*args)
+
+    def _sim_2s(*args):
+        fused_2s_calls.append(args)
+        return _ascendc_bgmv_fused_2slice_sim(*args)
+
+    fake_c_ascend = SimpleNamespace(
+        bgmv_fused_shrink_expand=_sim_1s,
+        bgmv_fused_shrink_expand_2slice=_sim_2s,
+    )
+    torch.manual_seed(2026)
+    hidden, inter, rank, experts = 64, 32, 8, 4
+
+    with patch.object(torch.ops, "_C_ascend", fake_c_ascend, create=True):
+        assert wrapper._fused_bgmv_enabled(torch.bfloat16) is True
+        assert wrapper._fused_bgmv_2slice_enabled(torch.bfloat16) is True
+
+        # 1) Dense 1-slice via _lora_linear_kernel
+        x_d = torch.randn(6, hidden, dtype=torch.bfloat16) * 0.2
+        y_d1 = torch.randn(6, inter, dtype=torch.bfloat16) * 0.2
+        a_d1 = torch.randn(1, 1, rank, hidden, dtype=torch.bfloat16) * 0.2
+        b_d1 = torch.randn(1, 1, inter, rank, dtype=torch.bfloat16) * 0.2
+        wrapper._lora_linear_kernel(y_d1, x_d, (a_d1,), (b_d1,), 1.0, (inter,), add_inputs=True)
+        assert len(fused_1s_calls) == 1
+
+        # 2) Dense 2-slice via _lora_linear_kernel
+        y_d2 = torch.randn(6, 2 * inter, dtype=torch.bfloat16) * 0.2
+        a_d2 = torch.randn(1, 1, rank, hidden, dtype=torch.bfloat16) * 0.2
+        b_d2 = torch.randn(1, 1, inter, rank, dtype=torch.bfloat16) * 0.2
+        wrapper._lora_linear_kernel(y_d2, x_d, (a_d1, a_d2), (b_d1, b_d2), 1.0, (inter, inter), add_inputs=True)
+        assert len(fused_2s_calls) == 1
+
+        # 2b) Dense _lora_linear_kernel with add_inputs=False must NOT hit fused BGMV
+        triton_linear_mock = Mock()
+        with patch.object(triton_ops, "lora_linear", triton_linear_mock):
+            wrapper._lora_linear_kernel(y_d1.clone(), x_d, (a_d1,), (b_d1,), 1.0, (inter,), add_inputs=False)
+        assert len(fused_1s_calls) == 1
+        assert triton_linear_mock.call_count == 1
+
+        # 3) MoE w13 2-slice -> hits bgmv_fused_shrink_expand_2slice
+        w13_a_p = torch.randn(1, experts, 2, rank, hidden, dtype=torch.bfloat16) * 0.2
+        w13_b_p = torch.randn(1, experts, 2, inter, rank, dtype=torch.bfloat16) * 0.2
+        y_w13 = torch.randn(6, 2 * inter, dtype=torch.bfloat16) * 0.2
+        expert_ids = torch.tensor([0, 1, 2, 3, 1, 0], dtype=torch.long)
+        adapter_enabled = torch.tensor([1], dtype=torch.int64)
+        wrapper.add_lora_fused_moe(
+            y=y_w13,
+            x=x_d,
+            lora_a_stacked=(w13_a_p[:, :, 0], w13_a_p[:, :, 1]),
+            lora_b_stacked=(w13_b_p[:, :, 0], w13_b_p[:, :, 1]),
+            expert_ids=expert_ids,
+            adapter_enabled=adapter_enabled,
+            token_lora_mapping=wrapper._token_lora_indices[:6],
+            lora_a_packed=w13_a_p,
+            lora_b_packed=w13_b_p,
+        )
+        assert len(fused_2s_calls) == 2
+
+        # 4) MoE w2 1-slice -> hits bgmv_fused_shrink_expand
+        w2_a = torch.randn(1, experts, rank, inter, dtype=torch.bfloat16) * 0.2
+        w2_b = torch.randn(1, experts, hidden, rank, dtype=torch.bfloat16) * 0.2
+        x_w2 = torch.randn(6, inter, dtype=torch.bfloat16) * 0.2
+        y_w2 = torch.randn(6, hidden, dtype=torch.bfloat16) * 0.2
+        wrapper.add_lora_fused_moe(
+            y=y_w2,
+            x=x_w2,
+            lora_a_stacked=(w2_a,),
+            lora_b_stacked=(w2_b,),
+            expert_ids=expert_ids,
+            adapter_enabled=adapter_enabled,
+            token_lora_mapping=wrapper._token_lora_indices[:6],
+        )
+        assert len(fused_1s_calls) == 2
+
+        # 5) Monkeypatching bgmv_shrink cleanly disables fused BGMV (unit-test compatibility)
+        orig_shrink = wrapper.bgmv_shrink
+        wrapper.bgmv_shrink = lambda *a, **kw: None
+        assert wrapper._fused_bgmv_enabled(torch.bfloat16) is False
+        assert wrapper._fused_bgmv_2slice_enabled(torch.bfloat16) is False
+        wrapper.bgmv_shrink = orig_shrink
+        assert wrapper._fused_bgmv_enabled(torch.bfloat16) is True
+        assert wrapper._fused_bgmv_2slice_enabled(torch.bfloat16) is True
+
+
+def test_stage_d_ep_allgather_linear_expert_map_hits_fused_triton_and_caches() -> None:
+    """Linear non-None EP expert_map routes into fused Triton AllGather metadata with 0 sync during capture."""
+    global_experts, ep_size, ep_rank = 256, 8, 3
+    local_experts = global_experts // ep_size  # 32
+    expected_offset = ep_rank * local_experts  # 96
+
+    linear_map = torch.full((global_experts,), -1, dtype=torch.int32)
+    linear_map[expected_offset : expected_offset + local_experts] = torch.arange(local_experts, dtype=torch.int32)
+
+    wrapper = _make_wrapper(max_num_batched_tokens=16, max_loras=1, max_lora_rank=8)
+    wrapper._token_lora_indices[:4].copy_(torch.tensor([0, -1, 0, 0], dtype=torch.long))
+    wrapper.indices_len[0] = 4
+
+    ctx = SimpleNamespace(
+        punica_wrapper=wrapper,
+        use_ep=True,
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+        dp_size=1,
+        global_num_experts=global_experts,
+        local_num_experts=local_experts,
+        top_k=2,
+        replicated_batch=True,
+        expert_map=linear_map,
+        gathered_lora_indices=None,
+    )
+    topk_ids = torch.tensor([[96, 12], [127, 97], [200, 100], [98, 255]], dtype=torch.int32)
+    expanded_row_idx = torch.tensor([0, -1, 1, 2, -1, 3, 4, -1], dtype=torch.int32)
+
+    fused_calls: list[int] = []
+    sentinel = (torch.zeros(8, dtype=torch.long), torch.zeros(8, dtype=torch.long))
+
+    def _fake_fused(lora_ctx, exp, topk, slots, ep_offset, **kwargs):
+        fused_calls.append(ep_offset)
+        return sentinel
+
+    with (
+        patch.object(fm_mod, "_try_fused_allgather_moe_lora_indices", side_effect=_fake_fused),
+        patch.object(
+            fm_mod, "_detect_linear_expert_map_offset", wraps=fm_mod._detect_linear_expert_map_offset
+        ) as detect_spy,
+    ):
+        # First call outside capture: detects linear offset once & caches it.
+        out1 = _recover_moe_lora_routing_allgather(ctx, expanded_row_idx, topk_ids)
+        assert out1 is sentinel
+        assert fused_calls == [expected_offset]
+        assert detect_spy.call_count == 1
+
+        # Second call inside graph capture: cache hit with ZERO calls to _detect_linear_expert_map_offset!
+        with patch.object(fm_mod, "_is_lora_graph_capturing", return_value=True):
+            out2 = _recover_moe_lora_routing_allgather(ctx, expanded_row_idx, topk_ids)
+        assert out2 is sentinel
+        assert fused_calls == [expected_offset, expected_offset]
+        assert detect_spy.call_count == 1
+
+        # In-place mutation increments _version and invalidates the cache -> non-linear fallback.
+        linear_map[0] = 0
+        out3 = _recover_moe_lora_routing_allgather(ctx, expanded_row_idx, topk_ids)
+        assert out3 is not sentinel
+        assert fused_calls == [expected_offset, expected_offset]
+        assert detect_spy.call_count == 2
+
+    # Uncached linear map during graph capture must NOT call _detect_linear_expert_map_offset (no host sync).
+    fresh_linear_map = torch.full((global_experts,), -1, dtype=torch.int32)
+    fresh_linear_map[expected_offset : expected_offset + local_experts] = torch.arange(local_experts, dtype=torch.int32)
+    uncached_ctx = SimpleNamespace(**{**ctx.__dict__, "expert_map": fresh_linear_map})
+    uncached_ctx.__dict__.pop("_linear_expert_map_cache", None)
+    with (
+        patch.object(fm_mod, "_is_lora_graph_capturing", return_value=True),
+        patch.object(
+            fm_mod, "_detect_linear_expert_map_offset", side_effect=AssertionError("host sync during capture!")
+        ),
+        patch.object(fm_mod, "_try_fused_allgather_moe_lora_indices", side_effect=_fake_fused),
+    ):
+        exp_cap, lora_cap = _recover_moe_lora_routing_allgather(uncached_ctx, expanded_row_idx, topk_ids)
+    assert exp_cap[:5].tolist() == [0, 31, 1, 4, 2]
+    assert lora_cap.tolist() == [0, -1, -1, 0, 0, -1, -1, -1]
+
+    # Non-linear (round-robin) expert_map falls back to general scatter with exact parity.
+    rr_map = torch.full((global_experts,), -1, dtype=torch.int32)
+    for local_id in range(local_experts):
+        rr_map[local_id * ep_size + ep_rank] = local_id
+    rr_ctx = SimpleNamespace(**{**ctx.__dict__, "expert_map": rr_map})
+    rr_ctx.__dict__.pop("_linear_expert_map_cache", None)
+    rr_topk = torch.tensor([[3, 0], [11, 19], [1, 27], [35, 2]], dtype=torch.int32)
+    rr_exp_idx = torch.tensor([0, -1, 1, 2, -1, 3, 4, -1], dtype=torch.int32)
+    with patch.object(
+        fm_mod, "_try_fused_allgather_moe_lora_indices", side_effect=AssertionError("must not call fused on non-linear")
+    ):
+        exp_rr, lora_rr = _recover_moe_lora_routing_allgather(rr_ctx, rr_exp_idx, rr_topk)
+    assert exp_rr[:5].tolist() == [0, 1, 2, 3, 4]
+    assert lora_rr.tolist() == [0, -1, -1, 0, 0, -1, -1, -1]
+
+    # AscendFusedMoEWithLoRA._build_lora_context pre-populates _linear_expert_map_cache eagerly before capture.
+    from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
+
+    fake_base_ctx = MoELoRAContext(
+        punica_wrapper=wrapper,
+        w13_lora_a_stacked=(torch.zeros(1, local_experts, 8, 16, dtype=torch.bfloat16),),
+        w13_lora_b_stacked=(torch.zeros(1, local_experts, 16, 8, dtype=torch.bfloat16),),
+        w2_lora_a_stacked=(torch.zeros(1, local_experts, 8, 16, dtype=torch.bfloat16),),
+        w2_lora_b_stacked=(torch.zeros(1, local_experts, 16, 8, dtype=torch.bfloat16),),
+        adapter_enabled=torch.tensor([1], dtype=torch.int64),
+        max_loras=1,
+        top_k=2,
+        w13_num_slices=1,
+        fully_sharded=False,
+        tp_rank=0,
+        tp_size=1,
+        local_num_experts=local_experts,
+        use_tuned_config=False,
+    )
+    stub_moe = AscendFusedMoEWithLoRA.__new__(AscendFusedMoEWithLoRA)
+    torch.nn.Module.__init__(stub_moe)
+    stub_moe.base_layer = SimpleNamespace(routed_experts=SimpleNamespace(ascend_expert_map=fresh_linear_map))
+    stub_moe.moe_config = SimpleNamespace(
+        num_experts=global_experts,
+        dp_size=1,
+        moe_parallel_config=SimpleNamespace(use_ep=True, ep_rank=ep_rank, ep_size=ep_size, dp_size=1),
+    )
+    stub_moe._lora_slots = {0}
+    stub_moe._ep_lora_slots = {0}
+    stub_moe._w13_lora_a_packed = None
+    stub_moe._w13_lora_b_packed = None
+    with patch.object(fm_mod.FusedMoEWithLoRA, "_build_lora_context", return_value=fake_base_ctx):
+        built_ctx = stub_moe._build_lora_context()
+    assert built_ctx._linear_expert_map_cache == (
+        fresh_linear_map,
+        int(fresh_linear_map._version),
+        local_experts,
+        expected_offset,
+    )

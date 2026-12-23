@@ -29,7 +29,7 @@ the MoE wrapper is mapped.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
@@ -50,6 +50,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.lora.lora_ops import (
     _BGMV_FUSED_SUPPORTED_RANKS,
+    _lora_is_capturing,
     compute_moe_lora_workspace_rows,
     estimate_moe_lora_workspace_bytes,
 )
@@ -511,6 +512,58 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
+def _detect_linear_expert_map_offset(expert_map: torch.Tensor, local_num_experts: int) -> int | None:
+    """Return contiguous EP offset when ``expert_map`` maps ``[offset, offset + count) -> 0..count-1``."""
+    if (
+        not isinstance(expert_map, torch.Tensor)
+        or expert_map.ndim != 1
+        or expert_map.is_meta
+        or local_num_experts <= 0
+        or expert_map.numel() < local_num_experts
+    ):
+        return None
+    vals = expert_map.detach().cpu().tolist()
+    first_zero = -1
+    for idx, mapped in enumerate(vals):
+        if mapped == 0:
+            if first_zero != -1:
+                return None
+            first_zero = idx
+    if first_zero < 0 or first_zero + local_num_experts > len(vals):
+        return None
+    for idx, mapped in enumerate(vals):
+        expected = idx - first_zero if first_zero <= idx < first_zero + local_num_experts else -1
+        if mapped != expected:
+            return None
+    return first_zero
+
+
+def _get_linear_expert_map_offset(lora_context, expert_map: torch.Tensor, local_num_experts: int) -> int | None:
+    """Return cached linear EP offset for ``expert_map`` with zero host sync during graph capture."""
+    version = int(expert_map._version)
+    cache = getattr(lora_context, "_linear_expert_map_cache", None)
+    if (
+        isinstance(cache, tuple)
+        and len(cache) == 4
+        and cache[0] is expert_map
+        and cache[1] == version
+        and cache[2] == local_num_experts
+    ):
+        return cache[3]
+    pw = getattr(lora_context, "punica_wrapper", None)
+    is_capturing = (
+        _is_lora_graph_capturing()
+        or _lora_is_capturing()
+        or (pw is not None and hasattr(pw, "_is_capturing") and pw._is_capturing())
+    )
+    if is_capturing:
+        return None
+    offset = _detect_linear_expert_map_offset(expert_map, local_num_experts)
+    with suppress(AttributeError):
+        lora_context._linear_expert_map_cache = (expert_map, version, local_num_experts, offset)
+    return offset
+
+
 def _recover_ep_allgather_rows(
     lora_context,
     expanded_row_idx,
@@ -547,26 +600,26 @@ def _recover_ep_allgather_rows(
     flat_topk = topk_ids.reshape(-1)
     expanded = expanded_row_idx.reshape(-1)
     expert_map = getattr(lora_context, "expert_map", None)
+    linear_ep_offset: int | None
     if expert_map is not None:
-        expert_map = expert_map.to(flat_topk.device) if expert_map.device != flat_topk.device else expert_map
-        valid = (flat_topk >= 0) & (flat_topk < expert_map.numel())
-        mapped = expert_map[flat_topk.clamp(0, expert_map.numel() - 1)].to(torch.long)
-        experts = torch.where(valid, mapped, torch.full_like(mapped, -1))
+        linear_ep_offset = _get_linear_expert_map_offset(lora_context, expert_map, count)
     else:
         ep_rank, ep_size = getattr(lora_context, "ep_rank", 0), getattr(lora_context, "ep_size", 1)
         global_n = getattr(lora_context, "global_num_experts", 0)
         if ep_size > 1 and global_n > 0:
             base_e, rem = divmod(global_n, ep_size)
-            ep_offset = ep_rank * base_e + min(ep_rank, rem)
+            linear_ep_offset = ep_rank * base_e + min(ep_rank, rem)
         else:
-            ep_offset = ep_rank * count
+            linear_ep_offset = ep_rank * count
+
+    if linear_ep_offset is not None:
         if expanded.numel() > 0:
             fused = _try_fused_allgather_moe_lora_indices(
                 lora_context,
                 expanded,
                 flat_topk,
                 slots.reshape(-1).to(torch.long),
-                ep_offset,
+                linear_ep_offset,
                 need_raw_routing=need_raw_routing,
                 group_list=group_list,
                 group_list_type=group_list_type,
@@ -574,7 +627,13 @@ def _recover_ep_allgather_rows(
             )
             if fused is not None:
                 return fused
-        experts = flat_topk.to(torch.long) - ep_offset
+        experts = flat_topk.to(torch.long) - linear_ep_offset
+    else:
+        assert expert_map is not None
+        expert_map = expert_map.to(flat_topk.device) if expert_map.device != flat_topk.device else expert_map
+        valid = (flat_topk >= 0) & (flat_topk < expert_map.numel())
+        mapped = expert_map[flat_topk.clamp(0, expert_map.numel() - 1)].to(torch.long)
+        experts = torch.where(valid, mapped, torch.full_like(mapped, -1))
     # Scatter active local routes into their dense destination rows without argsort.
     num_rows = expanded.numel()
     if num_rows == 0:
@@ -955,6 +1014,7 @@ class AscendMoELoRAContext(MoELoRAContext):
     w2_lora_a_flat: tuple[torch.Tensor, ...] | None = None
     w2_lora_b_flat: tuple[torch.Tensor, ...] | None = None
     precomputed_moe_lora_indices: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None = None
+    _linear_expert_map_cache: tuple[torch.Tensor, int, int, int | None] | None = None
 
 
 class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
@@ -1163,6 +1223,22 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
             expert_map = getattr(self.base_layer, "expert_map", None)
         ep_cfg = getattr(self.moe_config, "moe_parallel_config", None)
         dp_size = int(getattr(ep_cfg, "dp_size", getattr(self.moe_config, "dp_size", 1)))
+        linear_expert_map_cache: tuple[torch.Tensor, int, int, int | None] | None = None
+        local_n = getattr(ctx, "local_num_experts", None)
+        if (
+            isinstance(expert_map, torch.Tensor)
+            and isinstance(local_n, int)
+            and local_n > 0
+            and not expert_map.is_meta
+            and not _is_lora_graph_capturing()
+            and not _lora_is_capturing()
+        ):
+            linear_expert_map_cache = (
+                expert_map,
+                int(expert_map._version),
+                local_n,
+                _detect_linear_expert_map_offset(expert_map, local_n),
+            )
         return AscendMoELoRAContext(
             **{f.name: getattr(ctx, f.name) for f in fields(MoELoRAContext)},
             use_ep=bool(getattr(ep_cfg, "use_ep", self.use_ep)),
@@ -1180,6 +1256,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
             w13_lora_b_flat=_flat_contiguous(ctx.w13_lora_b_stacked, single_only=True),
             w2_lora_a_flat=_flat_contiguous(ctx.w2_lora_a_stacked),
             w2_lora_b_flat=_flat_contiguous(ctx.w2_lora_b_stacked),
+            _linear_expert_map_cache=linear_expert_map_cache,
         )
 
     # ------------------------------------------------------------------
