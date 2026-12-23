@@ -91,8 +91,17 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._graph_pinned_buffers: set[int] = set()
         self._single_lora_all_active_tokens: int = 0
         self._token_lora_indices_version: int = 0
-        self._replay_token_lora_indices: torch.Tensor | None = None
+        replay_cap = max(max_num_batched_tokens, 1)
+        self._replay_token_lora_indices: torch.Tensor | None = torch.full(
+            (replay_cap,),
+            -1,
+            dtype=self._token_lora_indices.dtype,
+            device=self._token_lora_indices.device,
+        )
+        self._replay_dirty_watermark: int = 0
         self._replay_single_lora_mask: torch.Tensor | None = None
+        self._replay_single_lora_mask_bool: torch.Tensor | None = None
+        self._single_lora_mask_bool: torch.Tensor | None = None
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self._use_triton_lora = ascend_device_type in (AscendDeviceType.A3, AscendDeviceType.A5)
@@ -151,6 +160,21 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._single_lora_mask = torch.empty(
                 (max_num_batched_tokens, 1),
                 dtype=lora_dtype,
+                device=device,
+            )
+            self._single_lora_mask_bool_buf: torch.Tensor | None = torch.zeros(
+                (max_num_batched_tokens, 1),
+                dtype=torch.bool,
+                device=device,
+            )
+            self._replay_single_lora_mask = torch.zeros(
+                (replay_cap, 1),
+                dtype=lora_dtype,
+                device=device,
+            )
+            self._replay_single_lora_mask_bool = torch.zeros(
+                (replay_cap, 1),
+                dtype=torch.bool,
                 device=device,
             )
             self._init_preallocated_dense_workspaces(torch.device(device), lora_dtype)
@@ -310,13 +334,82 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             buffers[key] = new_buf
         return new_buf[:needed].view(num_tokens, cols)
 
+    def _get_replay_lora_buffers(
+        self,
+        needed_rows: int,
+        orig_token_lora: torch.Tensor,
+        orig_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, bool]:
+        """Return fixed-address Graph-safe replay buffers without mutating pinned state during capture."""
+        capturing = self._is_capturing()
+        pinned = getattr(self, "_graph_pinned_buffers", None)
+        if pinned is None:
+            pinned = set()
+            self._graph_pinned_buffers = pinned
+
+        cap = max(needed_rows, getattr(self, "_max_num_batched_tokens", needed_rows), 1)
+        replay_token_lora = getattr(self, "_replay_token_lora_indices", None)
+        reused_shared = True
+        if replay_token_lora is not None and replay_token_lora.shape[0] >= needed_rows:
+            if capturing:
+                pinned.add(id(replay_token_lora))
+        elif capturing:
+            reused_shared = False
+            replay_token_lora = torch.full(
+                (needed_rows,), -1, dtype=orig_token_lora.dtype, device=orig_token_lora.device
+            )
+        else:
+            new_tok = torch.full((cap,), -1, dtype=orig_token_lora.dtype, device=orig_token_lora.device)
+            if replay_token_lora is None or id(replay_token_lora) not in pinned:
+                self._replay_token_lora_indices = new_tok
+                self._replay_dirty_watermark = 0
+            else:
+                reused_shared = False
+            replay_token_lora = new_tok
+
+        if orig_mask is None:
+            return replay_token_lora, None, None, reused_shared
+
+        replay_mask = getattr(self, "_replay_single_lora_mask", None)
+        replay_mask_bool = getattr(self, "_replay_single_lora_mask_bool", None)
+        if replay_mask is not None and replay_mask.shape[0] >= needed_rows:
+            if capturing:
+                pinned.add(id(replay_mask))
+        elif capturing:
+            replay_mask = torch.zeros((needed_rows, 1), dtype=orig_mask.dtype, device=orig_mask.device)
+        else:
+            new_mask = torch.zeros((cap, 1), dtype=orig_mask.dtype, device=orig_mask.device)
+            if replay_mask is None or id(replay_mask) not in pinned:
+                self._replay_single_lora_mask = new_mask
+            replay_mask = new_mask
+
+        if replay_mask_bool is not None and replay_mask_bool.shape[0] >= needed_rows:
+            if capturing:
+                pinned.add(id(replay_mask_bool))
+        elif capturing:
+            replay_mask_bool = torch.zeros((needed_rows, 1), dtype=torch.bool, device=orig_mask.device)
+        else:
+            new_mask_bool = torch.zeros((cap, 1), dtype=torch.bool, device=orig_mask.device)
+            if replay_mask_bool is None or id(replay_mask_bool) not in pinned:
+                self._replay_single_lora_mask_bool = new_mask_bool
+            replay_mask_bool = new_mask_bool
+
+        return replay_token_lora, replay_mask, replay_mask_bool, reused_shared
+
     def _activate_replay_prefill_metadata(
         self,
         replay_token_lora: torch.Tensor,
         total_rows: int,
+        num_actual: int,
         all_active_kept: bool,
     ) -> None:
-        """Align SGMV prefill metadata with the compacted replay sub-batch."""
+        """Align SGMV prefill metadata with the compacted replay sub-batch without redundant syncs."""
+        if num_actual == 0 or total_rows == 0:
+            self.batch_size = 0
+            self.max_length = 0
+            self.token_nums = 0
+            self.no_lora = True
+            return
         if all_active_kept and total_rows > 0:
             self._seq_start_locs[0] = 0
             self._seq_lengths[0] = total_rows
@@ -328,6 +421,54 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             return
         self._update_prefill_metadata(replay_token_lora[:total_rows])
 
+    def _populate_replay_lora_buffers(
+        self,
+        actual_rows: torch.Tensor,
+        *,
+        num_actual: int,
+        total_rows: int,
+        bound: int,
+        all_slot0_src: bool,
+        orig_token_lora: torch.Tensor,
+        orig_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Fill fixed-address replay buffers with bounds checks and dirty-tail scrubbing."""
+        needed_rows = max(total_rows, 1)
+        replay_token_lora, replay_mask, replay_mask_bool, reused_shared = self._get_replay_lora_buffers(
+            needed_rows, orig_token_lora, orig_mask
+        )
+        prev_watermark = getattr(self, "_replay_dirty_watermark", 0) if reused_shared else 0
+        clear_end = min(replay_token_lora.shape[0], max(total_rows, prev_watermark))
+
+        if all_slot0_src and num_actual > 0 and not self._is_capturing():
+            replay_token_lora[:num_actual].fill_(0)
+            if replay_mask is not None:
+                replay_mask[:num_actual].fill_(1)
+            if replay_mask_bool is not None:
+                replay_mask_bool[:num_actual].fill_(True)
+        elif num_actual > 0 and bound > 0:
+            idx = actual_rows.to(torch.long)
+            valid = (idx >= 0) & (idx < bound)
+            safe_idx = idx.clamp(0, bound - 1)
+            gathered_lora = orig_token_lora.index_select(0, safe_idx)
+            replay_token_lora[:num_actual].copy_(torch.where(valid, gathered_lora, -1))
+            if orig_mask is not None and replay_mask is not None:
+                gathered_mask = orig_mask.index_select(0, safe_idx)
+                valid_col = valid.unsqueeze(1)
+                replay_mask[:num_actual].copy_(torch.where(valid_col, gathered_mask, 0))
+                if replay_mask_bool is not None:
+                    replay_mask_bool[:num_actual].copy_(valid_col & gathered_mask.bool())
+
+        if clear_end > num_actual:
+            replay_token_lora[num_actual:clear_end].fill_(-1)
+            if replay_mask is not None:
+                replay_mask[num_actual:clear_end].zero_()
+            if replay_mask_bool is not None:
+                replay_mask_bool[num_actual:clear_end].fill_(False)
+        if reused_shared:
+            self._replay_dirty_watermark = num_actual
+        return replay_token_lora, replay_mask, replay_mask_bool
+
     @contextmanager
     def compact_for_replay(
         self,
@@ -336,9 +477,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         num_actual_rows: int,
         num_padded_rows: int | None = None,
     ):
-        """Temporarily align device-resident LoRA token mappings with a compacted replay sub-batch."""
-        total_rows = num_padded_rows if num_padded_rows is not None else int(rows.numel())
-        actual_rows = rows[:num_actual_rows]
+        """Temporarily align fixed-address LoRA token mappings with a compacted replay sub-batch."""
+        total_rows = int(num_padded_rows) if num_padded_rows is not None else int(rows.numel())
+        num_actual = max(0, min(int(num_actual_rows), total_rows, int(rows.numel())))
+        actual_rows = rows[:num_actual]
         if self.no_lora:
             orig_len = self.indices_len[0]
             self.indices_len[0] = total_rows
@@ -351,67 +493,65 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._token_lora_indices: torch.Tensor
         orig_token_lora: torch.Tensor = self._token_lora_indices
         orig_mask = self._single_lora_mask
+        orig_mask_bool = getattr(self, "_single_lora_mask_bool", None)
         orig_len = self.indices_len[0]
         orig_all_active = getattr(self, "_single_lora_all_active_tokens", 0)
         orig_is_prefill = self.is_prefill
+        orig_no_lora = self.no_lora
         orig_prefill_state = (
-            self._seq_start_locs.clone(),
-            self._seq_lengths.clone(),
-            self._lora_indices_per_batch.clone(),
-            self.batch_size,
-            self.max_length,
-            self.token_nums,
-            self.no_lora,
+            (
+                self._seq_start_locs.clone(),
+                self._seq_lengths.clone(),
+                self._lora_indices_per_batch.clone(),
+                self.batch_size,
+                self.max_length,
+                self.token_nums,
+                self.no_lora,
+            )
+            if orig_is_prefill
+            else None
         )
 
-        needed_rows = max(total_rows, orig_token_lora.shape[0])
-        if self._replay_token_lora_indices is None or self._replay_token_lora_indices.shape[0] < needed_rows:
-            self._replay_token_lora_indices = torch.full(
-                (needed_rows,), -1, dtype=orig_token_lora.dtype, device=orig_token_lora.device
-            )
-        replay_token_lora = self._replay_token_lora_indices
-        if num_actual_rows > 0:
-            replay_token_lora[:num_actual_rows].copy_(orig_token_lora.index_select(0, actual_rows))
-        if total_rows > num_actual_rows:
-            replay_token_lora[num_actual_rows:total_rows].fill_(-1)
-
-        if orig_mask is not None and (
-            self._replay_single_lora_mask is None or self._replay_single_lora_mask.shape[0] < needed_rows
-        ):
-            self._replay_single_lora_mask = torch.zeros(
-                (needed_rows, 1), dtype=orig_mask.dtype, device=orig_mask.device
+        bound = int(orig_len) if orig_len is not None and orig_len > 0 else int(orig_token_lora.shape[0])
+        all_slot0_src = orig_len is not None and orig_all_active >= orig_len > 0
+        all_active_kept = all_slot0_src and total_rows == num_actual > 0 and num_actual <= bound
+        if all_active_kept and not self._is_capturing():
+            replay_token_lora = orig_token_lora
+            replay_mask = orig_mask
+            replay_mask_bool = orig_mask_bool
+        else:
+            replay_token_lora, replay_mask, replay_mask_bool = self._populate_replay_lora_buffers(
+                actual_rows,
+                num_actual=num_actual,
+                total_rows=total_rows,
+                bound=bound,
+                all_slot0_src=all_slot0_src,
+                orig_token_lora=orig_token_lora,
+                orig_mask=orig_mask,
             )
 
         try:
-            if orig_mask is not None:
-                replay_mask = self._replay_single_lora_mask
-                assert replay_mask is not None
-                if num_actual_rows > 0:
-                    replay_mask[:num_actual_rows].copy_(orig_mask.index_select(0, actual_rows))
-                if total_rows > num_actual_rows:
-                    replay_mask[num_actual_rows:total_rows].zero_()
-                self._single_lora_mask = replay_mask
-
             self._token_lora_indices = replay_token_lora
+            if orig_mask is not None:
+                self._single_lora_mask = replay_mask
+                self._single_lora_mask_bool = replay_mask_bool if orig_mask_bool is not None else None
             self.indices_len[0] = total_rows
             self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
-            all_active_kept = (
-                orig_len is not None
-                and orig_all_active >= orig_len > 0
-                and total_rows == num_actual_rows
-                and total_rows > 0
-            )
-            self._single_lora_all_active_tokens = num_actual_rows if all_active_kept else 0
+            self._single_lora_all_active_tokens = num_actual if all_active_kept else 0
+            if num_actual == 0:
+                self.no_lora = True
             if orig_is_prefill:
-                self._activate_replay_prefill_metadata(replay_token_lora, total_rows, all_active_kept)
+                self._activate_replay_prefill_metadata(replay_token_lora, total_rows, num_actual, all_active_kept)
             yield
         finally:
             self._token_lora_indices = orig_token_lora
             self._single_lora_mask = orig_mask
+            self._single_lora_mask_bool = orig_mask_bool
             self.indices_len[0] = orig_len
             self._single_lora_all_active_tokens = orig_all_active
+            self.no_lora = orig_no_lora
             self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
-            if orig_is_prefill:
+            if orig_prefill_state is not None:
                 (
                     seq_start,
                     seq_len,
@@ -469,11 +609,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 and len(index_mapping) == token_count
                 and all(lora_id == slot0_id for lora_id in index_mapping)
             )
+            mask_bool = getattr(self, "_single_lora_mask_bool_buf", None)
             if all_slot0:
                 self._single_lora_mask[:token_count].fill_(1)
+                if mask_bool is not None:
+                    mask_bool[:token_count].fill_(True)
+                    self._single_lora_mask_bool = mask_bool
                 self._single_lora_all_active_tokens = token_count
             else:
-                self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
+                active_bool = self._token_lora_indices[:token_count].eq(0).unsqueeze(1)
+                if mask_bool is not None:
+                    mask_bool[:token_count].copy_(active_bool)
+                    self._single_lora_mask_bool = mask_bool
+                self._single_lora_mask[:token_count].copy_(active_bool)
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         # mapping.index_mapping holds request LoRA IDs (0 means base), not resolved slots.
@@ -986,7 +1134,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             x_masked = x
         else:
             assert self._single_lora_mask is not None
-            active_mask = self._single_lora_mask[:num_tokens].bool()
+            mask_bool = getattr(self, "_single_lora_mask_bool", None)
+            active_mask = (
+                mask_bool[:num_tokens]
+                if mask_bool is not None and mask_bool.shape[0] >= num_tokens
+                else self._single_lora_mask[:num_tokens].bool()
+            )
             # Zero inactive rows once before any cross-dtype cast or matmul so
             # overflowing base rows never form inf * 0 = NaN and every downstream
             # slice sees exact zero rows without repeating [M, N] torch.where.
