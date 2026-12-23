@@ -207,12 +207,14 @@ def test_dynamic_int8_lora_rejects_unsupported_modes(comm_type, enable_eplb, mes
 
 
 def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
+    idx_fields = ("split_lora_indices", "permuted_lora_indices", "exchanged_lora_indices")
+    lora_ctx = SimpleNamespace(use_ep=True, **{f: torch.tensor([0]) for f in idx_fields})
     mlp_input = _make_input(
         hidden_states=torch.empty(0, 4, dtype=torch.bfloat16),
         group_list=torch.zeros(2, dtype=torch.int64),
         expanded_row_idx=None,
         topk_ids=None,
-        lora_context=SimpleNamespace(use_ep=True),
+        lora_context=lora_ctx,
     )
     event = object()
     stream = SimpleNamespace(record_event=Mock(return_value=event))
@@ -227,6 +229,7 @@ def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
 
     assert output is mlp_input.hidden_states
     assert output_event is event
+    assert all(not hasattr(lora_ctx, f) for f in idx_fields)
     stream.record_event.assert_called_once_with()
     dynamic_quant.assert_not_called()
 
@@ -411,11 +414,16 @@ def test_w4a8_lora_boundaries_bf16_overflow_situ_and_apply() -> None:
         )
     ]
     qs = [(torch.ones(2, c, dtype=torch.int8), torch.ones(2)) for c in (4, 3)]
+
+    def _checked_act(g, *a, **k):
+        assert g.dtype == torch.bfloat16 and torch.isfinite(g).all()
+        return torch.ones((2, 3), dtype=g.dtype)
+
     with (
         patch(f"{QUANT_MOE}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
         patch.object(DeviceOperator, "npu_dynamic_quant", side_effect=qs) as dq,
         patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", side_effect=bf16_fx, create=True) as gmm,
-        patch(f"{QUANT_MOE}._apply_moe_activation", side_effect=lambda g, *a, **k: torch.ones((2, 3), dtype=g.dtype)),
+        patch(f"{QUANT_MOE}._apply_moe_activation", side_effect=_checked_act),
         patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=(torch.tensor([0, 1]),) * 2),
         patch(f"{QUANT_MOE}.moe_lora_apply_w13", side_effect=lambda _c, gate_up_out, **_: gate_up_out.add_(1.0)),
         patch(f"{QUANT_MOE}.moe_lora_apply_w2", side_effect=lambda _c, down_out, **_: down_out.add_(2.0)),

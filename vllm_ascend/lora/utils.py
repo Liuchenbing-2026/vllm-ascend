@@ -618,13 +618,26 @@ def _guard_upstream_lora_class(cls: object) -> object:
     ):
         return cls
 
-    def can_replace_layer(sub_cls, *args, **kwargs) -> bool:
-        source_layer = kwargs.get("source_layer", args[0] if args else None)
-        lora_config = kwargs.get("lora_config", args[1] if len(args) > 1 else None)
-        if source_layer is not None and _get_unsupported_lora_module_reason(source_layer, lora_config) is not None:
+    def can_replace_layer(
+        sub_cls: type[BaseLinearLayerWithLoRA],
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+        **kwargs,
+    ) -> bool:
+        if _get_unsupported_lora_module_reason(source_layer, lora_config) is not None:
             return False
         parent: Any = super(guarded_cls, sub_cls)  # type: ignore[arg-type]
-        return bool(parent.can_replace_layer(*args, **kwargs))
+        return bool(
+            parent.can_replace_layer(
+                source_layer=source_layer,
+                lora_config=lora_config,
+                packed_modules_list=packed_modules_list,
+                model_config=model_config,
+                **kwargs,
+            )
+        )
 
     guarded_cls = type(
         f"_AscendGuarded{cls.__name__}",

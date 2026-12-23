@@ -202,12 +202,15 @@ def test_moe_lora_allows_round_robin_resolved_to_linear(wrapper_cls) -> None:
 
     moe_config.num_local_experts = expert_map.local_num_experts
     base_layer.expert_placement_strategy = expert_map.placement_strategy
+    base_layer.routed_experts = SimpleNamespace(ascend_expert_map=expert_map.expert_map)
     with (
         set_current_vllm_config(vllm_config),
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+        patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=_make_upstream_lora_context()),
     ):
-        wrapper_cls(base_layer)
+        wrapper = wrapper_cls(base_layer)
+        assert wrapper._build_lora_context().expert_map is expert_map.expert_map
 
 
 def test_moe_lora_apply_uses_adapter_enabled() -> None:
@@ -961,6 +964,24 @@ def test_moe_lora_predicates_eligibility_and_routing() -> None:
     cfg = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16)
     with patch.object(FusedMoEWithLoRA, "can_replace_layer", return_value=True):
         assert not AscendFusedMoEWithLoRA.can_replace_layer(un, cfg, [], None)
+    from vllm.model_executor.custom_op import maybe_get_oot_by_class
+    from vllm.model_executor.layers.fused_moe import MoERunner
+
+    for dp, ok in ((1, True), (2, False)):
+        lyr = object.__new__(maybe_get_oot_by_class(MoERunner))
+        torch.nn.Module.__init__(lyr)
+        lyr.moe_config = SimpleNamespace(dp_size=dp)
+        assert AscendFusedMoEWithLoRA.can_replace_layer(lyr, cfg, ["w1", "w3"], None) is ok
+        assert AscendFusedMoE3DWithLoRA.can_replace_layer(lyr, cfg, ["w13"], None) is ok
+    tp2 = _make_base_layer()
+    tp2.moe_config.moe_parallel_config.tp_size = 2
+    with (
+        patch(f"{_FM}._assert_ascend_moe_lora_supported"),
+        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
+        pytest.raises(NotImplementedError, match="fully-sharded-loras"),
+    ):
+        fs_cfg = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16, fully_sharded_loras=True)
+        AscendFusedMoEWithLoRA(tp2)._verify_lora_config(fs_cfg)
     with pytest.raises(NotImplementedError, match="evenly divisible by ep_size"):
         _assert_ascend_moe_lora_supported(un)
 
@@ -1025,7 +1046,7 @@ def test_ep_slot_sync_worker_lifecycle_rollback_ordering_and_pinning() -> None:
                 for req in (r1, r1_in):
                     plan[layer].add(1)
                     assert all(isinstance(e, RuntimeError) for e in ep.add(wx, req)) and not mx[0]._ep_lora_slots
-                    assert ids(wx) == [[None], [None]]
+                    assert ids(wx) == [[None], [None]] and all((1 in w.list_adapters()) is (req is r1) for w in wx)
                     plan[layer].discard(1)
                     assert ep.add(wx, r1) == [None, None]
                 assert ep.add(wx, r3) == [None, None] and ids(wx) == [[3], [3]]

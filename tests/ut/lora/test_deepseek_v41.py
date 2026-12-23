@@ -25,6 +25,8 @@ def test_deepseek_v41_lora_mapping_and_engram_guard() -> None:
     m = AscendDeepseekV41ForCausalLM.__new__(AscendDeepseekV41ForCausalLM)
     m.language_model = SimpleNamespace(lora_skip_prefixes=["mtp."])
     d41.configure_deepseek_v41_lora_model(m)
+    m2 = d41.build_deepseek_v41_lora_weights_mapper()
+    assert m.hf_to_vllm_mapper.orig_to_new_substr is not m2.orig_to_new_substr
     assert m.lora_skip_prefixes == ["mtp.", "vision.", "aligner."]
     mapper = m.hf_to_vllm_mapper.get_rename_mapper()
     pfx, out = "base_model.model.model.layers", "language_model.model.layers"

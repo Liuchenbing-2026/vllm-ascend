@@ -669,7 +669,38 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
 
 @pytest.mark.parametrize("is_prefill", [False, True])
 def test_cross_dtype_math_and_overwrite_preserves_inactive_and_neighbors(is_prefill: bool) -> None:
-    w, bf, i32 = _make_wrapper(is_prefill=is_prefill), torch.bfloat16, torch.int32
+    bf, f16, f32, i32 = torch.bfloat16, torch.float16, torch.float32, torch.int32
+    for act_dt, w_dt in ((f32, bf), (f16, bf), (bf, f16)):
+        wg, seen = _make_wrapper(is_prefill=is_prefill), list[tuple[torch.dtype, torch.dtype]]()
+
+        def _rec(is_sh: bool, inp, wt, out, _s=seen) -> None:
+            assert (inp.dtype, out.dtype) == ((wt.dtype, f32) if is_sh else (f32, wt.dtype))
+            _s.append((inp.dtype if is_sh else out.dtype, wt.dtype))
+            out.fill_(2.0) if is_sh else out.add_(1.5)
+
+        sh = lambda i, wt, o, *a, _r=_rec, **k: _r(True, i, wt, o)
+        ex = lambda i, wt, o, *a, _r=_rec, **k: _r(False, i, wt, o)
+        ex_s = lambda i, wt, o, *a, _r=_rec, **k: _r(False, i, wt, o[:, a[-3] : a[-3] + a[-2]])
+        for p in ("sgmv", "bgmv"):
+            wg.__dict__.update({f"{p}_shrink": sh, f"{p}_expand": ex, f"{p}_expand_slice": ex_s})
+        b0, x0 = torch.zeros(2, 4), torch.ones(2, 8, dtype=act_dt)
+        wa0, wb0 = torch.ones(2, 4, 8, dtype=w_dt), torch.ones(2, 8, 4, dtype=w_dt)
+        wg._apply_shrink(b0, x0, wa0, 0.5)
+        for add_in in (True, False):
+            ye, ee = torch.full((2, 6), 2.0, dtype=act_dt), torch.full((2, 6), 2.0, dtype=act_dt)
+            wg._apply_expand(ye, b0, torch.ones(2, 4, 4, dtype=w_dt), 1, 4, add_inputs=add_in)
+            ee[:, 1:5] = 3.5 if add_in else 1.5
+            assert ye.dtype == act_dt and torch.allclose(ye, ee)
+        for fn, args in (
+            (wg.add_lora_embedding, (torch.ones(2, 4, dtype=act_dt), wb0)),
+            (wg.add_lora_logits, (x0, wa0, wb0, 0.5)),
+        ):
+            oy = torch.ones(2, 8, dtype=act_dt)
+            fn(oy, *args)
+            torch.testing.assert_close(oy, torch.full((2, 8), 2.5, dtype=act_dt))
+        assert seen == [(w_dt, w_dt)] * 6
+
+    w = _make_wrapper(is_prefill=is_prefill)
     w.batch_size, w.max_length, w.token_nums, w.indices_len = 3, 2, 4, [4, 4, 3, 3]
     w._single_lora_slot, w._single_lora_mask, w._max_num_batched_tokens = False, None, 8
     w._lora_shrink_buffers, w._lora_triton_workspaces = {}, {}

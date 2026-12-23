@@ -796,6 +796,9 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
     def _build_lora_context(self):
         ctx = super()._build_lora_context()
         re_mod = getattr(self.base_layer, "routed_experts", None)
+        expert_map = getattr(re_mod, "ascend_expert_map", None)
+        if expert_map is None:
+            expert_map = getattr(self.base_layer, "expert_map", None)
         ep_cfg = getattr(self.moe_config, "moe_parallel_config", None)
         dp_size = int(getattr(ep_cfg, "dp_size", getattr(self.moe_config, "dp_size", 1)))
         return AscendMoELoRAContext(
@@ -805,7 +808,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
             ep_size=int(getattr(ep_cfg, "ep_size", 1)),
             dp_size=dp_size,
             global_num_experts=int(getattr(self.moe_config, "num_experts", 0)),
-            expert_map=getattr(re_mod, "ascend_expert_map", None) or getattr(self.base_layer, "expert_map", None),
+            expert_map=expert_map,
             layer_lora_slots=self._lora_slots,
             ep_lora_slots=self._ep_lora_slots,
             replicated_batch=dp_size == 1,

@@ -144,6 +144,14 @@ def test_dp_unsupported_filtering_and_gate_fp32_sp_lora(monkeypatch) -> None:
     monkeypatch.setattr("vllm_ascend.lora.fused_moe._get_lora_device", lambda *a, **k: torch.device("cpu"))
     try:
         refresh_all_lora_classes()
+        g_col = next(
+            c for c in lora_utils._all_lora_classes if c.__name__.endswith("GuardedColumnParallelLinearWithLoRA")
+        )
+        c_ok = _lin(lin.ColumnParallelLinear, f"{pfx}.self_attn.wq_a")
+        c_bad = _lin(lin.ColumnParallelLinear, f"{pfx}.self_attn.wo_a", _ascend_dsa_n_local_groups=2)
+        c2 = LoRAConfig(max_loras=2, max_lora_rank=8, lora_dtype=torch.bfloat16)
+        assert g_col.can_replace_layer(c_ok, c2, [], None) and not g_col.can_replace_layer(c_bad, c2, [], None)
+        assert g_col.can_replace_layer(source_layer=c_ok, lora_config=c2, packed_modules_list=[], model_config=None)
         m, exp = _model(dp=2), {f"{pfx}.self_attn.wq_a", f"{pfx}.mlp.shared_experts.down_proj"}
         mgr = _mgr(m, p)
         assert set(mgr.modules) == exp and all(isinstance(mgr.modules[k], AscendReplicatedLinearWithLoRA) for k in exp)
