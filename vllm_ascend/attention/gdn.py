@@ -199,6 +199,44 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
     quant_method.process_weights_after_loading = process_weights_and_pack
 
 
+def _mixed_batch_rows(x: torch.Tensor, dim: int = 0, *, rows: slice | None, index: torch.Tensor) -> torch.Tensor:
+    """Rows of one group of a mixed batch.
+
+    A slice when the group is contiguous, otherwise a gather by token index.
+    """
+    if rows is not None:
+        return x.narrow(dim, rows.start, rows.stop - rows.start)
+    return x.index_select(dim, index)
+
+
+def _merge_mixed_batch_rows(
+    spec: torch.Tensor,
+    non_spec: torch.Tensor,
+    spec_index: torch.Tensor,
+    non_spec_index: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    spec_slice: slice | None = None,
+    non_spec_slice: slice | None = None,
+) -> torch.Tensor:
+    """Merge the speculative and the other outputs of a mixed batch.
+
+    Both inputs are ``[1, num_tokens, ...]``. With contiguous row slices the
+    groups are copied into ``out``, allocated here unless given, and its row
+    view is returned. Otherwise a gathered copy is returned.
+    """
+    if spec_slice is None or non_spec_slice is None:
+        merged = non_spec.new_empty((1, spec.size(1) + non_spec.size(1), *spec.shape[2:]))
+        merged.index_copy_(1, spec_index, spec)
+        merged.index_copy_(1, non_spec_index, non_spec)
+        return merged.squeeze(0)
+    if out is None:
+        out = non_spec.new_empty((max(spec_slice.stop, non_spec_slice.stop), *spec.shape[2:]))
+    out[spec_slice] = spec.squeeze(0)
+    out[non_spec_slice] = non_spec.squeeze(0)
+    return out
+
+
 def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
     """Return the registered, kernel-layout convolution parameter."""
     return _get_base_conv1d(layer).get_parameter(_PACKED_CONV_WEIGHT_NAME)
@@ -797,6 +835,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         has_spec_decode = attn_metadata.num_spec_decodes > 0
         spec_token_indx = attn_metadata.spec_token_indx
         non_spec_token_indx = attn_metadata.non_spec_token_indx
+        spec_token_slice = getattr(attn_metadata, "spec_token_slice", None)
+        non_spec_token_slice = getattr(attn_metadata, "non_spec_token_slice", None)
+        # Model Runner V2 usually places the speculative rows of a mixed batch
+        # at one end. Each layer then slices rows instead of gathering them.
+        contiguous_rows = spec_token_slice is not None and non_spec_token_slice is not None
+        spec_rows = partial(_mixed_batch_rows, rows=spec_token_slice, index=spec_token_indx)
+        non_spec_rows = partial(_mixed_batch_rows, rows=non_spec_token_slice, index=non_spec_token_indx)
+
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = self.kv_cache
@@ -833,8 +879,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
             else:
-                mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
-                mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+                mixed_qkv_spec = spec_rows(mixed_qkv)
+                mixed_qkv_non_spec = non_spec_rows(mixed_qkv)
         else:
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
@@ -1048,8 +1094,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         if has_spec_decode:
             if is_mixed_batch:
-                a_non_spec = a.index_select(0, non_spec_token_indx)
-                b_non_spec = b.index_select(0, non_spec_token_indx)
+                a_non_spec = non_spec_rows(a)
+                b_non_spec = non_spec_rows(b)
             else:
                 a_non_spec = b_non_spec = None
         else:
@@ -1063,12 +1109,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Verify computes its own gates from the raw projections.
             a_spec, b_spec = a, b
             if is_mixed_batch:
-                a_spec = a.index_select(0, spec_token_indx)
-                b_spec = b.index_select(0, spec_token_indx)
+                a_spec = spec_rows(a)
+                b_spec = spec_rows(b)
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
-                    a.index_select(0, non_spec_token_indx),
-                    b.index_select(0, non_spec_token_indx),
+                    a_non_spec,
+                    b_non_spec,
                     self.dt_bias,
                 )
         elif has_spec_decode or attn_metadata.num_decodes > 0:
@@ -1077,10 +1123,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
             if is_mixed_batch:
-                g_spec = g.index_select(1, spec_token_indx)
-                beta_spec = beta.index_select(1, spec_token_indx)
-                g_non_spec = g.index_select(1, non_spec_token_indx)
-                beta_non_spec = beta.index_select(1, non_spec_token_indx)
+                g_spec = spec_rows(g, 1)
+                beta_spec = spec_rows(beta, 1)
+                g_non_spec = non_spec_rows(g, 1)
+                beta_non_spec = non_spec_rows(beta, 1)
             elif has_spec_decode:
                 g_spec, beta_spec = g, beta
             else:
@@ -1097,8 +1143,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 assert b_spec is not None
                 assert value_spec is not None
                 # With gated normalization, the final buffer must not alias its input.
-                if use_tilelang and not is_mixed_batch and z is None:
-                    verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                # Pure speculative rows cover the whole output; a contiguous
+                # mixed batch gives them one slice of it.
+                if use_tilelang and z is None and (not is_mixed_batch or contiguous_rows):
+                    rows = core_attn_out[:num_actual_tokens] if not is_mixed_batch else core_attn_out[spec_token_slice]
+                    verify_out = rows.unsqueeze(0)
                 core_attn_out_spec = gdn_recoverssm_verify(
                     self.A_log,
                     a_spec,
@@ -1386,21 +1435,32 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
+        wrote_output = False
         if has_spec_decode and core_attn_out_non_spec is not None:
-            merged_out = torch.empty(
-                (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
-                dtype=core_attn_out_non_spec.dtype,
-                device=core_attn_out_non_spec.device,
-            )
-            merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
-            merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            recurrent_out = merged_out.squeeze(0)
+            if contiguous_rows and verify_out is not None:
+                # The verify already wrote its rows into the output.
+                core_attn_out[non_spec_token_slice] = core_attn_out_non_spec.squeeze(0)
+                recurrent_out = core_attn_out[:num_actual_tokens]
+                wrote_output = True
+            else:
+                # Without a gated norm, contiguous groups go straight into the output.
+                target = core_attn_out[:num_actual_tokens] if contiguous_rows and z is None else None
+                recurrent_out = _merge_mixed_batch_rows(
+                    core_attn_out_spec,
+                    core_attn_out_non_spec,
+                    spec_token_indx,
+                    non_spec_token_indx,
+                    out=target,
+                    spec_slice=spec_token_slice if contiguous_rows else None,
+                    non_spec_slice=non_spec_token_slice if contiguous_rows else None,
+                )
+                wrote_output = target is not None
         elif has_spec_decode:
             recurrent_out = core_attn_out_spec.squeeze(0)
         else:
             recurrent_out = core_attn_out_non_spec.squeeze(0)
         if z is None:
-            if verify_out is None or core_attn_out_spec is not verify_out:
+            if not wrote_output and (verify_out is None or core_attn_out_spec is not verify_out):
                 core_attn_out[:num_actual_tokens] = recurrent_out
         elif norm_scatter_out is not None:
             if norm_scatter_idx is None or norm_scatter_mask is None:

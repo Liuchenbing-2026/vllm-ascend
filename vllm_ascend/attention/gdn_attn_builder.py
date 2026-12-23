@@ -405,6 +405,38 @@ def _split_gdn_batch(
     return 0, num_prefills, 0, num_prefill_tokens, m.num_actual_tokens - num_prefill_tokens, query
 
 
+def _contiguous_spec_token_slices(
+    m: CommonAttentionMetadata,
+    spec_sequence_masks_cpu: torch.Tensor,
+    num_spec_decodes: int,
+) -> tuple[slice | None, slice | None]:
+    """Token slices of the speculative and the other rows of a mixed batch.
+
+    Model Runner V2 schedules decode requests first, so the speculative
+    requests of a mixed batch normally form a prefix of the batch, and their
+    tokens a prefix of the rows. A GDN layer can then slice rows instead of
+    gathering them by token index. Rows split across context-parallel ranks
+    keep the indexed path.
+    """
+    num_reqs = spec_sequence_masks_cpu.numel()
+    query_start_loc_cpu = m.query_start_loc_cpu
+    if (
+        not 0 < num_spec_decodes < num_reqs
+        or getattr(m, "pcp_context", None) is not None
+        or getattr(m, "dcp_local_seq_lens", None) is not None
+        or int(query_start_loc_cpu[-1]) != m.num_actual_tokens
+    ):
+        return None, None
+    num_spec_tokens = int(query_start_loc_cpu[num_spec_decodes])
+    if bool(spec_sequence_masks_cpu[:num_spec_decodes].all()):
+        return slice(0, num_spec_tokens), slice(num_spec_tokens, m.num_actual_tokens)
+    num_non_spec_reqs = num_reqs - num_spec_decodes
+    num_non_spec_tokens = int(query_start_loc_cpu[num_non_spec_reqs])
+    if bool(spec_sequence_masks_cpu[num_non_spec_reqs:].all()):
+        return slice(num_non_spec_tokens, m.num_actual_tokens), slice(0, num_non_spec_tokens)
+    return None, None
+
+
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
@@ -1095,6 +1127,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_spec_decode_tokens,
             non_spec_query_start_loc_cpu,
         ) = batch
+        spec_token_slice: slice | None = None
+        non_spec_token_slice: slice | None = None
+        if spec_sequence_masks_cpu is not None and num_spec_decodes < m.num_reqs:
+            spec_token_slice, non_spec_token_slice = _contiguous_spec_token_slices(
+                m, spec_sequence_masks_cpu, num_spec_decodes
+            )
         if runtime_batch and num_actual_reqs > 0 and not (self._ascend_gdn_checkpoints and num_prefills):
             fused = self._build_fused_metadata(
                 m, num_accepted_tokens, spec_sequence_masks_cpu, num_spec_decodes, graph_request_count, batch
@@ -1114,6 +1152,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     )
                 fused.spec_sequence_indices = spec_sequence_indices
                 fused.non_spec_sequence_indices = non_spec_sequence_indices
+                fused.spec_token_slice = spec_token_slice
+                fused.non_spec_token_slice = non_spec_token_slice
                 return fused
 
         query_start_loc = m.query_start_loc
@@ -1341,6 +1381,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_accepted_tokens=num_accepted_tokens,
             checkpoint=checkpoint,
         )
+        attn_metadata.spec_token_slice = spec_token_slice
+        attn_metadata.non_spec_token_slice = non_spec_token_slice
         if (
             self.use_full_cuda_graph
             and num_spec_decodes > 0
