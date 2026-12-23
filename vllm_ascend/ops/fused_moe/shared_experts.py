@@ -793,14 +793,16 @@ class AscendSharedExperts:
     def _uses_local_dp_shard(self, mode: SharedExpertParallelMode | None = None) -> bool:
         """Whether SHARED_EXPERT_DATA_PARALLEL_ONLY slices tokens across TP ranks."""
         resolved = self.parallel_mode() if mode is None else mode
-        return (
-            resolved is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY and not self._force_lora_linear_path
+        return resolved is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY and not getattr(
+            self, "_force_lora_linear_path", False
         )
 
     def _needs_sp_sedp_lora_gather(self, mode: SharedExpertParallelMode | None = None) -> bool:
         """Whether SEQUENCE_PARALLEL_SEDP must gather tokens for LoRA alignment."""
         resolved = self.parallel_mode() if mode is None else mode
-        return resolved is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP and self._force_lora_linear_path
+        return resolved is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP and bool(
+            getattr(self, "_force_lora_linear_path", False)
+        )
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
@@ -1171,7 +1173,11 @@ class AscendSharedExperts:
         hidden_states: LinearInput,
     ) -> LinearInput:
         """Run scheme-owned Vector/AIV preparation before a stage barrier."""
-        if not self.multistream_overlap or has_lora(self.lora_context) or self._force_lora_linear_path:
+        if (
+            not self.multistream_overlap
+            or has_lora(self.lora_context)
+            or getattr(self, "_force_lora_linear_path", False)
+        ):
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
             # Activation may have already quantized the Down input and scale.
@@ -1522,7 +1528,7 @@ class AscendSharedExperts:
         the generic wrapper path. Active LoRA uses the wrapper path to
         preserve its adapters.
         """
-        uses_lora_linear = has_lora(self.lora_context) or self._force_lora_linear_path
+        uses_lora_linear = has_lora(self.lora_context) or getattr(self, "_force_lora_linear_path", False)
         has_quantized_shared_without_lora = (
             not uses_lora_linear
             and hasattr(self.layer.gate_up_proj, "weight_scale")
