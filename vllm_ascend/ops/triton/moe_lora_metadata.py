@@ -15,8 +15,9 @@ try:
 except ImportError:
     HAS_TRITON = False
 
-# 256 int64 elements = 2 KiB per vector; total UB usage stays ~16 KiB (<< 192 KiB).
-MOE_LORA_META_BLOCK_SIZE = 256
+# 64 int64 elements = 512 B per vector; smaller tiles spread latency-bound
+# decode metadata work across more AI Vector cores while keeping UB usage tiny.
+MOE_LORA_META_BLOCK_SIZE = 64
 _VALID_INT_INDEX_DTYPES = (torch.int32, torch.int64)
 
 
@@ -27,16 +28,7 @@ def _check_int_index_tensor(tensor: torch.Tensor, name: str) -> None:
 
 if HAS_TRITON:
 
-    @triton.jit(
-        do_not_specialize=[
-            "num_rows",
-            "top_k",
-            "num_token_lora",
-            "ep_offset",
-            "num_experts",
-            "num_slots",
-        ]
-    )
+    @triton.jit(do_not_specialize=["num_rows", "num_token_lora", "ep_offset"])
     def _build_allgather_moe_lora_indices_kernel(
         expanded_row_idx_ptr,
         topk_ids_ptr,
@@ -48,11 +40,11 @@ if HAS_TRITON:
         shared_out_ptr,
         expand_2x_out_ptr,
         num_rows,
-        top_k,
         num_token_lora,
         ep_offset,
-        num_experts,
-        num_slots,
+        TOP_K: tl.constexpr,
+        NUM_EXPERTS: tl.constexpr,
+        NUM_SLOTS: tl.constexpr,
         WRITE_SHARED: tl.constexpr,
         WRITE_EXPAND_2X: tl.constexpr,
         EXPAND_2X_SHARED: tl.constexpr,
@@ -63,26 +55,30 @@ if HAS_TRITON:
         flat_idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = flat_idx < num_rows
 
-        dst = tl.load(expanded_row_idx_ptr + flat_idx, mask=mask, other=-1).to(tl.int64)
+        dst = tl.load(expanded_row_idx_ptr + flat_idx, mask=mask, other=-1).to(tl.int32)
         valid_dst = mask & (dst >= 0) & (dst < num_rows)
 
-        expert_id = tl.load(topk_ids_ptr + flat_idx, mask=valid_dst, other=-1).to(tl.int64) - ep_offset
-        orig_tok = flat_idx // top_k
+        expert_id = tl.load(topk_ids_ptr + flat_idx, mask=valid_dst, other=-1).to(tl.int32) - ep_offset
+        orig_tok = flat_idx // TOP_K
         has_lora_table = num_token_lora > 0
         safe_tok = tl.minimum(orig_tok, tl.maximum(num_token_lora - 1, 0))
-        lora_id = tl.load(token_lora_ptr + safe_tok, mask=valid_dst & has_lora_table, other=-1).to(tl.int64)
+        lora_id = tl.load(token_lora_ptr + safe_tok, mask=valid_dst & has_lora_table, other=-1).to(tl.int32)
         lora_id = tl.where(has_lora_table, lora_id, -1)
 
         tl.store(expert_out_ptr + dst, expert_id.to(expert_out_ptr.dtype.element_ty), mask=valid_dst)
         tl.store(lora_out_ptr + dst, lora_id.to(lora_out_ptr.dtype.element_ty), mask=valid_dst)
 
-        valid_slot = (lora_id >= 0) & (lora_id < num_slots)
-        valid_expert = (expert_id >= 0) & (expert_id < num_experts)
-        safe_slot = tl.where(valid_slot, lora_id, 0)
-        enabled = tl.load(adapter_enabled_ptr + safe_slot, mask=valid_dst & valid_slot, other=0) != 0
-        active = valid_slot & valid_expert & enabled
-
-        combined = tl.where(active, lora_id * num_experts + expert_id, -1)
+        valid_expert = (expert_id >= 0) & (expert_id < NUM_EXPERTS)
+        if NUM_SLOTS == 1:
+            enabled = tl.load(adapter_enabled_ptr) != 0
+            active = (lora_id == 0) & valid_expert & enabled
+            combined = tl.where(active, expert_id, -1)
+        else:
+            valid_slot = (lora_id >= 0) & (lora_id < NUM_SLOTS)
+            safe_slot = tl.where(valid_slot, lora_id, 0)
+            enabled = tl.load(adapter_enabled_ptr + safe_slot, mask=valid_dst & valid_slot, other=0) != 0
+            active = valid_slot & valid_expert & enabled
+            combined = tl.where(active, lora_id * NUM_EXPERTS + expert_id, -1)
         tl.store(per_expert_out_ptr + dst, combined.to(per_expert_out_ptr.dtype.element_ty), mask=valid_dst)
 
         if WRITE_SHARED:
@@ -100,7 +96,7 @@ if HAS_TRITON:
                 mask=valid_dst,
             )
 
-    @triton.jit(do_not_specialize=["num_rows", "num_experts", "num_slots"])
+    @triton.jit(do_not_specialize=["num_rows"])
     def _build_moe_lora_indices_inplace_kernel(
         token_lora_ptr,
         expert_ids_ptr,
@@ -109,8 +105,8 @@ if HAS_TRITON:
         shared_out_ptr,
         expand_2x_out_ptr,
         num_rows,
-        num_experts,
-        num_slots,
+        NUM_EXPERTS: tl.constexpr,
+        NUM_SLOTS: tl.constexpr,
         WRITE_SHARED: tl.constexpr,
         WRITE_EXPAND_2X: tl.constexpr,
         EXPAND_2X_SHARED: tl.constexpr,
@@ -121,16 +117,20 @@ if HAS_TRITON:
         offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < num_rows
 
-        lora_id = tl.load(token_lora_ptr + offsets, mask=mask, other=-1).to(tl.int64)
-        expert_id = tl.load(expert_ids_ptr + offsets, mask=mask, other=-1).to(tl.int64)
+        lora_id = tl.load(token_lora_ptr + offsets, mask=mask, other=-1).to(tl.int32)
+        expert_id = tl.load(expert_ids_ptr + offsets, mask=mask, other=-1).to(tl.int32)
 
-        valid_slot = (lora_id >= 0) & (lora_id < num_slots)
-        valid_expert = (expert_id >= 0) & (expert_id < num_experts)
-        safe_slot = tl.where(valid_slot, lora_id, 0)
-        enabled = tl.load(adapter_enabled_ptr + safe_slot, mask=mask & valid_slot, other=0) != 0
-        active = valid_slot & valid_expert & enabled
-
-        combined = tl.where(active, lora_id * num_experts + expert_id, -1)
+        valid_expert = (expert_id >= 0) & (expert_id < NUM_EXPERTS)
+        if NUM_SLOTS == 1:
+            enabled = tl.load(adapter_enabled_ptr) != 0
+            active = (lora_id == 0) & valid_expert & enabled
+            combined = tl.where(active, expert_id, -1)
+        else:
+            valid_slot = (lora_id >= 0) & (lora_id < NUM_SLOTS)
+            safe_slot = tl.where(valid_slot, lora_id, 0)
+            enabled = tl.load(adapter_enabled_ptr + safe_slot, mask=mask & valid_slot, other=0) != 0
+            active = valid_slot & valid_expert & enabled
+            combined = tl.where(active, lora_id * NUM_EXPERTS + expert_id, -1)
         tl.store(per_expert_out_ptr + offsets, combined.to(per_expert_out_ptr.dtype.element_ty), mask=mask)
 
         if WRITE_SHARED:
@@ -148,23 +148,23 @@ if HAS_TRITON:
                 mask=mask,
             )
 
-    @triton.jit(do_not_specialize=["num_rows", "top_k", "num_src"])
+    @triton.jit(do_not_specialize=["num_rows", "num_src"])
     def _scatter_permute_lora_indices_kernel(
         src_ptr,
         rev_perm_ptr,
         out_ptr,
         num_rows,
-        top_k,
         num_src,
+        TOP_K: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         pid = tl.program_id(0)
         flat_idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = flat_idx < num_rows
 
-        dst = tl.load(rev_perm_ptr + flat_idx, mask=mask, other=-1).to(tl.int64)
+        dst = tl.load(rev_perm_ptr + flat_idx, mask=mask, other=-1).to(tl.int32)
         valid = mask & (dst >= 0) & (dst < num_rows)
-        src_idx = flat_idx // top_k
+        src_idx = flat_idx // TOP_K
         has_src = num_src > 0
         safe_src = tl.minimum(src_idx, tl.maximum(num_src - 1, 0))
         val = tl.load(src_ptr + safe_src, mask=valid & has_src, other=-1)
@@ -219,11 +219,11 @@ def build_allgather_moe_lora_indices(
         shared_out,
         expand_2x_out,
         num_rows,
-        top_k,
         token_lora.numel(),
         ep_offset,
-        num_experts,
-        enabled_flat.numel(),
+        TOP_K=top_k,
+        NUM_EXPERTS=num_experts,
+        NUM_SLOTS=enabled_flat.numel(),
         WRITE_SHARED=write_shared,
         WRITE_EXPAND_2X=write_expand_2x,
         EXPAND_2X_SHARED=expand_2x_shared,
@@ -287,8 +287,8 @@ def build_moe_lora_indices_inplace(
         shared_out,
         expand_2x_out,
         num_rows,
-        num_experts,
-        enabled_flat.numel(),
+        NUM_EXPERTS=num_experts,
+        NUM_SLOTS=enabled_flat.numel(),
         WRITE_SHARED=write_shared,
         WRITE_EXPAND_2X=write_expand_2x,
         EXPAND_2X_SHARED=expand_2x_shared,
@@ -335,8 +335,8 @@ def scatter_permute_lora_indices(
         rev_perm,
         out,
         num_rows,
-        top_k,
         src.numel(),
+        TOP_K=top_k,
         BLOCK_SIZE=MOE_LORA_META_BLOCK_SIZE,
     )
     return out
