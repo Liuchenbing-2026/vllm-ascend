@@ -48,7 +48,11 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-from vllm_ascend.lora.lora_ops import compute_moe_lora_workspace_rows, estimate_moe_lora_workspace_bytes
+from vllm_ascend.lora.lora_ops import (
+    _BGMV_FUSED_SUPPORTED_RANKS,
+    compute_moe_lora_workspace_rows,
+    estimate_moe_lora_workspace_bytes,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -507,7 +511,15 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
-def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
+def _recover_ep_allgather_rows(
+    lora_context,
+    expanded_row_idx,
+    topk_ids,
+    *,
+    need_raw_routing: bool = False,
+    group_list: torch.Tensor | None = None,
+    group_list_type: int = 1,
+):
     """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
     num_tokens = topk_ids.shape[0]
     slots = getattr(lora_context, "gathered_lora_indices", None)
@@ -523,10 +535,12 @@ def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
 
     # A shorter replay only overwrites the live prefix of the captured slot
     # buffer. The runner's mask is local; cross-DP slots are padded before gather.
+    has_padding_mask = False
     if dp_size == 1 and is_forward_context_available():
         padding = get_forward_context().is_padding
         if padding is not None and padding.shape == slots.shape:
             slots = slots.masked_fill(padding, -1)
+            has_padding_mask = True
 
     # Match the contiguous active_expert_range used by AllGather dispatch.
     count = lora_context.local_num_experts
@@ -553,18 +567,30 @@ def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
                 flat_topk,
                 slots.reshape(-1).to(torch.long),
                 ep_offset,
+                need_raw_routing=need_raw_routing,
+                group_list=group_list,
+                group_list_type=group_list_type,
+                allow_all_slot0_active=not has_padding_mask,
             )
             if fused is not None:
                 return fused
         experts = flat_topk.to(torch.long) - ep_offset
-    # Sort remote and dropped routes last without changing the graph shape.
-    local = (expanded >= 0) & (experts >= 0) & (experts < count)
-    order = torch.where(local, expanded, expanded.numel())
-    perm = torch.argsort(order.to(torch.float32))
-    active = local[perm]
-    expert_ids = torch.where(active, experts[perm].long(), 0)
-    adapter_slots = torch.where(active, slots[perm // lora_context.top_k], -1)
-    return expert_ids, adapter_slots
+    # Scatter active local routes into their dense destination rows without argsort.
+    num_rows = expanded.numel()
+    if num_rows == 0:
+        empty = expanded.new_empty((0,), dtype=torch.long)
+        return empty, empty.clone()
+    dst = expanded.to(torch.long)
+    local = (dst >= 0) & (dst < num_rows) & (experts >= 0) & (experts < count)
+    safe_dst = torch.where(local, dst, num_rows)
+    expert_buf = torch.zeros((num_rows + 1,), dtype=torch.long, device=expanded.device)
+    expert_buf.scatter_(0, safe_dst, experts.to(torch.long))
+    lora_buf = torch.full((num_rows + 1,), -1, dtype=torch.long, device=expanded.device)
+    if slots.numel() > 0:
+        orig_tok = torch.arange(num_rows, dtype=torch.long, device=expanded.device) // int(lora_context.top_k)
+        lora_src = slots.reshape(-1).to(torch.long)[orig_tok.clamp(max=slots.numel() - 1)]
+        lora_buf.scatter_(0, safe_dst, lora_src)
+    return expert_buf[:num_rows], lora_buf[:num_rows]
 
 
 def _try_fused_allgather_moe_lora_indices(
@@ -575,6 +601,9 @@ def _try_fused_allgather_moe_lora_indices(
     ep_offset: int,
     *,
     need_raw_routing: bool = False,
+    group_list: torch.Tensor | None = None,
+    group_list_type: int = 1,
+    allow_all_slot0_active: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fuse AllGather scatter + MoE combined/shared/2x-expand indices into 1 Triton launch on NPU."""
     if not (HAS_TRITON and flat_expanded.device.type == "npu"):
@@ -594,7 +623,8 @@ def _try_fused_allgather_moe_lora_indices(
     ):
         return None
 
-    import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
+    if not hasattr(torch.ops.vllm, "build_allgather_moe_lora_indices"):
+        import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
 
     num_rows = flat_expanded.numel()
     w2_a = getattr(lora_context, "w2_lora_a_stacked", ()) or ()
@@ -609,16 +639,36 @@ def _try_fused_allgather_moe_lora_indices(
     # directly and never read raw expert_out/lora_out, saving 2xN fill+scatter GM traffic.
     write_expert_lora = need_raw_routing or w13_experts != num_experts or w2_experts != num_experts
     write_shared = num_experts > 1 and any(w.shape[1] == 1 for w in all_weights)
-    write_expand_2x = (
+    has_w13_packed = (
         len(w13_a) == 2
         and getattr(lora_context, "w13_lora_a_packed", None) is not None
         and getattr(lora_context, "w13_lora_b_packed", None) is not None
     )
+    # Single-launch 2-slice fused BGMV consumes per_expert_out directly without 2x interleaved indices.
+    w13_uses_fused_2slice = (
+        has_w13_packed
+        and hasattr(punica_wrapper, "_fused_bgmv_2slice_enabled")
+        and punica_wrapper._fused_bgmv_2slice_enabled(w13_b[0].dtype)
+        and w13_a[0].shape[-2] in _BGMV_FUSED_SUPPORTED_RANKS
+        and (w13_a[0].shape[-1] & 15) == 0
+        and (w13_b[0].shape[-2] & 15) == 0
+        and w13_b[0].dtype in (torch.bfloat16, torch.float16)
+    )
+    write_expand_2x = has_w13_packed and not w13_uses_fused_2slice
     expand_2x_shared = write_expand_2x and w13_b[0].shape[1] == 1
 
     slots_needed = (2 if write_expert_lora else 0) + 1 + int(write_shared) + (2 if write_expand_2x else 0)
     meta_buf = punica_wrapper._get_moe_lora_meta_buffer(num_rows * slots_needed, flat_expanded.device)
-    meta_buf.fill_(-1)
+    can_tail_clear = (
+        isinstance(group_list, torch.Tensor)
+        and group_list.ndim == 1
+        and group_list.device == flat_expanded.device
+        and group_list.dtype in (torch.int32, torch.int64)
+        and group_list_type in (0, 1)
+        and 0 < group_list.numel() == num_experts <= 512
+    )
+    if not can_tail_clear:
+        meta_buf.fill_(-1)
     cursor = 0
     if write_expert_lora:
         expert_out = meta_buf[cursor : cursor + num_rows]
@@ -648,7 +698,8 @@ def _try_fused_allgather_moe_lora_indices(
     num_tokens = (num_rows + top_k - 1) // top_k
     is_capturing = punica_wrapper._is_capturing() if hasattr(punica_wrapper, "_is_capturing") else False
     all_slot0_active = (
-        not is_capturing
+        allow_all_slot0_active
+        and not is_capturing
         and not getattr(punica_wrapper, "no_lora", False)
         and getattr(lora_context, "replicated_batch", True)
         and adapter_enabled.numel() == 1
@@ -674,6 +725,8 @@ def _try_fused_allgather_moe_lora_indices(
         expand_2x_shared,
         write_expert_lora,
         all_slot0_active,
+        group_list if can_tail_clear else None,
+        group_list_type,
     )
     lora_context.precomputed_moe_lora_indices = (per_expert_out, shared_out, expand_2x_out, num_experts)
     return expert_out, lora_out
@@ -685,6 +738,8 @@ def _recover_moe_lora_routing_allgather(
     topk_ids,
     *,
     need_raw_routing: bool = False,
+    group_list: torch.Tensor | None = None,
+    group_list_type: int = 1,
 ):
     """Recover per-permuted-row (expert_id, lora_slot) for AllGather dispatched rows.
 
@@ -694,7 +749,14 @@ def _recover_moe_lora_routing_allgather(
     off-rank tail rows are uniformly ``(-1, -1)``.
     """
     if getattr(lora_context, "use_ep", False):
-        return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
+        return _recover_ep_allgather_rows(
+            lora_context,
+            expanded_row_idx,
+            topk_ids,
+            need_raw_routing=need_raw_routing,
+            group_list=group_list,
+            group_list_type=group_list_type,
+        )
 
     _assert_replicated_moe_lora_batch(lora_context)
     flat_expanded = expanded_row_idx.reshape(-1)
@@ -723,6 +785,8 @@ def _recover_moe_lora_routing_allgather(
         token_lora_indices,
         ep_offset,
         need_raw_routing=need_raw_routing,
+        group_list=group_list,
+        group_list_type=group_list_type,
     )
     if fused is not None:
         return fused

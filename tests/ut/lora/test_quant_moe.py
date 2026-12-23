@@ -120,6 +120,8 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input) -> 
             mlp_input.lora_context,
             mlp_input.expanded_row_idx,
             mlp_input.topk_ids,
+            group_list=mlp_input.group_list,
+            group_list_type=mlp_input.group_list_type,
         )
         recover_all2all.assert_not_called()
     else:

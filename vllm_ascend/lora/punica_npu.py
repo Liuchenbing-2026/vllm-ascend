@@ -640,9 +640,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                     self.no_lora,
                 ) = orig_prefill_state
 
-            if self._use_triton_lora:
-                self._single_lora_mask.zero_()
-
     def update_metadata(
         self,
         mapping,
@@ -1388,11 +1385,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         b_p = lora_b_packed.view(-1, 2, out_size, lora_b_packed.shape[-1])
         a0, a1 = a_p[:, 0], a_p[:, 1]
         b0, b1 = b_p[:, 0], b_p[:, 1]
-        x_in = (
-            x2d
-            if not lora_a_packed.is_floating_point() or x2d.dtype == lora_a_packed.dtype
-            else x2d.to(lora_a_packed.dtype)
-        )
+        x_in = self._cast_for_shrink(x2d, lora_a_packed)
         if not _ascend_lora_ops.can_use_bgmv_fused_shrink_expand_2slice(
             x_in, a0, a1, b0, b1, shrink_idx, expand_idx, y2d, routed_w, 0, out_size, out_size, add_inputs=True
         ):
@@ -1421,7 +1414,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         b_flat = lora_b_packed.view(-1, out_size, lora_b_packed.shape[-1])
 
         shrink_packed = self._get_moe_lora_shrink_buffer(num_rows, 2 * rank, x2d.device)
-        x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
+        x_in = self._cast_for_shrink(x2d, a_flat)
         self.bgmv_shrink(x_in, a_flat, shrink_packed, shrink_idx, 1.0)
 
         if mul_routed_weight and topk_weights is not None:
@@ -1530,7 +1523,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             shrink_idx = shared_idx if a.shape[1] == 1 else per_expert_idx
             expand_idx = shared_idx if b.shape[1] == 1 else per_expert_idx
 
-            x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
+            x_in = self._cast_for_shrink(x2d, a_flat)
             if (
                 fused_enabled
                 and routed_w_ready
@@ -1560,7 +1553,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 shrink_out.mul_(topk_weights.view(-1, 1))
             delta = shrink_out
 
-            if y2d.dtype == b_flat.dtype and delta.dtype == torch.float32:
+            if (self._use_triton_lora or y2d.dtype == b_flat.dtype) and delta.dtype == torch.float32:
                 self.bgmv_expand_slice(delta, b_flat, y2d, expand_idx, cur_offset, out_size, add_inputs=True)
             else:
 

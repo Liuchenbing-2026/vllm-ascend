@@ -321,6 +321,8 @@ def _apply_dynamic_int8_moe_lora(
             lora_context,
             mlp_compute_input.expanded_row_idx,
             mlp_compute_input.topk_ids,
+            group_list=group_list,
+            group_list_type=group_list_type,
         )
     else:
         lora_routing = _recover_moe_lora_routing_all2all(
