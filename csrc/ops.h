@@ -54,6 +54,30 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void bgmv_fused_shrink_expand_impl(
+        AscendType type,
+        void *stream,
+        void *x,
+        void *weight_a,
+        void *weight_b,
+        void *indices_a,
+        void *indices_b,
+        uint32_t indices_size,
+        void *y_in,
+        void *y_out,
+        void *routed_weights,
+        uint32_t batch_size,
+        uint32_t aiv_num,
+        uint32_t input_hidden_dim,
+        uint32_t lora_rank,
+        uint32_t output_hidden_dim,
+        uint32_t weight_b_stride_rows,
+        uint32_t slice_offset,
+        uint32_t output_full_dim,
+        float scale,
+        bool add_inputs,
+        bool has_routed_weights);
+
     extern void sgmv_shrink_impl(
         AscendType type,
         void *stream,

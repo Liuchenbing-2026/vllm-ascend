@@ -33,6 +33,109 @@ except ImportError:
     _HAS_TRITON = False
 
 
+_BGMV_FUSED_SUPPORTED_RANKS = (8, 16, 32, 64)
+_BGMV_FUSED_DENSE_MAX_TOKENS = 48
+
+
+def has_bgmv_fused_shrink_expand() -> bool:
+    """Return whether the compiled _C_ascend extension exposes bgmv_fused_shrink_expand."""
+    c_ascend = getattr(torch.ops, "_C_ascend", None)
+    return c_ascend is not None and hasattr(c_ascend, "bgmv_fused_shrink_expand")
+
+
+def can_use_bgmv_fused_shrink_expand(
+    inputs: torch.Tensor,
+    lora_a_weights: torch.Tensor,
+    lora_b_weights: torch.Tensor,
+    indices_a: torch.Tensor,
+    indices_b: torch.Tensor,
+    output_tensor: torch.Tensor,
+    routed_weights: torch.Tensor | None,
+    slice_offset: int,
+    slice_size: int,
+    add_inputs: bool = True,
+) -> bool:
+    """Validate hardware alignment, dtype, and rank invariants for bgmv_fused_shrink_expand."""
+    if not add_inputs:
+        return False
+    if inputs.dim() != 2 or output_tensor.dim() != 2:
+        return False
+    if lora_a_weights.dim() not in (3, 4) or lora_b_weights.dim() not in (3, 4):
+        return False
+    if indices_a.dim() != 1 or indices_b.dim() != 1:
+        return False
+    dtype = inputs.dtype
+    if dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if lora_a_weights.dtype != dtype or lora_b_weights.dtype != dtype or output_tensor.dtype != dtype:
+        return False
+    if indices_a.dtype != torch.long or indices_b.dtype != torch.long:
+        return False
+    if not (
+        inputs.is_contiguous()
+        and lora_a_weights.is_contiguous()
+        and lora_b_weights.is_contiguous()
+        and indices_a.is_contiguous()
+        and indices_b.is_contiguous()
+        and output_tensor.is_contiguous()
+    ):
+        return False
+    batch_size = inputs.size(0)
+    if batch_size == 0:
+        return False
+    if output_tensor.size(0) != batch_size or indices_a.size(0) != batch_size or indices_b.size(0) != batch_size:
+        return False
+    hidden_in = inputs.size(1)
+    rank = lora_a_weights.size(-2)
+    output_full_dim = output_tensor.size(1)
+    if rank not in _BGMV_FUSED_SUPPORTED_RANKS:
+        return False
+    if lora_a_weights.size(-1) != hidden_in or lora_b_weights.size(-1) != rank:
+        return False
+    if hidden_in <= rank or slice_offset < 0 or slice_size < rank or (slice_offset + slice_size) > output_full_dim:
+        return False
+    if lora_b_weights.size(-2) < slice_size:
+        return False
+    if (hidden_in & 15) != 0 or (slice_size & 15) != 0 or (slice_offset & 15) != 0 or (output_full_dim & 15) != 0:
+        return False
+    return routed_weights is None or (
+        routed_weights.dim() == 1
+        and routed_weights.size(0) == batch_size
+        and routed_weights.dtype == torch.float32
+        and routed_weights.is_contiguous()
+    )
+
+
+def bgmv_fused_shrink_expand(
+    inputs: torch.Tensor,
+    lora_a_weights: torch.Tensor,
+    lora_b_weights: torch.Tensor,
+    indices_a: torch.Tensor,
+    indices_b: torch.Tensor,
+    output_tensor: torch.Tensor,
+    routed_weights: torch.Tensor | None = None,
+    scaling: float = 1.0,
+    slice_offset: int = 0,
+    slice_size: int | None = None,
+    add_inputs: bool = True,
+) -> torch.Tensor:
+    actual_slice_size = output_tensor.size(1) if slice_size is None else slice_size
+    torch.ops._C_ascend.bgmv_fused_shrink_expand(
+        inputs,
+        lora_a_weights,
+        lora_b_weights,
+        indices_a,
+        indices_b,
+        output_tensor,
+        routed_weights,
+        scaling,
+        slice_offset,
+        actual_slice_size,
+        add_inputs,
+    )
+    return output_tensor
+
+
 def bgmv_shrink(
     inputs: torch.Tensor,
     lora_a_weights: torch.Tensor,
@@ -623,6 +726,27 @@ def _lora_linear_impl(
             packed_lora_a,
             packed_lora_b,
             add_inputs,
+        ):
+            return
+        if (
+            wrapper._single_lora_slot
+            and add_inputs
+            and len(lora_a_stacked) == 1
+            and x.device.type == "npu"
+            and y.device.type == "npu"
+            and x.ndim >= 2
+            and y.ndim >= 2
+            and x.view(-1, x.shape[-1]).size(0) <= _BGMV_FUSED_DENSE_MAX_TOKENS
+            and hasattr(wrapper, "_try_lora_linear_fused_bgmv")
+            and wrapper._try_lora_linear_fused_bgmv(
+                y,
+                x,
+                lora_a_stacked,
+                lora_b_stacked,
+                scale,
+                output_slices,
+                add_inputs=add_inputs,
+            )
         ):
             return
         wrapper._lora_linear_matmul(

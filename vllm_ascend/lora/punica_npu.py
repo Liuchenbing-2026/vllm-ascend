@@ -118,6 +118,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
             ops = lora_ops
 
+        self.bgmv_fused_shrink_expand: Callable[..., torch.Tensor] | None = None
+        if not self._use_torch_ops and get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS):
+            from vllm_ascend.lora.lora_ops import bgmv_fused_shrink_expand
+
+            self.bgmv_fused_shrink_expand = bgmv_fused_shrink_expand
+
         self.bgmv_expand = ops.bgmv_expand
         self.bgmv_expand_slice = ops.bgmv_expand_slice
         self.bgmv_shrink = ops.bgmv_shrink
@@ -132,6 +138,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # The existing single-slot packed optimization is separate from
         # the general BGMV / SGMV backend.
         self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
+        self._fused_bgmv_bf16_supported = ascend_device_type != AscendDeviceType._310P
         self._single_lora_mask = None
         self.active_lora_slots: set[int] | None = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
@@ -816,6 +823,57 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             kwargs.get("add_inputs", True),
         )
 
+    def _fused_bgmv_enabled(self, dtype: torch.dtype | None = None) -> bool:
+        """Return whether the 1-launch fused AscendC BGMV kernel is bound and eligible."""
+        if getattr(self, "_use_torch_ops", False):
+            return False
+        if dtype == torch.bfloat16 and not getattr(self, "_fused_bgmv_bf16_supported", True):
+            return False
+        fused_fn = getattr(self, "bgmv_fused_shrink_expand", None)
+        if fused_fn is None:
+            return False
+        if fused_fn is _ascend_lora_ops.bgmv_fused_shrink_expand:
+            return (
+                self.bgmv_shrink is _ascend_lora_ops.bgmv_shrink
+                and self.bgmv_expand_slice is _ascend_lora_ops.bgmv_expand_slice
+                and _ascend_lora_ops.has_bgmv_fused_shrink_expand()
+            )
+        return True
+
+    def _try_lora_linear_fused_bgmv(
+        self,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        lora_a_stacked: tuple[torch.Tensor, ...] | list[torch.Tensor],
+        lora_b_stacked: tuple[torch.Tensor, ...] | list[torch.Tensor],
+        scale: float,
+        output_slices: tuple[int, ...] | list[int],
+        *,
+        add_inputs: bool = True,
+    ) -> bool:
+        """Apply dense decode/small-M LoRA slices via 1-launch UB-resident fused BGMV."""
+        if not add_inputs or not self._fused_bgmv_enabled(x.dtype):
+            return False
+        x2d = x.view(-1, x.shape[-1])
+        y2d = y.view(-1, y.shape[-1])
+        if x2d.size(0) == 0:
+            return True
+        indices = self._get_token_lora_indices(x2d)
+        cur_offset = 0
+        for a, b, out_size in zip(lora_a_stacked, lora_b_stacked, output_slices, strict=True):
+            if not _ascend_lora_ops.can_use_bgmv_fused_shrink_expand(
+                x2d, a, b, indices, indices, y2d, None, cur_offset, out_size, add_inputs=True
+            ):
+                return False
+            cur_offset += out_size
+        fused_fn = self.bgmv_fused_shrink_expand
+        assert fused_fn is not None
+        cur_offset = 0
+        for a, b, out_size in zip(lora_a_stacked, lora_b_stacked, output_slices, strict=True):
+            fused_fn(x2d, a, b, indices, indices, y2d, None, scale, cur_offset, out_size, True)
+            cur_offset += out_size
+        return True
+
     def _lora_linear_kernel(
         self,
         y: torch.Tensor,
@@ -826,6 +884,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         output_slices: tuple[int, ...] | list[int],
         add_inputs: bool = True,
     ) -> None:
+        if not self.is_prefill and self._try_lora_linear_fused_bgmv(
+            y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, add_inputs=True
+        ):
+            return
         lora_a = tuple(lora_a_stacked)
         lora_b = tuple(lora_b_stacked)
         slices = tuple(output_slices)
@@ -1129,7 +1191,16 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         lora_b_flat: tuple[torch.Tensor, ...] | None = None,
     ) -> None:
         rank = lora_a_stacked[0].shape[-2]
-        shrink_out = self._get_moe_lora_shrink_buffer(x2d.shape[0], rank, x2d.device)
+        shrink_out: torch.Tensor | None = None
+        fused_enabled = self._fused_bgmv_enabled(y2d.dtype)
+        routed_w: torch.Tensor | None = None
+        routed_w_ready = True
+        if mul_routed_weight and topk_weights is not None:
+            rw = topk_weights.reshape(-1)
+            if rw.dtype == torch.float32 and rw.is_contiguous():
+                routed_w = rw
+            else:
+                routed_w_ready = False
         cur_offset = offset
         for slice_idx, (a, b) in enumerate(zip(lora_a_stacked, lora_b_stacked, strict=True)):
             out_size = b.shape[-2]
@@ -1149,6 +1220,30 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             expand_idx = shared_idx if b.shape[1] == 1 else per_expert_idx
 
             x_in = x2d if not a_flat.is_floating_point() or x2d.dtype == a_flat.dtype else x2d.to(a_flat.dtype)
+            if (
+                fused_enabled
+                and routed_w_ready
+                and _ascend_lora_ops.can_use_bgmv_fused_shrink_expand(
+                    x_in,
+                    a_flat,
+                    b_flat,
+                    shrink_idx,
+                    expand_idx,
+                    y2d,
+                    routed_w,
+                    cur_offset,
+                    out_size,
+                    add_inputs=True,
+                )
+            ):
+                fused_fn = self.bgmv_fused_shrink_expand
+                assert fused_fn is not None
+                fused_fn(x_in, a_flat, b_flat, shrink_idx, expand_idx, y2d, routed_w, 1.0, cur_offset, out_size, True)
+                cur_offset += out_size
+                continue
+
+            if shrink_out is None:
+                shrink_out = self._get_moe_lora_shrink_buffer(x2d.shape[0], rank, x2d.device)
             self.bgmv_shrink(x_in, a_flat, shrink_out, shrink_idx, 1.0)
             if mul_routed_weight and topk_weights is not None:
                 shrink_out.mul_(topk_weights.view(-1, 1))
