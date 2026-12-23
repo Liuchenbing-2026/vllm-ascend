@@ -36,7 +36,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.lora.fused_moe import (
     all2all_lora_indices,
-    has_lora,  # noqa: F401
     postprocess_lora_indices,
     preprocess_lora_indices,
     should_dispatch_with_quant_for_lora,
@@ -437,11 +436,9 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             mask = expert_map[topk_ids] != -1
             topk_weights = topk_weights * mask
             ep_group = get_ep_group()
-            ep_rank = ep_group.rank_in_group
-            ep_size = getattr(ep_group, "world_size", None)
+            ep_rank, ep_size = ep_group.rank_in_group, getattr(ep_group, "world_size", None)
             if isinstance(ep_size, int) and ep_size > 1 and global_redundant_expert_num == 0:
-                base_experts = global_num_experts // ep_size
-                remainder = global_num_experts % ep_size
+                base_experts, remainder = divmod(global_num_experts, ep_size)
                 first_expert_idx = ep_rank * base_experts + min(ep_rank, remainder)
             else:
                 first_expert_idx = ep_rank * self.num_experts_local

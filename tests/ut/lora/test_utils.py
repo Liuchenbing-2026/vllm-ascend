@@ -14,6 +14,7 @@
 # This file is a part of the vllm-ascend project.
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -76,7 +77,7 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
 def _lin(base_cls, prefix: str, i: int = 8, o: int = 8, **kw) -> torch.nn.Module:
     lyr = object.__new__(maybe_get_oot_by_class(base_cls))
     torch.nn.Module.__init__(lyr)
-    d = {"input_size": i, "output_size": o, "input_size_per_partition": i, "output_size_per_partition": o}
+    d: dict[str, Any] = dict(input_size=i, output_size=o, input_size_per_partition=i, output_size_per_partition=o)
     d |= {"tp_size": 1, "tp_rank": 0, "output_partition_sizes": [o], "skip_bias_add": False, "return_bias": False}
     d |= {"gather_output": False, "reduce_results": True, "bias": None, "prefix": prefix, "quant_method": None}
     lyr.__dict__.update(d, **kw)
@@ -100,13 +101,8 @@ def _model(*, dp: int = 1, tp: int = 1, with_gate: bool = False) -> torch.nn.Mod
     moe = object.__new__(maybe_get_oot_by_class(MoERunner))
     torch.nn.Module.__init__(moe)
     par = SimpleNamespace(tp_size=tp, tp_rank=0, ep_rank=0, ep_size=1, use_ep=False)
-    mc = {"dp_size": dp, "tp_size": tp, "hidden_dim": 4, "num_local_experts": 2, "num_experts": 2}
-    mc |= {
-        "experts_per_token": 1,
-        "intermediate_size_per_partition": 4,
-        "is_act_and_mul": True,
-        "is_lora_enabled": True,
-    }
+    mc: dict[str, Any] = dict(dp_size=dp, tp_size=tp, hidden_dim=4, num_local_experts=2, num_experts=2)
+    mc |= dict(experts_per_token=1, intermediate_size_per_partition=4, is_act_and_mul=True, is_lora_enabled=True)
     moe.moe_config = SimpleNamespace(**mc, moe_parallel_config=par)
     moe.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(is_monolithic=False))
     moe._shared_experts, moe.set_lora_context, l0.mlp.experts = sh, MagicMock(), moe
@@ -137,10 +133,12 @@ def test_dp_unsupported_filtering_and_gate_fp32_sp_lora(monkeypatch) -> None:
     p.__dict__.update(pd, bgmv_expand=bgmv_expand, bgmv_expand_slice=bgmv_expand_slice)
     _LORA_WRAPPERS[p._wrapper_id] = p
     req = lambda i, *ks: SimpleNamespace(loaded_model=SimpleNamespace(id=i, loras=dict.fromkeys(ks, object())))
-    guard = lambda mgr: (
-        w := SimpleNamespace(_adapter_manager=mgr, _load_adapter=lambda r: r.loaded_model),
-        install_dp_moe_lora_load_guard(w),
-    )[0]
+
+    def guard(mgr):
+        w = SimpleNamespace(_adapter_manager=mgr, _load_adapter=lambda r: r.loaded_model)
+        install_dp_moe_lora_load_guard(w)
+        return w
+
     orig, pfx = lora_utils._all_lora_classes, "model.layers.0"
     monkeypatch.setattr("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported", lambda *a, **k: None)
     monkeypatch.setattr("vllm_ascend.lora.fused_moe._get_lora_device", lambda *a, **k: torch.device("cpu"))
@@ -155,7 +153,7 @@ def test_dp_unsupported_filtering_and_gate_fp32_sp_lora(monkeypatch) -> None:
         for bad in (f"{pfx}.mlp.experts.0.gate_proj", f"{pfx}.mlp.experts", f"{pfx}.mlp.experts.base_layer"):
             with pytest.raises(NotImplementedError, match="data_parallel_size > 1"):
                 wm._load_adapter(req(2, f"{pfx}.self_attn.wq_a", bad))
-        cases = (
+        cases: tuple[tuple[str | None, Any, dict[str, Any], bool, int, bool, str], ...] = (
             ("wo_a", lin.ColumnParallelLinear, {"_ascend_dsa_n_local_groups": 2}, False, 1, False, "wo_a"),
             ("wo_b", lin.RowParallelLinear, {"_ascend_dsa_wo_b": True}, True, 1, False, "wo_b"),
             (None, None, {}, False, 2, True, "fully-sharded-loras"),
@@ -172,10 +170,8 @@ def test_dp_unsupported_filtering_and_gate_fp32_sp_lora(monkeypatch) -> None:
                 guard(mc)._load_adapter(req(2, f"{pfx}.self_attn.wq_a", bad))
 
         monkeypatch.setattr("vllm_ascend.lora.utils.oproj_tp_enable", lambda: False)
-        monkeypatch.setattr(
-            "vllm_ascend.lora.utils.maybe_get_oot_by_class",
-            lambda c: AscendGateLinear if c is GateLinear else maybe_get_oot_by_class(c),
-        )
+        _oot = lambda c: AscendGateLinear if c is GateLinear else maybe_get_oot_by_class(c)
+        monkeypatch.setattr("vllm_ascend.lora.utils.maybe_get_oot_by_class", _oot)
         mg, x = _model(with_gate=True), torch.zeros(2, 8, dtype=torch.bfloat16)
         x[0, 0] = x[1, 1] = 1.0
         p._single_lora_mask = torch.tensor([[1.0], [0.0]], dtype=torch.bfloat16)

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -311,29 +311,32 @@ def test_fused_prologue_qw_respects_lora_in_preprocess_and_indexer(monkeypatch, 
     rope = lambda v, c, s, partial_slice, **_: v[..., partial_slice[0] : partial_slice[1]].mul_(c).add_(s)
     scatter = lambda cache, slots, vals: [cache[sl[0], sl[1]].copy_(v) for sl, v in zip(slots, vals)]
     monkeypatch.setattr(torch.npu, "current_stream", lambda: noop)
-    monkeypatch.setattr(torch.npu, "stream", contextmanager(lambda _s: (yield)))
+    monkeypatch.setattr(torch.npu, "stream", lambda _s: nullcontext())
     monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", lambda: noop)
     monkeypatch.setattr(dsa_v41, "scatter_cache_sk", scatter)
     monkeypatch.setattr(torch.ops._C_ascend, "inplace_partial_rotary_mul", rope, raising=False)
     torch.manual_seed(11)
     qa, qb, kv = torch.nn.Linear(8, 6, False), torch.nn.Linear(6, 8, False), torch.nn.Linear(8, 4, False)
     iqb, iw = torch.nn.Linear(6, 8, False), torch.nn.Linear(8, 2, False)
-    iqb.weight_scale, cv_calls, fused_calls = torch.ones(8, 1), [], []
+    iqb.weight_scale, cv_calls, fused_calls = torch.ones(8, 1), list[str](), list[torch.Tensor]()
     wrap = lambda m, n, d: _LoRAWrap(m, d) if target == n else m
+
+    def _rec(lst, tag, val):
+        lst.append(tag)
+        return val
+
     cv = lambda n, lin: SimpleNamespace(
         _quant_method=None,
         _has_communication=False,
-        quantize=lambda x: (cv_calls.append(f"{n}.q"), (x, torch.ones(x.shape[0], 1)))[1],
-        matmul=lambda qx, _s, bias=None: (cv_calls.append(f"{n}.m"), lin(qx))[1],
+        quantize=lambda x: _rec(cv_calls, f"{n}.q", (x, torch.ones(x.shape[0], 1))),
+        matmul=lambda qx, _s, bias=None: _rec(cv_calls, f"{n}.m", lin(qx)),
     )
     idx = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
     torch.nn.Module.__init__(idx)
     idx.__dict__.update({"n_heads": 2, "width": 4, "rope_width": 2, "weights_scale": 0.5, "packed_cache_ops": None})
     idx.wq_b, idx.weights_proj = wrap(iqb, "indexer.wq_b", 5.0), wrap(iw, "indexer.weights_proj", 7.0)
-    idx.fused_prologue_qw = lambda hs, *a, softmax_scale, **k: (
-        fused_calls.append(hs),
-        (torch.full((3, 2, 4), 11.0), torch.ones(3, 2, 4), torch.full((3, 2), float(softmax_scale))),
-    )[1]
+    fqw_out = lambda s: (torch.full((3, 2, 4), 11.0), torch.ones(3, 2, 4), torch.full((3, 2), float(s)))
+    idx.fused_prologue_qw = lambda hs, *a, softmax_scale, **k: _rec(fused_calls, hs, fqw_out(softmax_scale))  # type: ignore[method-assign]
     kv_cache = torch.zeros(2, 3, 4)
     cv_impl = SimpleNamespace(cv_wq_a=cv("qa", qa), cv_wq_b=cv("qb", qb), cv_wkv=cv("kv", kv))
     dsa_a = SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=kv_cache), dsa_attn=SimpleNamespace(impl=cv_impl))

@@ -741,15 +741,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """Apply the internal router gate to an already prepared input."""
         gate = self.gate
         assert gate is not None
-        # Gates without pre-cast FP32 weights keep their registered forward
-        # path and its dtype semantics.
         if uses_precast_router_weight(gate):
             return F.linear(router_input, gate.weight_fp32)
         return forward_router_gate_with_lora(
-            gate,
-            router_input,
-            moe_config=getattr(self, "moe_config", None),
-            gathered_input=gathered_input,
+            gate, router_input, moe_config=getattr(self, "moe_config", None), gathered_input=gathered_input
         )
 
     def _compute_router_logits(
@@ -767,11 +762,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         gate = self.gate
         assert gate is not None
         if not uses_precast_router_weight(gate):
-            return forward_router_gate_with_lora(
-                gate,
-                hidden_states,
-                moe_config=getattr(self, "moe_config", None),
-            )
+            return self._apply_router_linear(hidden_states)
 
         # AscendUnquantizedLinearMethod normally pre-casts the weight so the
         # hot path only needs to materialize the FP32 activation when required.
@@ -816,18 +807,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 prepared_shared_input,
                 shared_input_ready,
             )
-            shared_mode = self._get_shared_expert_parallel_mode()
             gathered_router_input = (
                 prepared_shared_input.hidden_states
                 if prepared_shared_input.is_gathered
-                and shared_mode is not SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+                and self._get_shared_expert_parallel_mode() is not SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
                 else None
             )
-            router_logits = (
-                self._apply_router_linear(router_input, gathered_input=gathered_router_input)
-                if gathered_router_input is not None
-                else self._apply_router_linear(router_input)
-            )
+            router_logits = self._apply_router_linear(router_input, gathered_input=gathered_router_input)
             router_output_ready = maybe_record_event()
         else:
             shared_input_ready = maybe_record_event()

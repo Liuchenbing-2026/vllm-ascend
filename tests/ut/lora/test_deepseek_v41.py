@@ -84,9 +84,8 @@ def test_deepseek_v41_lora_loader_validation_shared_and_per_expert_moe(shared_mo
             nn.Module.__init__(self.experts)
 
         get_expert_mapping = lambda s: [
-            ("experts.w13_weight", "experts.0.gate_proj.", 0, "w1"),
-            ("experts.w2_weight", "experts.0.down_proj.", 0, "w2"),
-            ("experts.w13_weight", "experts.0.up_proj.", 0, "w3"),
+            (f"experts.w{k}_weight", f"experts.0.{p}.", 0, f"w{i}")
+            for k, p, i in (("13", "gate_proj", "1"), ("2", "down_proj", "2"), ("13", "up_proj", "3"))
         ]
 
     packed = process_packed_modules_mapping(_Stub(), enable_moe_shared_loras=shared_moe)

@@ -804,6 +804,12 @@ class AscendSharedExperts:
             getattr(self, "_force_lora_linear_path", False)
         )
 
+    def _needs_sp_gather(self, mode: SharedExpertParallelMode) -> bool:
+        return mode in (
+            SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+            SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
+        ) or self._needs_sp_sedp_lora_gather(mode)
+
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
 
@@ -992,17 +998,7 @@ class AscendSharedExperts:
         a routed input transform such as Kimi-K3's latent projection.
         """
         mode = self.parallel_mode()
-        if not (
-            self.multistream_overlap
-            and (
-                mode
-                in (
-                    SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
-                    SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
-                )
-                or self._needs_sp_sedp_lora_gather(mode)
-            )
-        ):
+        if not (self.multistream_overlap and self._needs_sp_gather(mode)):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
         if input_ready is None:
@@ -1034,17 +1030,7 @@ class AscendSharedExperts:
         progress across the two process groups.
         """
         mode = self.parallel_mode()
-        if not (
-            self.multistream_overlap
-            and (
-                mode
-                in (
-                    SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
-                    SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
-                )
-                or self._needs_sp_sedp_lora_gather(mode)
-            )
-        ):
+        if not (self.multistream_overlap and self._needs_sp_gather(mode)):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
         # Keep TP padding across the custom-op boundary; the shared MLP trims
@@ -1104,11 +1090,7 @@ class AscendSharedExperts:
             # Full activations + replicated weights: shard tokens locally,
             # run the MLP, then gather its complete output.
             hidden_states, local_dp_metadata = self._prepare_local_dp_input(hidden_states)
-        elif (
-            mode
-            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
-            or self._needs_sp_sedp_lora_gather(mode)
-        ) and not prepared_input.is_gathered:
+        elif self._needs_sp_gather(mode) and not prepared_input.is_gathered:
             # TP-sharded weights (and SP+SEDP LoRA wrappers that need full-batch
             # Punica alignment) require full activations. Multistream starts
             # this gather before the routed path; the serial path does it here.

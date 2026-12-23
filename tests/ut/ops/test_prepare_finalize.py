@@ -428,7 +428,12 @@ class TestPrepareAndFinalize(unittest.TestCase):
         mock_fc.return_value = MagicMock(capturing=False, additional_kwargs=kw)
         h, lg, dp_g, mc = torch.randn(2, 4), torch.randn(2, 2), MagicMock(), self.moe_config
         mc.dp_size = 1
-        cases = ((0, 3, {0, 1}, [0, -1, 0]), (1, 3, {0, 1}, [1, -1, -1]), (1, 0, {0}, []), (1, 3, set(), None))
+        cases: tuple[tuple[int, int, set[int], list[int] | None], ...] = (
+            (0, 3, {0, 1}, [0, -1, 0]),
+            (1, 3, {0, 1}, [1, -1, -1]),
+            (1, 0, {0}, []),
+            (1, 3, set(), None),
+        )
         for r, n, sl, exp in cases:
             ctx = make_lora_ctx(no_lora=not sl, active=sl, loaded=sl, ep_slots=sl, tokens=[0, -1, 0, 1, -1])
             with (
@@ -436,17 +441,17 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 patch.object(pf, "get_tensor_model_parallel_rank", return_value=r),
                 patch("vllm_ascend.lora.fused_moe.is_forward_context_available", return_value=False),
             ):
-                lyr = PrepareAndFinalizeWithAll2All(mc)
-                lyr.set_lora_context(ctx)
+                a2a = PrepareAndFinalizeWithAll2All(mc)
+                a2a.set_lora_context(ctx)
                 h_n, lg_n = torch.randn(n, 8, dtype=torch.bfloat16), torch.randn(n, 2, dtype=torch.bfloat16)
-                lyr.prepare(h_n, lg_n, replace_allreduce=True, quant_type=QuantType.W4A8)
+                a2a.prepare(h_n, lg_n, replace_allreduce=True, quant_type=QuantType.W4A8)
             self.assertEqual(ctx.split_lora_indices.tolist() if hasattr(ctx, "split_lora_indices") else None, exp)
         mc.dp_size, mc.pcp_size, mc.is_sequence_parallel, mc.dp_group = 2, 1, False, dp_g
         act = make_lora_ctx(active={0}, loaded={0}, tokens=[-1, 0])
-        lyr = PrepareAndFinalizeWithAllGather(mc)
-        lyr.set_lora_context(act)
+        ag_lyr = PrepareAndFinalizeWithAllGather(mc)
+        ag_lyr.set_lora_context(act)
         with self.assertRaisesRegex(NotImplementedError, "data_parallel_size > 1"):
-            lyr.prepare(h, lg)
+            ag_lyr.prepare(h, lg)
         dp_g.all_gather.assert_not_called()
         pcp_g = MagicMock(all_gather=MagicMock(side_effect=lambda t, dim: torch.cat([t, t], dim=dim)))
         mc.dp_size, mc.pcp_size = 1, 2

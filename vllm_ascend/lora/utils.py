@@ -7,7 +7,6 @@ import vllm.lora.utils
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import LoRAConfig
-from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.lora.layers import (
     BaseLayerWithLoRA,
@@ -40,24 +39,26 @@ from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
     assert_moe_lora_dp1_supported,
-    get_uneven_ep_moe_lora_reason,
+    get_moe_lora_unsupported_reason,
+    sync_ep_flags,
 )
 from vllm_ascend.utils import oproj_tp_enable
 
 
 def _safe_oproj_tp_enable() -> bool:
-    """Return whether fine-grained o_proj TP is enabled, defaulting False if uninitialized."""
     try:
         return bool(oproj_tp_enable())
     except RuntimeError:
         return False
 
 
-def _get_unsupported_lora_module_reason(
-    source_layer: nn.Module,
-    lora_config: LoRAConfig | None,
-) -> str | None:
-    """Return an explicit error reason when a linear projection must stay unwrapped."""
+def _oot_types(base_cls: type[nn.Module]) -> tuple[type[nn.Module], ...]:
+    oot = maybe_get_oot_by_class(base_cls)
+    return (base_cls,) if oot is base_cls else (base_cls, oot)
+
+
+def _get_unsupported_lora_module_reason(source_layer: nn.Module, lora_config: LoRAConfig | None) -> str | None:
+    """Return an explicit error reason when a projection or MoE layer must stay unwrapped."""
     explicit_reason = getattr(source_layer, "_ascend_lora_unsupported_reason", None)
     if explicit_reason:
         return str(explicit_reason)
@@ -67,40 +68,17 @@ def _get_unsupported_lora_module_reason(
     n_local_groups = getattr(source_layer, "_ascend_dsa_n_local_groups", None)
     if n_local_groups is not None:
         if lora_config is not None and getattr(lora_config, "fully_sharded_loras", False):
-            return (
-                "LoRA on wo_a does not support --fully-sharded-loras. "
-                "Disable --fully-sharded-loras or drop wo_a from the adapter."
-            )
+            return "LoRA on wo_a does not support --fully-sharded-loras. Disable it or drop wo_a from the adapter."
         otp_enabled = _safe_oproj_tp_enable()
         if otp_enabled or n_local_groups != 1:
             return (
-                "LoRA on wo_a requires a single local o_proj group per rank "
-                f"(got n_local_groups={n_local_groups}, fine-grained o_proj TP={otp_enabled}). "
-                "Use TP equal to o_groups, or drop wo_a from the adapter."
+                f"LoRA on wo_a requires a single local o_proj group per rank (got n_local_groups={n_local_groups}, "
+                f"fine-grained o_proj TP={otp_enabled}). Use TP equal to o_groups, or drop wo_a."
             )
     if getattr(source_layer, "_ascend_dsa_wo_b", False) and _safe_oproj_tp_enable():
-        return (
-            "LoRA on wo_b does not support fine-grained o_proj TP. "
-            "Disable fine-grained o_proj TP or drop wo_b from the adapter."
-        )
-
-    moe_cls = maybe_get_oot_by_class(MoERunner)
-    moe_types = (MoERunner,) if moe_cls is MoERunner else (MoERunner, moe_cls)
-    if isinstance(source_layer, moe_types):
-        moe_config = getattr(source_layer, "moe_config", None)
-        uneven_ep_reason = get_uneven_ep_moe_lora_reason(moe_config)
-        if uneven_ep_reason is not None:
-            return uneven_ep_reason
-        if lora_config is not None and getattr(lora_config, "fully_sharded_loras", False):
-            moe_parallel = getattr(moe_config, "moe_parallel_config", None)
-            use_ep = bool(getattr(moe_config, "use_ep", getattr(moe_parallel, "use_ep", False)))
-            moe_tp_size = getattr(moe_parallel, "tp_size", getattr(moe_config, "tp_size", 1))
-            if not use_ep and moe_tp_size > 1:
-                return (
-                    "Ascend routed-expert MoE LoRA does not support --fully-sharded-loras "
-                    f"with MoE tensor parallelism (tp_size={moe_tp_size}). "
-                    "Disable --fully-sharded-loras or drop routed-expert weights from the adapter."
-                )
+        return "LoRA on wo_b does not support fine-grained o_proj TP. Disable fine-grained o_proj TP or drop wo_b."
+    if isinstance(source_layer, _oot_types(MoERunner)):
+        return get_moe_lora_unsupported_reason(getattr(source_layer, "moe_config", None), lora_config)
     return None
 
 
@@ -124,8 +102,6 @@ def _apply_packed_lora(layer, x: torch.Tensor, output: torch.Tensor) -> torch.Te
 
 
 class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
-    _ascend_unsupported_lora_guarded = True
-
     def create_lora_weights(
         self,
         max_loras: int,
@@ -156,9 +132,7 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
         super().reset_lora(index)
         self.lora_a_packed[index].zero_()
         self.lora_b_packed[index].zero_()
-        lora_slots = getattr(self, "_lora_slots", None)
-        if lora_slots is not None:
-            lora_slots.discard(index)
+        self._lora_slots.discard(index)
 
     def set_lora(
         self,
@@ -181,11 +155,7 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
                 non_blocking=True,
             )
             offset += out_size
-        lora_slots = getattr(self, "_lora_slots", None)
-        if lora_slots is None:
-            self._lora_slots = {index}
-        else:
-            lora_slots.add(index)
+        self._lora_slots.add(index)
 
     def _apply_lora_to_output(self, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         return _apply_packed_lora(self, x, output)
@@ -255,9 +225,7 @@ class _TransposedLoRABMixin(BaseLinearLayerWithLoRA):
     def reset_lora(self, index: int) -> None:
         super().reset_lora(index)
         self.lora_b_packed[index].zero_()
-        lora_slots = getattr(self, "_lora_slots", None)
-        if lora_slots is not None:
-            lora_slots.discard(index)
+        self._lora_slots.discard(index)
 
     def set_lora(
         self,
@@ -270,18 +238,13 @@ class _TransposedLoRABMixin(BaseLinearLayerWithLoRA):
             self.lora_b_stacked[0][index, 0].transpose(0, 1),
             non_blocking=True,
         )
-        lora_slots = getattr(self, "_lora_slots", None)
-        if lora_slots is None:
-            self._lora_slots = {index}
-        else:
-            lora_slots.add(index)
+        self._lora_slots.add(index)
 
     def _apply_lora_to_output(self, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         return _apply_packed_lora(self, x, output)
 
 
 class _SingleLinearLoRAWrapper(_TransposedLoRABMixin):
-    _ascend_unsupported_lora_guarded = True
     base_layer_cls: type[nn.Module]
     extra_base_layer_classes: tuple[type[nn.Module], ...] = ()
 
@@ -296,10 +259,8 @@ class _SingleLinearLoRAWrapper(_TransposedLoRABMixin):
     ) -> bool:
         if _get_unsupported_lora_module_reason(source_layer, lora_config) is not None:
             return False
-        allowed_types = tuple(
-            maybe_get_oot_by_class(base_cls) for base_cls in (cls.base_layer_cls, *cls.extra_base_layer_classes)
-        )
-        return lora_config.max_loras == 1 and type(source_layer) in allowed_types
+        allowed = tuple(maybe_get_oot_by_class(c) for c in (cls.base_layer_cls, *cls.extra_base_layer_classes))
+        return lora_config.max_loras == 1 and type(source_layer) in allowed
 
 
 class AscendRowParallelLinearWithLoRA(_SingleLinearLoRAWrapper, RowParallelLinearWithLoRA):
@@ -318,14 +279,7 @@ class AscendReplicatedLinearWithLoRA(_SingleLinearLoRAWrapper, ReplicatedLinearW
 
 
 class AscendGateLinearWithLoRA(ReplicatedLinearWithLoRA):
-    """Wrap AscendGateLinear for multi-slot or fully-sharded LoRA configs.
-
-    AscendGateLinear subclasses upstream GateLinear rather than
-    AscendReplicatedLinear, so upstream ReplicatedLinearWithLoRA's
-    isinstance(..., AscendReplicatedLinear) check misses it.
-    """
-
-    _ascend_unsupported_lora_guarded = True
+    """Wrap AscendGateLinear for multi-slot or fully-sharded LoRA configs."""
 
     @classmethod
     def can_replace_layer(
@@ -335,11 +289,9 @@ class AscendGateLinearWithLoRA(ReplicatedLinearWithLoRA):
         packed_modules_list: list,
         model_config: PretrainedConfig | None = None,
     ) -> bool:
-        if _get_unsupported_lora_module_reason(source_layer, lora_config) is not None:
-            return False
-        gate_cls = maybe_get_oot_by_class(GateLinear)
-        gate_types = (GateLinear,) if gate_cls is GateLinear else (GateLinear, gate_cls)
-        return isinstance(source_layer, gate_types)
+        return _get_unsupported_lora_module_reason(source_layer, lora_config) is None and isinstance(
+            source_layer, _oot_types(GateLinear)
+        )
 
 
 def _expand_skipped_module_names(model: nn.Module, adapter_manager, name: str) -> set[str]:
@@ -348,7 +300,6 @@ def _expand_skipped_module_names(model: nn.Module, adapter_manager, name: str) -
     get_text_names = getattr(adapter_manager, "_get_text_lora_names", None)
     if callable(get_text_names):
         names.update(get_text_names(name))
-    # Upstream expands only the first language-model prefix.
     get_mm_mapping = getattr(model, "get_mm_mapping", None)
     if callable(get_mm_mapping):
         for mm_prefix in getattr(get_mm_mapping(), "language_model", ()) or ():
@@ -358,280 +309,86 @@ def _expand_skipped_module_names(model: nn.Module, adapter_manager, name: str) -
     return names | {key.removeprefix("model.") for key in names}
 
 
-def _collect_skipped_dp_moe_prefixes(adapter_manager) -> tuple[int, tuple[str, ...]]:
+def _collect_skipped_lora_exclusions(adapter_manager) -> tuple[tuple[int, tuple[str, ...]], dict[str, str]]:
+    """Single walk over unwrapped modules collecting DP>1 MoE prefixes and unsupported-module reasons."""
     model = getattr(adapter_manager, "model", None)
     if model is None or not callable(getattr(model, "named_modules", None)):
-        return 1, ()
-    wrapped_modules = getattr(adapter_manager, "modules", None) or {}
-    moe_cls = maybe_get_oot_by_class(MoERunner)
-    moe_types = (MoERunner,) if moe_cls is MoERunner else (MoERunner, moe_cls)
-
-    max_dp_size = 1
-    prefixes: set[str] = set()
-    for name, module in model.named_modules():
-        if not name or not isinstance(module, moe_types) or name in wrapped_modules:
-            continue
-        dp_size = getattr(getattr(module, "moe_config", None), "dp_size", 1)
-        if dp_size <= 1:
-            continue
-        max_dp_size = max(max_dp_size, dp_size)
-        prefixes.update(_expand_skipped_module_names(model, adapter_manager, name))
-    return max_dp_size, tuple(sorted(prefixes))
-
-
-def validate_dp_moe_lora_adapter(
-    adapter_manager,
-    lora_model,
-    *,
-    skipped_dp_info: tuple[int, tuple[str, ...]] | None = None,
-) -> None:
-    """Reject adapters targeting MoE expert layers skipped under DP > 1."""
-    dp_size, prefixes = (
-        skipped_dp_info if skipped_dp_info is not None else _collect_skipped_dp_moe_prefixes(adapter_manager)
-    )
-    if dp_size <= 1 or not prefixes:
-        return
-    loras = getattr(lora_model, "loras", None)
-    if not isinstance(loras, dict) or not loras:
-        return
-    dot_prefixes = tuple(f"{prefix}." for prefix in prefixes)
-    prefix_set = set(prefixes)
-    matched = sorted(key for key in loras if key in prefix_set or key.startswith(dot_prefixes))
-    if matched:
-        assert_moe_lora_dp1_supported(dp_size, matched_keys=matched)
-
-
-def _collect_skipped_unsupported_lora_modules(adapter_manager) -> dict[str, str]:
-    model = getattr(adapter_manager, "model", None)
-    if model is None or not callable(getattr(model, "named_modules", None)):
-        return {}
-    wrapped_modules = getattr(adapter_manager, "modules", None) or {}
+        return (1, ()), {}
+    wrapped = getattr(adapter_manager, "modules", None) or {}
     lora_config = getattr(adapter_manager, "lora_config", None)
+    moe_types = _oot_types(MoERunner)
 
-    prefix_reasons: dict[str, str] = {}
+    max_dp, dp_prefixes = 1, set()
+    unsupported: dict[str, str] = {}
     logged_reasons: set[str] = set()
     for name, module in model.named_modules():
-        if not name or name in wrapped_modules:
+        if not name or name in wrapped:
             continue
+        is_dp_moe = isinstance(module, moe_types) and getattr(getattr(module, "moe_config", None), "dp_size", 1) > 1
         reason = _get_unsupported_lora_module_reason(module, lora_config)
-        if reason is None:
+        if not is_dp_moe and reason is None:
             continue
-        if reason not in logged_reasons:
-            logged_reasons.add(reason)
-            logger.warning_once(
-                "Ascend LoRA skipping wrapping unsupported projection '%s' and equivalent layers: %s",
-                name,
-                reason,
-            )
-        for candidate in _expand_skipped_module_names(model, adapter_manager, name):
-            prefix_reasons.setdefault(candidate, reason)
-    return prefix_reasons
-
-
-def validate_unsupported_lora_adapter(
-    adapter_manager,
-    lora_model,
-    *,
-    skipped_unsupported_modules: dict[str, str] | None = None,
-) -> None:
-    """Reject adapters targeting unwrapped unsupported projections before cache write."""
-    prefix_reasons = (
-        skipped_unsupported_modules
-        if skipped_unsupported_modules is not None
-        else _collect_skipped_unsupported_lora_modules(adapter_manager)
-    )
-    if not prefix_reasons:
-        return
-    loras = getattr(lora_model, "loras", None)
-    if not isinstance(loras, dict) or not loras:
-        return
-    ordered_prefixes = sorted(prefix_reasons)
-    matched_by_reason: dict[str, list[str]] = {}
-    for key in sorted(loras):
-        reason = prefix_reasons.get(key)
-        if reason is None:
-            reason = next((prefix_reasons[p] for p in ordered_prefixes if key.startswith(f"{p}.")), None)
+        variants = _expand_skipped_module_names(model, adapter_manager, name)
+        if is_dp_moe:
+            max_dp = max(max_dp, getattr(module.moe_config, "dp_size", 1))
+            dp_prefixes.update(variants)
         if reason is not None:
-            matched_by_reason.setdefault(reason, []).append(key)
-    if matched_by_reason:
-        # Sorted keys make the first inserted reason the first diagnostic.
-        first_reason, matched_keys = next(iter(matched_by_reason.items()))
-        raise NotImplementedError(f"{first_reason} Matched adapter key(s): {matched_keys[:3]}.")
+            if reason not in logged_reasons:
+                logged_reasons.add(reason)
+                logger.warning_once(
+                    "Ascend LoRA skipping wrapping unsupported projection '%s' and equivalent layers: %s",
+                    name,
+                    reason,
+                )
+            for candidate in variants:
+                unsupported.setdefault(candidate, reason)
+    return (max_dp, tuple(sorted(dp_prefixes))), unsupported
 
 
 @dataclass(eq=False, repr=False)
-class _DPMoELoadGuard:
+class _AscendLoRALoadGuard:
     """Wrap WorkerLoRAManager._load_adapter to reject DP > 1 MoE and unsupported projection adapters."""
 
     orig_load_adapter: Callable
-    adapter_manager: Any
     skipped_dp_info: tuple[int, tuple[str, ...]]
-    skipped_unsupported_modules: dict[str, str] | None = None
+    skipped_unsupported: dict[str, str]
 
     def __call__(self, lora_request):
         lora_model = self.orig_load_adapter(lora_request)
-        validate_dp_moe_lora_adapter(
-            self.adapter_manager,
-            lora_model,
-            skipped_dp_info=self.skipped_dp_info,
-        )
-        validate_unsupported_lora_adapter(
-            self.adapter_manager,
-            lora_model,
-            skipped_unsupported_modules=self.skipped_unsupported_modules,
-        )
+        loras = getattr(lora_model, "loras", None)
+        if not isinstance(loras, dict) or not loras:
+            return lora_model
+        dp_size, dp_prefixes = self.skipped_dp_info
+        if dp_size > 1 and dp_prefixes:
+            dp_set, dp_dots = set(dp_prefixes), tuple(f"{p}." for p in dp_prefixes)
+            matched = sorted(k for k in loras if k in dp_set or k.startswith(dp_dots))
+            if matched:
+                assert_moe_lora_dp1_supported(dp_size, matched_keys=matched)
+        if self.skipped_unsupported:
+            ordered = sorted(self.skipped_unsupported)
+            by_reason: dict[str, list[str]] = {}
+            for key in sorted(loras):
+                reason = self.skipped_unsupported.get(key) or next(
+                    (self.skipped_unsupported[p] for p in ordered if key.startswith(f"{p}.")), None
+                )
+                if reason is not None:
+                    by_reason.setdefault(reason, []).append(key)
+            if by_reason:
+                first_reason, matched_keys = next(iter(by_reason.items()))
+                raise NotImplementedError(f"{first_reason} Matched adapter key(s): {matched_keys[:3]}.")
         return lora_model
 
 
-def _has_ep_moe_lora_modules(adapter_manager) -> bool:
-    wrapped_modules = getattr(adapter_manager, "modules", None) or {}
-    return any(isinstance(m, AscendFusedMoEWithLoRA) and m.use_ep for m in wrapped_modules.values())
+class _EPMoELoRACoordinator:
+    """Per-worker EP MoE LoRA lifecycle coordinator ensuring collective load/activation parity."""
 
+    def __init__(self, lora_manager: Any, adapter_manager: Any, orig_merge: Callable | None) -> None:
+        self.lora_manager = lora_manager
+        self.adapter_manager = adapter_manager
+        self.device = getattr(lora_manager, "device", None)
+        self._orig_merge = orig_merge
 
-def _sync_ep_flags(flags: list[int], device: torch.device | str | None = None) -> list[int]:
-    """Element-wise MAX reduce int flags across the EP group when distributed EP > 1."""
-    if not flags or not torch.distributed.is_initialized():
-        return list(flags)
-    try:
-        ep_group = get_ep_group()
-    except (AssertionError, RuntimeError):
-        return list(flags)
-    if ep_group is None or ep_group.world_size <= 1:
-        return list(flags)
-    cpu_group = getattr(ep_group, "cpu_group", None)
-    group = cpu_group or getattr(ep_group, "device_group", None)
-    if group is None:
-        return list(flags)
-    target_device = "cpu" if cpu_group is not None else (device or "cpu")
-    tensor = torch.tensor(flags, dtype=torch.int32, device=target_device)
-    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX, group=group)
-    return [int(v) for v in tensor.tolist()]
-
-
-def _sync_ep_load_failure(local_failed: bool, device: torch.device | str | None = None) -> bool:
-    """Align adapter load/registration failure across EP ranks before per-layer collectives."""
-    return bool(_sync_ep_flags([int(local_failed)], device=device)[0])
-
-
-def _rollback_lora_slot_all_modules(adapter_manager: Any, index: int) -> None:
-    """Best-effort local rollback of slot ``index`` across every module symmetrically."""
-    from vllm.lora.layers import BaseClassificationHeadWithLoRA
-
-    for module in adapter_manager.modules.values():
-        try:
-            if isinstance(module, AscendFusedMoEWithLoRA) and module.use_ep:
-                module._rollback_local_lora_slot(index)
-            else:
-                if isinstance(module, BaseClassificationHeadWithLoRA):
-                    module.reset_module_to_save(index)
-                module.reset_lora(index)
-        except Exception:
-            pass
-
-
-def _activate_ep_adapter_atomic(
-    adapter_manager: Any,
-    lora_id: int,
-    *,
-    device: torch.device | str | None = None,
-) -> bool:
-    """Atomically activate an adapter across all EP ranks with a single global barrier.
-
-    Applies all module updates locally first (suppressing per-layer MoE
-    collectives), then reduces ``[any_failed, *moe_has_slot]`` across EP ranks
-    in one collective so a failure in *any* linear or MoE layer rolls back all
-    layers and slot metadata identically on every rank.
-    """
-    from vllm.lora.layers import BaseClassificationHeadWithLoRA
-    from vllm.lora.model_manager import LRUCacheLoRAModelManager
-
-    is_lru_mgr = isinstance(adapter_manager, LRUCacheLoRAModelManager)
-    if lora_id in adapter_manager._active_adapters:
-        if is_lru_mgr:
-            adapter_manager._active_adapters.touch(lora_id)
-        return False
-
-    free_slot = next((i for i, lid in enumerate(adapter_manager.lora_index_to_id) if lid is None), None)
-    evicted_active_id: int | None = None
-    if free_slot is not None:
-        index = free_slot
-    elif is_lru_mgr and len(adapter_manager._active_adapters) >= adapter_manager.lora_slots:
-        active = adapter_manager._active_adapters
-        pinned = getattr(active, "pinned_items", ())
-        ordered_keys = getattr(active, "order", active.cache)
-        evicted_active_id = next((key for key in ordered_keys if key not in pinned), None)
-        if evicted_active_id is None:
-            raise RuntimeError("All active LoRA adapters are pinned; no free LoRA slot available.")
-        index = adapter_manager.lora_index_to_id.index(evicted_active_id)
-    else:
-        raise ValueError("No free lora slots")
-
-    moe_modules = [
-        (name, mod)
-        for name, mod in adapter_manager.modules.items()
-        if isinstance(mod, AscendFusedMoEWithLoRA) and mod.use_ep
-    ]
-    moe_local_slots = {name: 0 for name, _ in moe_modules}
-    lora_model = adapter_manager._registered_adapters[lora_id]
-    local_err: Exception | None = None
-
-    try:
-        for module_name, module in adapter_manager.modules.items():
-            if isinstance(module, BaseClassificationHeadWithLoRA):
-                full_module = adapter_manager._get_module_to_save_weights(lora_model, module_name)
-                if full_module is None:
-                    module.reset_module_to_save(index)
-                else:
-                    module.set_module_to_save(index, full_module.weight, full_module.bias)
-            module_lora = adapter_manager._get_lora_layer_weights(lora_model, module_name)
-            if isinstance(module, AscendFusedMoEWithLoRA) and module.use_ep:
-                moe_local_slots[module_name] = int(module._apply_local_lora_slot(index, module_lora))
-            elif not module_lora:
-                module.reset_lora(index)
-            else:
-                module.set_lora(index, module_lora.lora_a, module_lora.lora_b)
-    except Exception as err:
-        local_err = err
-
-    reduced = _sync_ep_flags([int(local_err is not None), *(moe_local_slots[n] for n, _ in moe_modules)], device=device)
-    if reduced[0]:
-        _rollback_lora_slot_all_modules(adapter_manager, index)
-        if evicted_active_id is not None:
-            adapter_manager.deactivate_adapter(evicted_active_id)
-        if local_err is not None:
-            raise local_err
-        raise RuntimeError(f"Peer EP rank failed while activating LoRA adapter {lora_id}; rolled back slot {index}.")
-
-    for (_, moe_mod), any_has_slot in zip(moe_modules, reduced[1:], strict=True):
-        (moe_mod._ep_lora_slots.add if any_has_slot else moe_mod._ep_lora_slots.discard)(index)
-    if evicted_active_id is not None:
-        adapter_manager.deactivate_adapter(evicted_active_id)
-    adapter_manager._active_adapters[lora_id] = None
-    adapter_manager.lora_index_to_id[index] = lora_model.id
-    if is_lru_mgr:
-        adapter_manager._active_adapters.touch(lora_id)
-    return True
-
-
-@dataclass(eq=False, repr=False)
-class _EPMoEActivateAdapterGuard:
-    """Wrap LoRAModelManager.activate_adapter with atomic EP transaction semantics."""
-
-    orig_activate_adapter: Callable
-    adapter_manager: Any
-    device: torch.device | str | None = None
-
-    def __call__(self, lora_id: int) -> bool:
-        return _activate_ep_adapter_atomic(self.adapter_manager, lora_id, device=self.device)
-
-
-@dataclass(eq=False, repr=False)
-class _EmptyLocalEPMergeGuard:
-    """Allow empty local LoRAModel.loras after EP remote-expert filtering."""
-
-    orig_merge: Callable
-
-    def __call__(self, lora_model) -> None:
+    def merge_loras(self, lora_model) -> None:
         if not getattr(lora_model, "loras", None):
             modules_to_save = getattr(lora_model, "modules_to_save", None)
             if modules_to_save:
@@ -641,136 +398,171 @@ class _EmptyLocalEPMergeGuard:
                     for full_module in modules_to_save.values():
                         full_module.pin_memory()
             return
-        self.orig_merge(lora_model)
+        if self._orig_merge is not None:
+            self._orig_merge(lora_model)
 
+    def _rollback_slot(self, index: int) -> None:
+        from vllm.lora.layers import BaseClassificationHeadWithLoRA
 
-@dataclass(eq=False, repr=False)
-class _EPMoEAddAdapterGuard:
-    """Two-phase EP adapter load/registration guard preventing cache/slot divergence.
+        for module in self.adapter_manager.modules.values():
+            try:
+                if isinstance(module, AscendFusedMoEWithLoRA) and module.use_ep:
+                    module._apply_local_lora_slot(index, clear_ep=True)
+                else:
+                    if isinstance(module, BaseClassificationHeadWithLoRA):
+                        module.reset_module_to_save(index)
+                    module.reset_lora(index)
+            except Exception:
+                pass
 
-    Phase 1 runs pure load, format validation, and weight merging *without*
-    mutating LRU/registered/active adapter caches, then barriers failure status
-    across all EP ranks. If any rank fails, every rank aborts with its cache
-    and active slots completely untouched. Phase 2 commits cache updates and
-    activates the adapter identically on all ranks, cleaning up symmetrically
-    if activation raises.
-    """
+    def activate_adapter(self, lora_id: int) -> bool:
+        """Atomically activate an adapter across all EP ranks with a single global barrier."""
+        from vllm.lora.layers import BaseClassificationHeadWithLoRA
+        from vllm.lora.model_manager import LRUCacheLoRAModelManager
 
-    orig_add_adapter: Callable
-    lora_manager: Any
-    adapter_manager: Any
-    device: torch.device | str | None = None
+        am = self.adapter_manager
+        is_lru = isinstance(am, LRUCacheLoRAModelManager)
+        if lora_id in am._active_adapters:
+            if is_lru:
+                am._active_adapters.touch(lora_id)
+            return False
+        free_slot = next((i for i, lid in enumerate(am.lora_index_to_id) if lid is None), None)
+        evicted_id: int | None = None
+        if free_slot is not None:
+            index = free_slot
+        elif is_lru and len(am._active_adapters) >= am.lora_slots:
+            pinned = getattr(am._active_adapters, "pinned_items", ())
+            evicted_id = next((k for k in am._active_adapters.order if k not in pinned), None)
+            if evicted_id is None:
+                raise RuntimeError("All active LoRA adapters are pinned; no free LoRA slot available.")
+            index = am.lora_index_to_id.index(evicted_id)
+        else:
+            raise ValueError("No free lora slots")
 
-    def __call__(self, lora_request):
+        moe_mods = [(n, m) for n, m in am.modules.items() if isinstance(m, AscendFusedMoEWithLoRA) and m.use_ep]
+        moe_local, lora_model, local_err = {n: 0 for n, _ in moe_mods}, am._registered_adapters[lora_id], None
+        try:
+            for name, mod in am.modules.items():
+                if isinstance(mod, BaseClassificationHeadWithLoRA):
+                    full_mod = am._get_module_to_save_weights(lora_model, name)
+                    if full_mod is None:
+                        mod.reset_module_to_save(index)
+                    else:
+                        mod.set_module_to_save(index, full_mod.weight, full_mod.bias)
+                mod_lora = am._get_lora_layer_weights(lora_model, name)
+                if isinstance(mod, AscendFusedMoEWithLoRA) and mod.use_ep:
+                    moe_local[name] = int(mod._apply_local_lora_slot(index, mod_lora))
+                elif not mod_lora:
+                    mod.reset_lora(index)
+                else:
+                    mod.set_lora(index, mod_lora.lora_a, mod_lora.lora_b)
+        except Exception as err:
+            local_err = err
+
+        reduced = sync_ep_flags([int(local_err is not None), *(moe_local[n] for n, _ in moe_mods)], device=self.device)
+        if reduced[0]:
+            self._rollback_slot(index)
+            if evicted_id is not None:
+                am.deactivate_adapter(evicted_id)
+            if local_err is not None:
+                raise local_err
+            raise RuntimeError(f"Peer EP rank failed while activating LoRA {lora_id}; rolled back slot {index}.")
+        for (_, moe_mod), any_has_slot in zip(moe_mods, reduced[1:], strict=True):
+            (moe_mod._ep_lora_slots.add if any_has_slot else moe_mod._ep_lora_slots.discard)(index)
+        if evicted_id is not None:
+            am.deactivate_adapter(evicted_id)
+        am._active_adapters[lora_id], am.lora_index_to_id[index] = None, lora_model.id
+        if is_lru:
+            am._active_adapters.touch(lora_id)
+        return True
+
+    def add_adapter(self, lora_request) -> bool:
+        """Two-phase EP adapter load/registration preventing cache or slot divergence."""
         from vllm.lora.model_manager import LRUCacheLoRAModelManager
         from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
         from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
+        lm, am = self.lora_manager, self.adapter_manager
         adapter_id = getattr(lora_request, "lora_int_id", getattr(lora_request, "adapter_id", None))
-        load_inplace = bool(getattr(lora_request, "load_inplace", False))
-        is_lru_worker = isinstance(self.lora_manager, LRUCacheWorkerLoRAManager)
-        is_lru_mgr = isinstance(self.adapter_manager, LRUCacheLoRAModelManager)
-        registered = self.adapter_manager.list_adapters()
-        already_registered = adapter_id in registered
-        needs_load = (not already_registered) or (is_lru_worker and load_inplace)
-
-        lora = None
-        local_err: Exception | None = None
+        is_lru_w, is_lru_m = isinstance(lm, LRUCacheWorkerLoRAManager), isinstance(am, LRUCacheLoRAModelManager)
+        registered = am.list_adapters()
+        already_reg = adapter_id in registered
+        needs_load = (not already_reg) or (is_lru_w and bool(getattr(lora_request, "load_inplace", False)))
+        lora, local_err = None, None
         if needs_load:
             try:
-                if not is_lru_mgr and not already_registered and len(registered) >= self.adapter_manager.capacity:
+                if not is_lru_m and not already_reg and len(registered) >= am.capacity:
                     raise RuntimeError("No free adapter slots.")
-                lora = self.lora_manager._load_adapter(lora_request)
-                validate_moe = getattr(self.adapter_manager, "_validate_moe_lora_format", None)
-                if callable(validate_moe):
-                    validate_moe(lora)
-                merge_loras = getattr(self.adapter_manager, "_create_merged_loras_inplace", None)
-                if callable(merge_loras):
-                    merge_loras(lora)
+                lora = lm._load_adapter(lora_request)
+                for hook in ("_validate_moe_lora_format", "_create_merged_loras_inplace"):
+                    if callable(fn := getattr(am, hook, None)):
+                        fn(lora)
             except Exception as err:
                 local_err = err
-
-        any_failed = _sync_ep_load_failure(local_err is not None, device=self.device)
-        if any_failed:
+        if sync_ep_flags([int(local_err is not None)], device=self.device)[0]:
             if local_err is not None:
                 raise local_err
-            raise RuntimeError(
-                f"Peer EP rank failed while loading LoRA adapter {adapter_id}; cache and active slots unchanged."
-            )
-
-        if not needs_load and not is_lru_worker:
+            raise RuntimeError(f"Peer EP rank failed while loading LoRA {adapter_id}; cache unchanged.")
+        if not needs_load and not is_lru_w:
             return False
-
         with gpu_sync_allowed():
             if needs_load:
                 assert lora is not None
-                if is_lru_worker:
-                    self.adapter_manager.remove_adapter(lora.id)
-                    if is_lru_mgr and len(self.adapter_manager) + 1 > self.adapter_manager.capacity:
-                        self.adapter_manager.remove_oldest_adapter()
-                self.adapter_manager._registered_adapters[lora.id] = lora
-                loaded = True
-                target_id = lora.id
+                if is_lru_w:
+                    am.remove_adapter(lora.id)
+                    if is_lru_m and len(am) + 1 > am.capacity:
+                        am.remove_oldest_adapter()
+                am._registered_adapters[lora.id] = lora
+                loaded, target_id = True, lora.id
             else:
-                loaded = self.adapter_manager.get_adapter(adapter_id) is not None
-                target_id = adapter_id
+                loaded, target_id = am.get_adapter(adapter_id) is not None, adapter_id
             try:
-                self.adapter_manager.activate_adapter(target_id)
+                am.activate_adapter(target_id)
             except Exception:
                 if needs_load:
-                    self.adapter_manager.remove_adapter(target_id)
+                    am.remove_adapter(target_id)
                 raise
         return loaded
 
-
-@dataclass(eq=False, repr=False)
-class _EPMoEApplyAdaptersGuard:
-    """Apply batch LoRA requests in deterministic lora_int_id order across EP ranks."""
-
-    orig_apply_adapters: Callable
-    lora_manager: Any
-
-    def __call__(self, lora_requests: set[Any]) -> None:
+    def apply_adapters(self, lora_requests: set[Any]) -> None:
+        """Apply batch LoRA requests in deterministic lora_int_id order across EP ranks."""
         from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 
-        loras_map = {getattr(req, "lora_int_id", getattr(req, "adapter_id", 0)): req for req in lora_requests if req}
-        ordered = [loras_map[req_id] for req_id in sorted(loras_map)]
-        adapter_manager = self.lora_manager._adapter_manager
-        requested_ids = set(loras_map)
-        pinned_ids = set(getattr(adapter_manager._active_adapters, "pinned_items", ()))
-        if len(requested_ids | pinned_ids) > adapter_manager.lora_slots:
-            raise RuntimeError(
-                f"Number of requested LoRAs ({len(requested_ids)}) plus pinned active LoRAs "
-                f"({len(pinned_ids - requested_ids)}) is greater than the number of GPU LoRA slots "
-                f"({adapter_manager.lora_slots})."
-            )
-        if not isinstance(self.lora_manager, LRUCacheWorkerLoRAManager):
-            for adapter_id in sorted(self.lora_manager.list_adapters() - requested_ids):
-                self.lora_manager.remove_adapter(adapter_id)
-            for req in ordered:
-                req_id = getattr(req, "lora_int_id", getattr(req, "adapter_id", 0))
-                if req_id not in self.lora_manager.list_adapters():
-                    self.lora_manager.add_adapter(req)
-            return
+        lm, am = self.lora_manager, self.adapter_manager
+        loras_map = {getattr(r, "lora_int_id", getattr(r, "adapter_id", 0)): r for r in lora_requests if r}
+        ordered, req_ids = [loras_map[rid] for rid in sorted(loras_map)], set(loras_map)
+        pinned_ids = set(getattr(am._active_adapters, "pinned_items", ()))
+        if len(req_ids | pinned_ids) > am.lora_slots:
+            n_req, n_pin = len(req_ids), len(pinned_ids - req_ids)
+            raise RuntimeError(f"Requested ({n_req}) + pinned ({n_pin}) LoRAs exceed GPU slots ({am.lora_slots}).")
+        if not isinstance(lm, LRUCacheWorkerLoRAManager):
+            for aid in sorted(lm.list_adapters() - req_ids):
+                lm.remove_adapter(aid)
+        existing = set() if isinstance(lm, LRUCacheWorkerLoRAManager) else lm.list_adapters()
         for req in ordered:
-            self.lora_manager.add_adapter(req)
+            if getattr(req, "lora_int_id", getattr(req, "adapter_id", 0)) not in existing:
+                lm.add_adapter(req)
+
+    @classmethod
+    def install(cls, lora_manager: Any, adapter_manager: Any) -> None:
+        if isinstance(getattr(lora_manager, "_ascend_ep_lora_coordinator", None), cls):
+            return
+        orig_merge = getattr(adapter_manager, "_create_merged_loras_inplace", None)
+        coord = cls(lora_manager, adapter_manager, orig_merge if callable(orig_merge) else None)
+        lora_manager._ascend_ep_lora_coordinator = coord
+        for target, attr, fn in (
+            (adapter_manager, "_create_merged_loras_inplace", coord.merge_loras),
+            (adapter_manager, "activate_adapter", coord.activate_adapter),
+            (lora_manager, "add_adapter", coord.add_adapter),
+            (lora_manager, "_apply_adapters", coord.apply_adapters),
+        ):
+            if callable(getattr(target, attr, None)):
+                setattr(target, attr, fn)
 
 
-def _rebind_aliased_moe_gates(adapter_manager) -> None:
+def _rebind_aliased_moe_gates(model: nn.Module, base_to_wrapped: dict[int, BaseLayerWithLoRA]) -> None:
     """Re-bind MoERunner.gate aliases when the owning MoE module's gate was wrapped for LoRA."""
-    model = getattr(adapter_manager, "model", None)
-    wrapped_modules = getattr(adapter_manager, "modules", None) or {}
-    if model is None or not wrapped_modules or not callable(getattr(model, "modules", None)):
-        return
-    base_to_wrapped = {
-        id(wrapper.base_layer): wrapper
-        for wrapper in wrapped_modules.values()
-        if isinstance(wrapper, BaseLayerWithLoRA) and hasattr(wrapper, "base_layer")
-    }
-    if not base_to_wrapped:
-        return
-    moe_cls = maybe_get_oot_by_class(MoERunner)
-    moe_types = (MoERunner,) if moe_cls is MoERunner else (MoERunner, moe_cls)
+    moe_types = _oot_types(MoERunner)
     for module in model.modules():
         target = module.base_layer if isinstance(module, AscendFusedMoEWithLoRA) else module
         if not isinstance(target, moe_types):
@@ -794,79 +586,45 @@ def install_dp_moe_lora_load_guard(lora_manager) -> None:
     adapter_manager = getattr(lora_manager, "_adapter_manager", None)
     if adapter_manager is None:
         return
-    model = getattr(adapter_manager, "model", None)
+    model, wrapped = getattr(adapter_manager, "model", None), getattr(adapter_manager, "modules", None) or {}
     if model is not None:
         configure_deepseek_v41_lora_model(model)
-    _rebind_aliased_moe_gates(adapter_manager)
-    rebind_dsa_projection_layers(adapter_manager)
-
-    if _has_ep_moe_lora_modules(adapter_manager):
-        orig_merge = getattr(adapter_manager, "_create_merged_loras_inplace", None)
-        if callable(orig_merge) and not isinstance(orig_merge, _EmptyLocalEPMergeGuard):
-            adapter_manager._create_merged_loras_inplace = _EmptyLocalEPMergeGuard(orig_merge)
-        orig_activate = getattr(adapter_manager, "activate_adapter", None)
-        if callable(orig_activate) and not isinstance(orig_activate, _EPMoEActivateAdapterGuard):
-            adapter_manager.activate_adapter = _EPMoEActivateAdapterGuard(
-                orig_activate,
-                adapter_manager,
-                device=getattr(lora_manager, "device", None),
-            )
-        orig_add_adapter = getattr(lora_manager, "add_adapter", None)
-        if callable(orig_add_adapter) and not isinstance(orig_add_adapter, _EPMoEAddAdapterGuard):
-            lora_manager.add_adapter = _EPMoEAddAdapterGuard(
-                orig_add_adapter,
-                lora_manager,
-                adapter_manager,
-                device=getattr(lora_manager, "device", None),
-            )
-        orig_apply = getattr(lora_manager, "_apply_adapters", None)
-        if callable(orig_apply) and not isinstance(orig_apply, _EPMoEApplyAdaptersGuard):
-            lora_manager._apply_adapters = _EPMoEApplyAdaptersGuard(orig_apply, lora_manager)
-
-    orig_load_adapter = getattr(lora_manager, "_load_adapter", None)
-    if not callable(orig_load_adapter) or isinstance(orig_load_adapter, _DPMoELoadGuard):
+        if wrapped and callable(getattr(model, "modules", None)):
+            base_to_wrapped = {
+                id(w.base_layer): w
+                for w in wrapped.values()
+                if isinstance(w, BaseLayerWithLoRA) and hasattr(w, "base_layer")
+            }
+            if base_to_wrapped:
+                _rebind_aliased_moe_gates(model, base_to_wrapped)
+                rebind_dsa_projection_layers(adapter_manager, base_to_wrapped=base_to_wrapped)
+    if any(isinstance(m, AscendFusedMoEWithLoRA) and m.use_ep for m in wrapped.values()):
+        _EPMoELoRACoordinator.install(lora_manager, adapter_manager)
+    orig_load = getattr(lora_manager, "_load_adapter", None)
+    if not callable(orig_load) or isinstance(orig_load, _AscendLoRALoadGuard):
         return
-    dp_size, prefixes = _collect_skipped_dp_moe_prefixes(adapter_manager)
-    skipped_unsupported_modules = _collect_skipped_unsupported_lora_modules(adapter_manager)
-    if (dp_size <= 1 or not prefixes) and not skipped_unsupported_modules:
-        return
-    lora_manager._load_adapter = _DPMoELoadGuard(
-        orig_load_adapter,
-        adapter_manager,
-        (dp_size, prefixes),
-        skipped_unsupported_modules=skipped_unsupported_modules,
-    )
+    dp_info, unsupported = _collect_skipped_lora_exclusions(adapter_manager)
+    if (dp_info[0] > 1 and dp_info[1]) or unsupported:
+        lora_manager._load_adapter = _AscendLoRALoadGuard(orig_load, dp_info, unsupported)
 
 
 def _guard_upstream_lora_class(cls: object) -> object:
     """Wrap upstream linear LoRA classes so unsupported projections stay unwrapped."""
-    if not isinstance(cls, type) or not issubclass(cls, BaseLinearLayerWithLoRA):
-        return cls
-    if cls.__module__.startswith("vllm_ascend."):
-        return cls
-    if getattr(cls, "_ascend_unsupported_lora_guarded", False):
+    if (
+        not isinstance(cls, type)
+        or not issubclass(cls, BaseLinearLayerWithLoRA)
+        or cls.__module__.startswith("vllm_ascend.")
+        or getattr(cls, "_ascend_unsupported_lora_guarded", False)
+    ):
         return cls
 
-    def can_replace_layer(
-        sub_cls: type[BaseLinearLayerWithLoRA],
-        source_layer: nn.Module,
-        lora_config: LoRAConfig,
-        packed_modules_list: list,
-        model_config: PretrainedConfig | None = None,
-        **kwargs,
-    ) -> bool:
-        if _get_unsupported_lora_module_reason(source_layer, lora_config) is not None:
+    def can_replace_layer(sub_cls, *args, **kwargs) -> bool:
+        source_layer = kwargs.get("source_layer", args[0] if args else None)
+        lora_config = kwargs.get("lora_config", args[1] if len(args) > 1 else None)
+        if source_layer is not None and _get_unsupported_lora_module_reason(source_layer, lora_config) is not None:
             return False
-        # Delegate descriptor binding to Python, including the actual subclass.
-        return bool(
-            super(guarded_cls, sub_cls).can_replace_layer(  # type: ignore[arg-type]
-                source_layer=source_layer,
-                lora_config=lora_config,
-                packed_modules_list=packed_modules_list,
-                model_config=model_config,
-                **kwargs,
-            )
-        )
+        parent: Any = super(guarded_cls, sub_cls)  # type: ignore[arg-type]
+        return bool(parent.can_replace_layer(*args, **kwargs))
 
     guarded_cls = type(
         f"_AscendGuarded{cls.__name__}",
@@ -891,23 +649,15 @@ def refresh_all_lora_classes():
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
     )
-    # Exclude GPU FusedMoE wrappers so skipping MoE wrapping on DP > 1 never falls back to GPU classes,
-    # and wrap upstream linear fallback wrappers with guards for unsupported projections.
-    excluded_classes = (*ascend_classes, FusedMoEWithLoRA, FusedMoE3DWithLoRA)
-    existing_classes: list[object] = []
-    seen: set[object] = set(excluded_classes)
+    # Exclude GPU FusedMoE wrappers and guard upstream linear fallbacks.
+    seen: set[object] = {*ascend_classes, FusedMoEWithLoRA, FusedMoE3DWithLoRA}
+    existing = []
     for cls in vllm.lora.utils._all_lora_classes:
-        if cls in seen:
-            continue
-        mapped = _guard_upstream_lora_class(cls)
-        if mapped in seen:
-            continue
-        seen.add(mapped)
-        existing_classes.append(mapped)
-    vllm.lora.utils._all_lora_classes = (
-        *ascend_classes,
-        *existing_classes,
-    )
+        mapped = _guard_upstream_lora_class(cls) if cls not in seen else cls
+        if mapped not in seen:
+            seen.add(mapped)
+            existing.append(mapped)
+    vllm.lora.utils._all_lora_classes = (*ascend_classes, *existing)
 
 
 def register_lora_wrappers(*wrappers: type[BaseLayerWithLoRA]) -> None:

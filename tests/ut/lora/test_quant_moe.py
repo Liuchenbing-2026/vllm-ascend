@@ -447,10 +447,13 @@ def test_w4a8_lora_boundaries_bf16_overflow_situ_and_apply() -> None:
     m = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
     m.use_expert_weight_list, m.is_per_channel_weight = False, True
     seen, exp_out, ctx = [], torch.ones(2, 4, dtype=torch.bfloat16), SimpleNamespace(use_ep=False)
-    comm = SimpleNamespace(
-        fused_experts=lambda *, fused_experts_input, **_: (seen.append(fused_experts_input.lora_context), exp_out)[1]
-    )
-    ld = {"ascend_expert_map": None, "global_redundant_expert_num": 0, "ascend_mc2_mask": None}
+
+    def _fe(*, fused_experts_input, **_):
+        seen.append(fused_experts_input.lora_context)
+        return exp_out
+
+    comm = SimpleNamespace(fused_experts=_fe)
+    ld: dict[str, Any] = {"ascend_expert_map": None, "global_redundant_expert_num": 0, "ascend_mc2_mask": None}
     ld |= {"apply_router_weight_on_input": False, "ascend_pertoken_scale": None, "activation": "silu"}
     lyr, x_bf = SimpleNamespace(**ld, _ascend_moe_lora_context=ctx), torch.randn(2, 4, dtype=torch.bfloat16)
     with patch("vllm_ascend.quantization.methods.w4a8.w4a8._EXTRA_CTX", SimpleNamespace(moe_comm_method=comm)):

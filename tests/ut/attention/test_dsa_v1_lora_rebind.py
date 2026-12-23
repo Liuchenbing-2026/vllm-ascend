@@ -98,15 +98,18 @@ def test_rebind_tagging_wo_a_w8_prequant_wo_b_no_bypass_and_flashmla_guards(monk
     q, qr, sc = ip._mla_prolog_single_stream(o28, o24, z24, None, None, False)
     assert (sc, qr.dtype, tuple(q.shape)) == (None, bf, (2, 2, 8))
 
-    cop = SimpleNamespace(apply_into=MagicMock(side_effect=AssertionError("bypass")))
-    wo_b = _wrap(custom_op=cop, forward=MagicMock(side_effect=lambda t: t + 3.0))
-    ib = _impl(1)
-    ib.wo_b, ib._wo_a_bmm = wo_b, MagicMock(side_effect=lambda t: t)
-    assert not ib._can_bypass_module_call(wo_b)
-    torch.testing.assert_close(ib._forward_o_proj(torch.ones(2, 1, 4), torch.zeros(2, 4)), torch.full((2, 4), 4.0))
+    class _WoBLoRA(BaseLayerWithLoRA):
+        forward = lambda self, t: t + 3.0  # type: ignore[assignment]
 
+    wo_b = object.__new__(_WoBLoRA)
+    torch.nn.Module.__init__(wo_b)
+    object.__setattr__(wo_b, "custom_op", SimpleNamespace(apply_into=MagicMock(side_effect=AssertionError("bypass"))))
+    ib = _impl(1)
+    ib.wo_b, ib._wo_a_bmm = wo_b, MagicMock(side_effect=lambda t: t)  # type: ignore[method-assign]
+    assert "forward" not in vars(wo_b) and not ib._can_bypass_module_call(wo_b)
+    torch.testing.assert_close(ib._forward_o_proj(torch.ones(2, 1, 4), torch.zeros(2, 4)), torch.full((2, 4), 4.0))
     io = _impl(2)
-    io.wo_b, io._wo_a_bmm = _wrap(), MagicMock(side_effect=lambda t: t)
+    io.wo_b, io._wo_a_bmm = _wrap(), MagicMock(side_effect=lambda t: t)  # type: ignore[method-assign]
     io._oproj_send_buf = io._oproj_recv_buf = torch.zeros(2, 2, 1, 2)
     monkeypatch.setattr(f"{DSA_MOD}.oproj_tp_enable", lambda: True)
     monkeypatch.setattr(f"{DSA_MOD}.get_otp_group", lambda: SimpleNamespace(world_size=2, device_group=None))
@@ -119,11 +122,8 @@ def test_rebind_tagging_wo_a_w8_prequant_wo_b_no_bypass_and_flashmla_guards(monk
     fl.multistream_dsv4_dsa_overlap, fl.role = True, SimpleNamespace(is_index_source=True)
     idx = SimpleNamespace(wq_b=plain(), weights_proj=plain(), fused_prologue_qw=object())
     al_d = {"wq_a": _wrap(), "wq_b": plain(), "wkv": plain(), "packed_qkv_weight": torch.ones(2, 2)}
-    al, z2, h2 = (
-        SimpleNamespace(**al_d, flashmla_prefill_qkv=True, indexer=idx),
-        torch.zeros(2, dtype=torch.long),
-        torch.ones(2, 4, dtype=bf),
-    )
+    al = SimpleNamespace(**al_d, flashmla_prefill_qkv=True, indexer=idx)
+    z2, h2 = torch.zeros(2, dtype=torch.long), torch.ones(2, 4, dtype=bf)
     mk_m = lambda p, d: SimpleNamespace(
         swa=SimpleNamespace(num_prefills=p, num_decodes=d, num_actual_reqs=p + d, num_reqs=p + d), positions=z2
     )

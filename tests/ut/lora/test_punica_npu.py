@@ -766,15 +766,11 @@ def test_lora_linear_matmul_suppresses_overflowing_inactive_rows(
     b0, b1 = torch.full((1, 1, 3, 2), 0.5, dtype=fp16), torch.full((1, 1, 2, 2), 0.25, dtype=fp16)
     d0 = ((x.to(fp16) @ a0[0, 0].T) * 0.5) @ b0[0, 0].T
     if layout == "single":
-        y_base, sl, la, lb, pa, pb, exp = (
-            torch.arange(1, 10, dtype=x_dtype).reshape(3, 3),
-            (3,),
-            (a0,),
-            (b0,),
-            None,
-            None,
-            d0,
-        )
+        y_base = torch.arange(1, 10, dtype=x_dtype).reshape(3, 3)
+        sl: tuple[int, ...] = (3,)
+        la: tuple[torch.Tensor, ...] = (a0,)
+        lb: tuple[torch.Tensor, ...] = (b0,)
+        pa, pb, exp = None, None, d0
     else:
         y_base, sl, la, lb = torch.arange(1, 16, dtype=x_dtype).reshape(3, 5), (3, 2), (a0, a1), (b0, b1)
         pa = torch.cat((a0, a1), dim=2) if layout == "packed" else None

@@ -805,7 +805,8 @@ class _TwoRankEP:
     """Two-thread MAX all_reduce harness asserting op, shape agreement, and no deadlock."""
 
     def __init__(self) -> None:
-        self._bar, self._pending, self._lock, self.calls = threading.Barrier(2, timeout=5.0), [], threading.Lock(), 0
+        self._bar, self._lock, self.calls = threading.Barrier(2, timeout=5.0), threading.Lock(), 0
+        self._pending: list[torch.Tensor] = []
         self.ep_group = SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)
 
     def all_reduce(self, tensor: torch.Tensor, op=None, group=None) -> None:
@@ -846,10 +847,9 @@ class _TwoRankEP:
 
     def patch_dist(self) -> ExitStack:
         stack = ExitStack()
-        for mod in (_FM, "vllm_ascend.lora.utils"):
-            stack.enter_context(patch(f"{mod}.torch.distributed.is_initialized", return_value=True))
-            stack.enter_context(patch(f"{mod}.get_ep_group", return_value=self.ep_group))
-            stack.enter_context(patch(f"{mod}.torch.distributed.all_reduce", side_effect=self.all_reduce))
+        stack.enter_context(patch(f"{_FM}.torch.distributed.is_initialized", return_value=True))
+        stack.enter_context(patch(f"{_FM}.get_ep_group", return_value=self.ep_group))
+        stack.enter_context(patch(f"{_FM}.torch.distributed.all_reduce", side_effect=self.all_reduce))
         return stack
 
 
@@ -857,7 +857,7 @@ def _ep_workers(*, use_lru=True, ml=1, mcpu=2, linears=False, fail_load=None, fa
     moes, fail_ids, plan = [], fail_load or set(), fail_lin or {}
     m_cls = LRUCacheLoRAModelManager if use_lru else LoRAModelManager
     w_cls = LRUCacheWorkerLoRAManager if use_lru else WorkerLoRAManager
-    ws, lins = [], []
+    ws, lin_pairs = [], []
     with (
         patch(f"{_FM}._assert_ascend_moe_lora_supported"),
         patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
@@ -884,7 +884,7 @@ def _ep_workers(*, use_lru=True, ml=1, mcpu=2, linears=False, fail_load=None, fa
                     return SimpleNamespace(slots=sl, set_lora=_s, reset_lora=lambda i: sl.__setitem__(i, 0))
 
                 pre, post = _mk_lin("pre"), _mk_lin("post")
-                lins.append((pre, post))
+                lin_pairs.append((pre, post))
                 mods = {"model.layers.0.self_attn.wq_a": pre, **mods, "model.layers.0.self_attn.wo_b": post}
             lcfg = SimpleNamespace(
                 max_expert_lora_rank=None, fully_sharded_loras=False, max_cpu_loras=mcpu, max_loras=ml
@@ -920,7 +920,7 @@ def _ep_workers(*, use_lru=True, ml=1, mcpu=2, linears=False, fail_load=None, fa
             wm = _W(rank, mgr)
             install_dp_moe_lora_load_guard(wm)
             ws.append(wm)
-    return ws, moes, lins
+    return ws, moes, lin_pairs
 
 
 def test_moe_lora_predicates_eligibility_and_routing() -> None:
@@ -946,10 +946,10 @@ def test_moe_lora_predicates_eligibility_and_routing() -> None:
         cu = make_lora_ctx(
             ep_rank=1, ep_size=2, global_num_experts=5, local_num_experts=2, expert_map=emap, top_k=2, tokens=[0, 1]
         )
-        ue, ul = _recover_moe_lora_routing_allgather(
+        uneven_exp, uneven_lora = _recover_moe_lora_routing_allgather(
             cu, torch.tensor([-1, 0, 1, -1], dtype=torch.int32), torch.tensor([[2, 3], [4, 0]])
         )
-        assert ue[:2].tolist() == [0, 1] and ul.tolist() == [0, 1, -1, -1]
+        assert uneven_exp[:2].tolist() == [0, 1] and uneven_lora.tolist() == [0, 1, -1, -1]
     z, o1, e2 = torch.zeros(2, 4), torch.ones(1, dtype=torch.bool), torch.zeros(2, dtype=torch.long)
     a2, b2 = (torch.zeros(1, 2, 2, 4),), (torch.zeros(1, 2, 4, 2),)
     with pytest.raises(NotImplementedError, match="fully_sharded_loras"):
@@ -1022,11 +1022,13 @@ def test_ep_slot_sync_worker_lifecycle_rollback_ordering_and_pinning() -> None:
             assert all(not m._ep_lora_slots and m.adapter_enabled[0] == 0 for m in mx)
             assert all(lp[0].slots == [0] and lp[1].slots == [0] for lp in lx)
             if lru and layer == "post":
-                assert ep.add(wx, r1) == [None, None]
-                plan[layer].add(1)
-                assert all(isinstance(e, RuntimeError) for e in ep.add(wx, r1_in)) and not mx[0]._ep_lora_slots
-                plan[layer].discard(1)
-                assert ep.add(wx, r1) == [None, None] and ep.add(wx, r3) == [None, None] and ids(wx) == [[3], [3]]
+                for req in (r1, r1_in):
+                    plan[layer].add(1)
+                    assert all(isinstance(e, RuntimeError) for e in ep.add(wx, req)) and not mx[0]._ep_lora_slots
+                    assert ids(wx) == [[None], [None]]
+                    plan[layer].discard(1)
+                    assert ep.add(wx, r1) == [None, None]
+                assert ep.add(wx, r3) == [None, None] and ids(wx) == [[3], [3]]
 
         # 3. Deterministic ordering + pinned slot fail-fast, partial eviction/rollback & batch capacity.
         wo, _, _ = _ep_workers(ml=2, mcpu=3)

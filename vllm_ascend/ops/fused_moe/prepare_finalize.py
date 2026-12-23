@@ -166,17 +166,18 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         self.replace_allreduce = replace_allreduce
         if self.lora_context is not None:
             assert_moe_lora_dp1_supported(self.moe_config.dp_size)
+        exchange_lora = should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type)
 
         padded_hidden_states_shape = hidden_states.shape
         if self.replace_allreduce:
-            if should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type):
+            if exchange_lora:
                 self.lora_context.split_lora_indices = slice_ep_sp_lora_indices(
                     self.lora_context, hidden_states.shape[0], self.tp_size, self.tp_rank, hidden_states.device
                 )
         else:
             self.num_tokens, _ = hidden_states.shape
             pad_size = self.tp_size - self.num_tokens  # Pad to TP size (cyclic)
-            if should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type):
+            if exchange_lora:
                 prepare_lora_indices(
                     self.lora_context,
                     num_tokens=self.num_tokens,
@@ -569,13 +570,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(pertoken_scale)
 
         if should_gather_allgather_lora_indices(self.lora_context):
-            lora_indices = slice_ep_sp_lora_indices(
-                self.lora_context,
-                local_sp_tokens,
-                get_tensor_model_parallel_world_size(),
-                get_tensor_model_parallel_rank(),
-                device,
-            )
+            tp_size, tp_rank = get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank()
+            lora_indices = slice_ep_sp_lora_indices(self.lora_context, local_sp_tokens, tp_size, tp_rank, device)
             self.lora_context.gathered_lora_indices = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(lora_indices)
 
         return MoEPrepareOutput(
@@ -612,11 +608,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
         lora_indices: torch.Tensor | None = (
-            slice_local_lora_indices(
-                self.lora_context,
-                num_tokens=hidden_states.shape[0],
-                device=hidden_states.device,
-            )
+            slice_local_lora_indices(self.lora_context, num_tokens=hidden_states.shape[0], device=hidden_states.device)
             if self.moe_config.pcp_size > 1 and should_gather_allgather_lora_indices(self.lora_context)
             else None
         )
