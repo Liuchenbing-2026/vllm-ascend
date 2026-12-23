@@ -3,7 +3,8 @@ import os
 import subprocess
 import sys
 import textwrap
-from contextlib import nullcontext
+import threading
+from contextlib import ExitStack, nullcontext
 from dataclasses import fields, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -11,16 +12,18 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.config import LoRAConfig, set_current_vllm_config
-from vllm.lora.layers import LoRAMapping
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
+from vllm.lora.lora_model import LoRAModel
+from vllm.lora.model_manager import AdapterLRUCache, LoRAModelManager, LRUCacheLoRAModelManager
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
-from vllm.model_executor.custom_op import maybe_get_oot_by_class
-from vllm.model_executor.layers.fused_moe import MoERunner
+from vllm.lora.request import LoRARequest
+from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 
+from tests.ut.lora.lora_test_utils import make_lora_ctx
 from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
@@ -29,7 +32,6 @@ from vllm_ascend.lora.fused_moe import (
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
     all2all_lora_indices,
-    assert_moe_lora_dp1_supported,
     has_collective_moe_lora,
     has_lora,
     has_moe_lora,
@@ -39,13 +41,13 @@ from vllm_ascend.lora.fused_moe import (
     prepare_lora_indices,
     preprocess_lora_indices,
     reset_lora_indices,
-    should_exchange_all2all_lora_indices,
     should_gather_allgather_lora_indices,
     should_use_unfused_quant_moe_for_lora,
     slice_local_lora_indices,
     sync_lora_context,
 )
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard
 from vllm_ascend.quantization.quant_type import QuantType
 
 
@@ -799,1010 +801,249 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
 _FM = "vllm_ascend.lora.fused_moe"
 
 
-def _lctx(no_lora=False, active=None, loaded=None, ep_slots=None, use_ep=True, rep=True, **kw):
-    pw = SimpleNamespace(no_lora=no_lora, active_lora_slots=set() if active is None else active)
-    if "token_lora_indices" in kw:
-        pw.token_lora_indices = kw.pop("token_lora_indices")
-    return SimpleNamespace(
-        punica_wrapper=pw,
-        layer_lora_slots=set() if loaded is None else loaded,
-        ep_lora_slots=ep_slots,
-        use_ep=use_ep,
-        replicated_batch=rep,
-        **kw,
-    )
+class _TwoRankEP:
+    """Two-thread MAX all_reduce harness asserting op, shape agreement, and no deadlock."""
+
+    def __init__(self) -> None:
+        self._bar, self._pending, self._lock, self.calls = threading.Barrier(2, timeout=5.0), [], threading.Lock(), 0
+        self.ep_group = SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)
+
+    def all_reduce(self, tensor: torch.Tensor, op=None, group=None) -> None:
+        assert op in (None, torch.distributed.ReduceOp.MAX)
+        with self._lock:
+            self._pending.append(tensor)
+            self.calls += 1
+        if self._bar.wait() == 0:
+            assert self._pending[0].shape == self._pending[1].shape
+            merged = torch.maximum(self._pending[0], self._pending[1])
+            for t in self._pending:
+                t.copy_(merged)
+            self._pending.clear()
+        self._bar.wait()
+
+    def run(self, fn0, fn1) -> list[Exception | None]:
+        errs: list[Exception | None] = [None, None]
+
+        def _go(i: int, fn) -> None:
+            try:
+                fn()
+            except Exception as exc:
+                errs[i] = exc
+
+        ts = [threading.Thread(target=_go, args=(i, fn)) for i, fn in enumerate((fn0, fn1))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=5.0)
+            assert not t.is_alive(), "EP collective deadlocked"
+        return errs
+
+    def add(self, ws, req):
+        return self.run(lambda: ws[0].add_adapter(req), lambda: ws[1].add_adapter(req))
+
+    def apply(self, ws, r0, r1=None):
+        return self.run(lambda: ws[0]._apply_adapters(r0), lambda: ws[1]._apply_adapters(r0 if r1 is None else r1))
+
+    def patch_dist(self) -> ExitStack:
+        stack = ExitStack()
+        for mod in (_FM, "vllm_ascend.lora.utils"):
+            stack.enter_context(patch(f"{mod}.torch.distributed.is_initialized", return_value=True))
+            stack.enter_context(patch(f"{mod}.get_ep_group", return_value=self.ep_group))
+            stack.enter_context(patch(f"{mod}.torch.distributed.all_reduce", side_effect=self.all_reduce))
+        return stack
 
 
-def test_moe_lora_predicates_dp_guards_and_can_replace_layer() -> None:
-    for act, load, exp in (({0}, {0}, True), ({1}, {0}, False), ({1}, set(), False)):
-        assert has_moe_lora(_lctx(False, act, load)) is exp
-    assert not has_moe_lora(_lctx(True, set(), {0}))
-    assert_moe_lora_dp1_supported(1)
-    with (
-        patch(f"{_FM}.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
-        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
-        pytest.raises(NotImplementedError, match="data_parallel_size > 1"),
-    ):
-        AscendFusedMoEWithLoRA(_make_base_layer(dp_size=2, use_ep=True))
-
-    t1 = torch.tensor([0])
-    dp2 = _lctx(
-        False,
-        {0},
-        {0},
-        rep=False,
-        top_k=1,
-        local_num_experts=1,
-        token_lora_indices=t1,
-        gathered_lora_indices=t1,
-        exchanged_lora_indices=t1,
-    )
-    dp2_no_ep = _lctx(False, {0}, {0}, use_ep=False, rep=False, top_k=1, local_num_experts=1, token_lora_indices=t1)
-    for fn, args in (
-        (has_moe_lora, (dp2,)),
-        (should_exchange_all2all_lora_indices, (dp2, QuantType.W8A8)),
-        (should_gather_allgather_lora_indices, (dp2,)),
-        (should_use_unfused_quant_moe_for_lora, (dp2, QuantType.W4A8)),
-        (lambda c: slice_local_lora_indices(c, num_tokens=2), (dp2,)),
-        (_recover_moe_lora_routing_allgather, (dp2_no_ep, t1, torch.tensor([[0]]))),
-        (_recover_moe_lora_routing_all2all, (dp2, torch.tensor([1]))),
-    ):
-        with pytest.raises(NotImplementedError, match="data_parallel_size > 1"):
-            fn(*args)
-    with pytest.raises(ValueError, match="cross-DP"):
-        _recover_moe_lora_routing_allgather(dp2, t1, torch.tensor([[0]]))
-
-    moe_cls, cfg = (
-        maybe_get_oot_by_class(MoERunner),
-        LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16),
-    )
-    for dp_size, expected in ((1, True), (2, False)):
-        layer = object.__new__(moe_cls)
-        torch.nn.Module.__init__(layer)
-        layer.moe_config = SimpleNamespace(dp_size=dp_size)
-        assert AscendFusedMoEWithLoRA.can_replace_layer(layer, cfg, ["w1", "w3"], None) is expected
-        assert AscendFusedMoE3DWithLoRA.can_replace_layer(layer, cfg, ["w13"], None) is expected
-
-
-def test_all2all_unfused_allgather_slicing_and_ep_routing() -> None:
-    for ctx, qt, ee, eu, eg in (
-        (None, None, False, False, False),
-        (_lctx(True, set(), set()), QuantType.W4A8, False, False, False),
-        (_lctx(True, set(), {0}), QuantType.W4A8, False, True, True),
-        (_lctx(True, set(), {0}), QuantType.W4A8MXFP, False, False, True),
-        (_lctx(False, {0}, {0}), QuantType.W8A8, True, True, True),
-    ):
-        assert should_exchange_all2all_lora_indices(ctx, quant_type=qt) is ee
-        assert should_gather_allgather_lora_indices(ctx) is eg
-        if qt is not None:
-            assert should_use_unfused_quant_moe_for_lora(ctx, qt) is eu
-    with (
-        patch(f"{_FM}.is_forward_context_available", return_value=True),
-        patch(f"{_FM}.get_forward_context", return_value=SimpleNamespace(capturing=True)),
-    ):
-        empty_c = _lctx(True, set(), set())
-        assert should_use_unfused_quant_moe_for_lora(empty_c, QuantType.W4A8)
-        assert should_gather_allgather_lora_indices(empty_c)
-
-    z = torch.empty((0,), dtype=torch.long)
-    e_ctx = SimpleNamespace(
-        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0])),
-        split_lora_indices=z,
-        exchanged_lora_indices=z,
-    )
-    prepare_lora_indices(e_ctx, num_tokens=3, pad_size=1, tp_size=1, tp_rank=0)
-    assert e_ctx.split_lora_indices.tolist() == [0, -1, -1, -1]
-    e_ctx.split_lora_indices = z
-    with patch(f"{_FM}.torch.argsort") as m_sort:
-        preprocess_lora_indices(e_ctx, topk_ids=torch.empty((0, 2), dtype=torch.long), reversed_permutation_mapping=z)
-        postprocess_lora_indices(e_ctx, reversed_permutation_mapping=z)
-    m_sort.assert_not_called()
-    w2_ctx = SimpleNamespace(punica_wrapper=Mock(), split_lora_indices=torch.tensor([0]))
-    moe_lora_apply_w2(w2_ctx, down_out=torch.empty((0, 4)), silu_out=torch.empty((0, 4)), lora_routing=(z, z))
-    assert not hasattr(w2_ctx, "split_lora_indices") and not w2_ctx.punica_wrapper.add_lora_fused_moe.called
-
-    ep_e, ep_l = _recover_moe_lora_routing_allgather(
-        _lctx(ep_rank=1, local_num_experts=2, top_k=2, gathered_lora_indices=torch.tensor([-1, -1, 0, 1])),
-        torch.tensor([-1, 0, 1, -1, 2, -1, 3, 4], dtype=torch.int32),
-        torch.tensor([[0, 2], [3, 1], [2, 0], [3, 2]]),
-    )
-    assert ep_e[:5].tolist() == [0, 1, 0, 1, 0] and ep_l.tolist() == [-1, -1, 0, 1, 1, -1, -1, -1]
-
-
-def _ep_slot_wrappers() -> list[AscendFusedMoEWithLoRA]:
-    wrappers = []
+def _ep_workers(*, use_lru=True, ml=1, mcpu=2, linears=False, fail_load=None, fail_lin=None):
+    moes, fail_ids, plan = [], fail_load or set(), fail_lin or {}
+    m_cls = LRUCacheLoRAModelManager if use_lru else LoRAModelManager
+    w_cls = LRUCacheWorkerLoRAManager if use_lru else WorkerLoRAManager
+    ws, lins = [], []
     with (
         patch(f"{_FM}._assert_ascend_moe_lora_supported"),
         patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
     ):
         for rank in (0, 1):
             base = _make_base_layer(use_ep=True)
-            base.moe_config.moe_parallel_config.ep_rank = rank
-            base.set_lora_context = Mock()
-            wrappers.append(AscendFusedMoEWithLoRA(base))
-    return wrappers
+            base.moe_config.moe_parallel_config.ep_rank, base.set_lora_context = rank, Mock()
+            moe = AscendFusedMoEWithLoRA(base)
+            moe.adapter_enabled = torch.zeros(ml + 1, dtype=torch.int)
+            moes.append(moe)
+            mgr = object.__new__(m_cls)
+            mods: dict = {"model.layers.0.mlp.experts": moe}
+            if linears:
+
+                def _mk_lin(nm: str, r: int = rank):
+                    sl = [0] * ml
+
+                    def _s(idx, a, _b):
+                        v = int(a[0, 0].item())
+                        if r == 1 and v in plan.get(nm, set()):
+                            raise RuntimeError(f"{nm} boom {v}")
+                        sl[idx] = v
+
+                    return SimpleNamespace(slots=sl, set_lora=_s, reset_lora=lambda i: sl.__setitem__(i, 0))
+
+                pre, post = _mk_lin("pre"), _mk_lin("post")
+                lins.append((pre, post))
+                mods = {"model.layers.0.self_attn.wq_a": pre, **mods, "model.layers.0.self_attn.wo_b": post}
+            lcfg = SimpleNamespace(
+                max_expert_lora_rank=None, fully_sharded_loras=False, max_cpu_loras=mcpu, max_loras=ml
+            )
+            md = {"model": SimpleNamespace(named_modules=lambda: [], modules=lambda: []), "modules": mods}
+            md |= {"packed_modules": {}, "is_pooling_model": False, "lora_index_to_id": [None] * ml}
+            md |= {"_enable_mixed_moe_lora_format": False, "_enable_moe_shared_loras": False, "lora_config": lcfg}
+            md |= {"_is_non_gated_moe": False, "_registered_adapters": AdapterLRUCache(mcpu, mgr.deactivate_adapter)}
+            md |= {"_active_adapters": AdapterLRUCache(ml, mgr._deactivate_adapter)}
+            md |= {"_validate_moe_lora_format": lambda _l: None, "_slice_moe_lora_ep": lambda *_a: None}
+            mgr.__dict__.update(md, _get_lora_layer_weights=lambda lm, n: lm.loras.get(n))
+
+            class _W(w_cls):  # type: ignore[valid-type,misc]
+                def __init__(self, r, am):
+                    self.rank, self._adapter_manager, self.device = r, am, torch.device("cpu")
+
+                def _load_adapter(self, req):
+                    if self.rank == 1 and req.lora_int_id in fail_ids:
+                        raise ValueError(f"load failed {req.lora_int_id}")
+                    v = float(req.lora_int_id)
+                    mk = lambda: SimpleNamespace(
+                        lora_a=torch.full((2, 2), v), lora_b=torch.ones(2, 2), optimize=lambda: 0
+                    )
+                    loras = (
+                        {"model.layers.0.self_attn.wq_a": mk(), "model.layers.0.self_attn.wo_b": mk()}
+                        if linears
+                        else {}
+                    )
+                    if self.rank == 0:
+                        loras["model.layers.0.mlp.experts"] = mk()
+                    return LoRAModel(req.lora_int_id, 2, loras)
+
+            wm = _W(rank, mgr)
+            install_dp_moe_lora_load_guard(wm)
+            ws.append(wm)
+    return ws, moes, lins
 
 
-def test_ep_partial_expert_lora_sync_and_punica_bounds() -> None:
-    w0, w1 = _ep_slot_wrappers()
-    reduced: list[list[int]] = []
-
-    def _ar(t, op=None, group=None):
-        reduced.append(t.tolist())
-        t[0] = 1 if len(reduced) <= 2 else 0
-        t[1] = 0
-
+def test_moe_lora_predicates_eligibility_and_routing() -> None:
+    for act, load, exp in (({0}, {0}, True), ({1}, {0}, False), ({1}, set(), False)):
+        assert has_moe_lora(make_lora_ctx(active=act, loaded=load)) is exp
+    assert not has_moe_lora(make_lora_ctx(no_lora=True, loaded={0}))
     with (
-        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True),
-        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=lambda s, i, _a, _b: s.reset_lora(i)),
-        patch(f"{_FM}.torch.distributed.is_initialized", return_value=True),
-        patch(f"{_FM}.get_ep_group", return_value=SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)),
-        patch(f"{_FM}.torch.distributed.all_reduce", side_effect=_ar) as m_ar,
+        patch(f"{_FM}.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
+        pytest.raises(NotImplementedError, match="data_parallel_size > 1"),
     ):
-        w0.set_lora(0, [], [])
-        w1.reset_lora(0)
-        assert (
-            m_ar.call_count == 2
-            and reduced[:2] == [[1, 0], [0, 0]]
-            and w0._lora_slots == {0}
-            and not w1._lora_slots
-            and w0._ep_lora_slots == w1._ep_lora_slots == {0}
-        )
-        w0.reset_lora(0)
-        w1.reset_lora(0)
-        assert m_ar.call_count == 4 and not w0._ep_lora_slots and not w1._ep_lora_slots
-
-    r1 = _lctx(False, {0}, set(), {0}, token_lora_indices=torch.tensor([0, -1], dtype=torch.long))
-    assert (
-        not has_moe_lora(r1)
-        and has_collective_moe_lora(r1)
-        and should_use_unfused_quant_moe_for_lora(r1, QuantType.W4A8)
-    )
+        AscendFusedMoEWithLoRA(_make_base_layer(dp_size=2, use_ep=True))
+    with (
+        patch(f"{_FM}.is_forward_context_available", return_value=True),
+        patch(f"{_FM}.get_forward_context", return_value=SimpleNamespace(capturing=True)),
+    ):
+        ec = make_lora_ctx(no_lora=True)
+        assert should_use_unfused_quant_moe_for_lora(ec, QuantType.W4A8) and should_gather_allgather_lora_indices(ec)
+    r1 = make_lora_ctx(active={0}, ep_slots={0}, tokens=[0, -1])
+    assert not has_moe_lora(r1) and has_collective_moe_lora(r1)
     assert slice_local_lora_indices(r1, num_tokens=2).tolist() == [0, -1]
-
-    pw = object.__new__(PunicaWrapperNPU)
-    PunicaWrapperBase.__init__(pw, 8, 4, torch.device("cpu"))
-    pw._single_lora_mask, pw.bgmv_shrink, pw.bgmv_expand_slice = None, Mock(), Mock()
-    pw.update_metadata(LoRAMapping((0, 7, 0), (0, 7, 0), is_prefill=False), [7, 11], 2, 100)
-    assert pw.active_lora_slots == {0} and not pw.no_lora
-    pw.add_lora_fused_moe(
-        torch.zeros(4, 1),
-        torch.ones(4, 1),
-        (torch.ones(2, 4, 1, 1),),
-        (torch.ones(2, 4, 1, 1),),
-        expert_ids=torch.tensor([4, -1, 3, 0]),
-        token_lora_mapping=torch.tensor([0, 1, 1, 2]),
-        adapter_enabled=torch.ones(2, dtype=torch.bool),
-    )
-    assert pw.bgmv_shrink.call_args.args[3].tolist() == [-1, -1, 7, -1]
-
-
-def test_ep_lora_slot_sync_rolls_back_without_deadlock_on_single_rank_error() -> None:
-    import threading
-
-    wrappers = _ep_slot_wrappers()
-    for w in wrappers:
-        w._mock_weight_slot = {0: 0}
-
-    barrier = threading.Barrier(2, timeout=5.0)
-    pending: list[torch.Tensor] = []
-    lock = threading.Lock()
-    collective_calls = 0
-
-    def _two_rank_max(tensor: torch.Tensor, op=None, group=None) -> None:
-        nonlocal collective_calls
-        with lock:
-            pending.append(tensor)
-            collective_calls += 1
-        leader = barrier.wait()
-        if leader == 0:
-            merged = torch.maximum(pending[0], pending[1])
-            pending[0].copy_(merged)
-            pending[1].copy_(merged)
-            pending.clear()
-        barrier.wait()
-
-    def _fake_reset(self, index: int) -> None:
-        self._mock_weight_slot[index] = 0
-
-    def _fake_set(self, index: int, lora_a, lora_b) -> None:
-        self.reset_lora(index)
-        self._mock_weight_slot[index] = 1
-        if lora_a == "corrupt":
-            raise ValueError("malformed local expert tensor")
-
-    def _run_pair(fn0, fn1) -> list[Exception | None]:
-        errors: list[Exception | None] = [None, None]
-
-        def _worker(idx: int, fn) -> None:
-            try:
-                fn()
-            except Exception as exc:
-                errors[idx] = exc
-
-        t0 = threading.Thread(target=_worker, args=(0, fn0))
-        t1 = threading.Thread(target=_worker, args=(1, fn1))
-        t0.start()
-        t1.start()
-        t0.join(timeout=5.0)
-        t1.join(timeout=5.0)
-        assert not t0.is_alive() and not t1.is_alive(), "EP collective deadlocked"
-        return errors
-
-    with (
-        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True, side_effect=_fake_reset),
-        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=_fake_set),
-        patch(f"{_FM}.torch.distributed.is_initialized", return_value=True),
-        patch(f"{_FM}.get_ep_group", return_value=SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)),
-        patch(f"{_FM}.torch.distributed.all_reduce", side_effect=_two_rank_max),
-    ):
-        # A corrupt local set must roll back both a peer reset and a successful peer set.
-        for peer_op, expected_calls in (
-            (lambda: wrappers[1].reset_lora(0), 2),
-            (lambda: wrappers[1].set_lora(0, "ok", []), 4),
-        ):
-            errs = _run_pair(lambda: wrappers[0].set_lora(0, "corrupt", []), peer_op)
-            assert isinstance(errs[0], ValueError) and isinstance(errs[1], RuntimeError)
-            assert collective_calls == expected_calls
-            for w in wrappers:
-                assert not w._lora_slots and not w._ep_lora_slots and not w._in_set_lora and w._mock_weight_slot[0] == 0
-
-        # Subsequent valid partial-expert reload succeeds cleanly.
-        errs = _run_pair(lambda: wrappers[0].set_lora(0, "ok", []), lambda: wrappers[1].reset_lora(0))
-        assert errs == [None, None] and collective_calls == 6
-        assert wrappers[0]._lora_slots == {0} and not wrappers[1]._lora_slots
-        assert wrappers[0]._ep_lora_slots == wrappers[1]._ep_lora_slots == {0}
-        assert wrappers[0]._mock_weight_slot[0] == 1 and wrappers[1]._mock_weight_slot[0] == 0
-
-
-def test_ascend_fused_moe_lora_init_without_dual_stream_env_on_main() -> None:
-    class _MainEnvsWithoutDualStream:
-        VLLM_TUNED_CONFIG_FOLDER = ""
-
-        def __getattr__(self, name: str):
-            raise AttributeError(f"module 'vllm.envs' has no attribute {name!r}")
-
-    with (
-        patch(f"{_FM}._assert_ascend_moe_lora_supported"),
-        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
-        patch(f"{_FM}.vllm_version_is", return_value=False),
-        patch(f"{_FM}.envs", _MainEnvsWithoutDualStream()),
-    ):
-        wrapper = AscendFusedMoEWithLoRA(_make_base_layer())
-        assert wrapper._enable_aux_cuda_stream is False
-        wrapper.fully_sharded = False
-        wrapper.max_loras = 1
-        wrapper.w13_lora_a_stacked = wrapper.w13_lora_b_stacked = ()
-        wrapper.w2_lora_a_stacked = wrapper.w2_lora_b_stacked = ()
-        wrapper.adapter_enabled = torch.zeros(2, dtype=torch.int)
-        wrapper.punica_wrapper = Mock(spec=PunicaWrapperBase)
-        ctx = wrapper._build_lora_context()
-        assert ctx.aux_stream is None and ctx.events is None
-
-
-def _make_ep_lora_worker_pair(wrappers: list[AscendFusedMoEWithLoRA], *, fail_rank1: bool):
-    from vllm.lora.lora_model import LoRAModel
-    from vllm.lora.model_manager import AdapterLRUCache, LoRAModelManager
-
-    from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard
-
-    workers = []
-    for rank, wrapper in enumerate(wrappers):
-        mgr = object.__new__(LoRAModelManager)
-        mgr.model = SimpleNamespace(named_modules=lambda: [], modules=lambda: [])
-        mgr.modules = {"model.layers.0.mlp.experts": wrapper}
-        mgr.packed_modules = {}
-        mgr.lora_config = SimpleNamespace(
-            max_expert_lora_rank=None,
-            fully_sharded_loras=False,
-            max_cpu_loras=2,
-            max_loras=1,
+    for emap in (torch.tensor([-1, -1, -1, 0, 1], dtype=torch.int32), None):
+        cu = make_lora_ctx(
+            ep_rank=1, ep_size=2, global_num_experts=5, local_num_experts=2, expert_map=emap, top_k=2, tokens=[0, 1]
         )
-        mgr._enable_mixed_moe_lora_format = False
-        mgr._enable_moe_shared_loras = False
-        mgr._is_non_gated_moe = False
-        mgr.is_pooling_model = False
-        mgr._registered_adapters = AdapterLRUCache(2, lambda _id: None)
-        mgr._active_adapters = AdapterLRUCache(1, lambda _id: None)
-        mgr.lora_index_to_id = [None]
-        mgr._validate_moe_lora_format = lambda _lora: None
-        mgr._slice_moe_lora_ep = lambda *_a: None
-        mgr._get_lora_layer_weights = lambda lora_model, name: lora_model.loras.get(name)
-
-        class _FakeWorker:
-            def __init__(self, r, adapter_mgr):
-                self.rank = r
-                self._adapter_manager = adapter_mgr
-                self.device = torch.device("cpu")
-
-            def _load_adapter(self, req):
-                if fail_rank1 and self.rank == 1:
-                    raise ValueError("corrupt checkpoint on rank 1")
-                if self.rank == 0:
-                    w = SimpleNamespace(
-                        lora_a=torch.ones(2, 4),
-                        lora_b=torch.ones(4, 2),
-                        optimize=lambda: None,
-                    )
-                    return LoRAModel(req.lora_int_id, 2, {"model.layers.0.mlp.experts": w})
-                # Rank 1 had all remote experts filtered out -> empty loras dict.
-                return LoRAModel(req.lora_int_id, 2, {})
-
-            def add_adapter(self, req):
-                lora = self._load_adapter(req)
-                loaded = self._adapter_manager.add_adapter(lora)
-                self._adapter_manager.activate_adapter(lora.id)
-                return loaded
-
-        wm = _FakeWorker(rank, mgr)
-        install_dp_moe_lora_load_guard(wm)
-        workers.append(wm)
-    return workers
-
-
-def test_ep_empty_local_lora_registers_and_barriers_load_failure() -> None:
-    import threading
-
-    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
-    from vllm.lora.request import LoRARequest
-
-    wrappers = _ep_slot_wrappers()
-    barrier = threading.Barrier(2, timeout=5.0)
-    pending: list[torch.Tensor] = []
-    lock = threading.Lock()
-
-    def _two_rank_max(tensor: torch.Tensor, op=None, group=None) -> None:
-        with lock:
-            pending.append(tensor)
-        leader = barrier.wait()
-        if leader == 0:
-            merged = torch.maximum(pending[0], pending[1])
-            pending[0].copy_(merged)
-            pending[1].copy_(merged)
-            pending.clear()
-        barrier.wait()
-
-    def _run_pair(workers, req) -> list[Exception | None]:
-        errs: list[Exception | None] = [None, None]
-
-        def _go(idx: int) -> None:
-            try:
-                workers[idx].add_adapter(req)
-            except Exception as exc:
-                errs[idx] = exc
-
-        threads = [threading.Thread(target=_go, args=(i,)) for i in (0, 1)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5.0)
-            assert not t.is_alive(), "EP adapter load deadlocked"
-        return errs
-
-    ep_group = SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)
-    with (
-        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True),
-        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=lambda s, i, _a, _b: s.reset_lora(i)),
-        patch(f"{_FM}.torch.distributed.is_initialized", return_value=True),
-        patch(f"{_FM}.get_ep_group", return_value=ep_group),
-        patch(f"{_FM}.torch.distributed.all_reduce", side_effect=_two_rank_max),
-        patch("vllm_ascend.lora.utils.torch.distributed.is_initialized", return_value=True),
-        patch("vllm_ascend.lora.utils.get_ep_group", return_value=ep_group),
-        patch("vllm_ascend.lora.utils.torch.distributed.all_reduce", side_effect=_two_rank_max),
-    ):
-        # Subtest A: rank 1 has empty local loras -> registers without StopIteration and syncs EP slots.
-        ok_workers = _make_ep_lora_worker_pair(wrappers, fail_rank1=False)
-        req_ok = LoRARequest("partial", 1, "/tmp/partial")
-        assert _run_pair(ok_workers, req_ok) == [None, None]
-        assert 1 in ok_workers[0]._adapter_manager.list_adapters()
-        assert 1 in ok_workers[1]._adapter_manager.list_adapters()
-        assert wrappers[0]._lora_slots == {0} and not wrappers[1]._lora_slots
-        assert wrappers[0]._ep_lora_slots == wrappers[1]._ep_lora_slots == {0}
-
-        # Subtest B: rank 1 fails in _load_adapter -> rank 0 aborts before activate_adapter and rolls back.
-        fail_workers = _make_ep_lora_worker_pair(wrappers, fail_rank1=True)
-        req_fail = LoRARequest("broken", 2, "/tmp/broken")
-        errs = _run_pair(fail_workers, req_fail)
-        assert isinstance(errs[0], RuntimeError) and isinstance(errs[1], ValueError)
-        assert 2 not in fail_workers[0]._adapter_manager.list_adapters()
-        assert 2 not in fail_workers[1]._adapter_manager.list_adapters()
-
-
-def _make_ep_lru_worker_pair(
-    wrappers: list[AscendFusedMoEWithLoRA],
-    *,
-    max_loras: int,
-    max_cpu_loras: int,
-    fail_rank1_ids: set[int] | None = None,
-):
-    from vllm.lora.lora_model import LoRAModel
-    from vllm.lora.model_manager import AdapterLRUCache, LRUCacheLoRAModelManager
-    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
-
-    from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard
-
-    fail_ids = fail_rank1_ids or set()
-    workers = []
-    for rank, wrapper in enumerate(wrappers):
-        mgr = object.__new__(LRUCacheLoRAModelManager)
-        mgr.model = SimpleNamespace(named_modules=lambda: [], modules=lambda: [])
-        mgr.modules = {"model.layers.0.mlp.experts": wrapper}
-        mgr.packed_modules = {}
-        mgr.lora_config = SimpleNamespace(
-            max_expert_lora_rank=None,
-            fully_sharded_loras=False,
-            max_cpu_loras=max_cpu_loras,
-            max_loras=max_loras,
+        ue, ul = _recover_moe_lora_routing_allgather(
+            cu, torch.tensor([-1, 0, 1, -1], dtype=torch.int32), torch.tensor([[2, 3], [4, 0]])
         )
-        mgr._enable_mixed_moe_lora_format = False
-        mgr._enable_moe_shared_loras = False
-        mgr._is_non_gated_moe = False
-        mgr.is_pooling_model = False
-        mgr.lora_index_to_id = [None] * max_loras
-        mgr._registered_adapters = AdapterLRUCache(max_cpu_loras, mgr.deactivate_adapter)
-        mgr._active_adapters = AdapterLRUCache(max_loras, mgr._deactivate_adapter)
-        mgr._validate_moe_lora_format = lambda _lora: None
-        mgr._slice_moe_lora_ep = lambda *_a: None
-        mgr._get_lora_layer_weights = lambda lora_model, name: lora_model.loras.get(name)
-
-        class _TestLRUWorker(LRUCacheWorkerLoRAManager):
-            def __init__(self, r, adapter_mgr):
-                self.rank = r
-                self._adapter_manager = adapter_mgr
-                self.device = torch.device("cpu")
-
-            def _load_adapter(self, req):
-                if self.rank == 1 and req.lora_int_id in fail_ids:
-                    raise ValueError(f"load failed for {req.lora_int_id} on rank 1")
-                if self.rank == 0:
-                    w = SimpleNamespace(
-                        lora_a=torch.ones(2, 4),
-                        lora_b=torch.ones(4, 2),
-                        optimize=lambda: None,
-                    )
-                    return LoRAModel(req.lora_int_id, 2, {"model.layers.0.mlp.experts": w})
-                return LoRAModel(req.lora_int_id, 2, {})
-
-        wm = _TestLRUWorker(rank, mgr)
-        install_dp_moe_lora_load_guard(wm)
-        workers.append(wm)
-    return workers
-
-
-def test_ep_lru_failure_preserves_cache_and_apply_adapters_orders_deterministically() -> None:
-    import threading
-
-    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
-    from vllm.lora.request import LoRARequest
-
-    wrappers = _ep_slot_wrappers()
-    barrier = threading.Barrier(2, timeout=5.0)
-    pending: list[torch.Tensor] = []
-    lock = threading.Lock()
-    fail_set_lora_rank0 = False
-
-    def _two_rank_max(tensor: torch.Tensor, op=None, group=None) -> None:
-        with lock:
-            pending.append(tensor)
-        leader = barrier.wait()
-        if leader == 0:
-            assert pending[0].shape == pending[1].shape, (
-                f"collective shape mismatch: {pending[0].shape} vs {pending[1].shape}"
-            )
-            merged = torch.maximum(pending[0], pending[1])
-            pending[0].copy_(merged)
-            pending[1].copy_(merged)
-            pending.clear()
-        barrier.wait()
-
-    def _run_pair(fn0, fn1) -> list[Exception | None]:
-        errs: list[Exception | None] = [None, None]
-
-        def _go(idx: int, fn) -> None:
-            try:
-                fn()
-            except Exception as exc:
-                errs[idx] = exc
-
-        threads = [threading.Thread(target=_go, args=(0, fn0)), threading.Thread(target=_go, args=(1, fn1))]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5.0)
-            assert not t.is_alive(), "EP collective deadlocked"
-        return errs
-
-    def _maybe_fail_set(self, i, _a, _b):
-        self.reset_lora(i)
-        if fail_set_lora_rank0 and self is wrappers[0]:
-            raise ValueError("rank 0 activation boom")
-
-    ep_group = SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)
-    with (
-        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True),
-        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=_maybe_fail_set),
-        patch(f"{_FM}.torch.distributed.is_initialized", return_value=True),
-        patch(f"{_FM}.get_ep_group", return_value=ep_group),
-        patch(f"{_FM}.torch.distributed.all_reduce", side_effect=_two_rank_max),
-        patch("vllm_ascend.lora.utils.torch.distributed.is_initialized", return_value=True),
-        patch("vllm_ascend.lora.utils.get_ep_group", return_value=ep_group),
-        patch("vllm_ascend.lora.utils.torch.distributed.all_reduce", side_effect=_two_rank_max),
-    ):
-        # 1. Full LRU (1 slot): rank 1 load failure leaves adapter 1 intact & active on both ranks.
-        w_lru = _make_ep_lru_worker_pair(wrappers, max_loras=1, max_cpu_loras=1, fail_rank1_ids={2})
-        req1, req2 = LoRARequest("a1", 1, "/tmp/a1"), LoRARequest("a2", 2, "/tmp/a2")
-        assert _run_pair(lambda: w_lru[0].add_adapter(req1), lambda: w_lru[1].add_adapter(req1)) == [None, None]
-        errs = _run_pair(lambda: w_lru[0].add_adapter(req2), lambda: w_lru[1].add_adapter(req2))
-        assert isinstance(errs[0], RuntimeError) and isinstance(errs[1], ValueError)
-        for wm in w_lru:
-            assert set(wm.list_adapters()) == {1} and wm._adapter_manager.lora_index_to_id == [1]
-
-        # In-place update failure on rank 1 also preserves old adapter 1 on both ranks.
-        req1_inplace = LoRARequest("a1", 1, "/tmp/a1_new", load_inplace=True)
-        w_inplace = _make_ep_lru_worker_pair(wrappers, max_loras=1, max_cpu_loras=1, fail_rank1_ids={1})
-        w_inplace[0]._adapter_manager._registered_adapters[1] = w_lru[0]._adapter_manager.get_adapter(1)
-        w_inplace[1]._adapter_manager._registered_adapters[1] = w_lru[1]._adapter_manager.get_adapter(1)
-        w_inplace[0]._adapter_manager.lora_index_to_id = [1]
-        w_inplace[1]._adapter_manager.lora_index_to_id = [1]
-        w_inplace[0]._adapter_manager._active_adapters[1] = None
-        w_inplace[1]._adapter_manager._active_adapters[1] = None
-        errs = _run_pair(lambda: w_inplace[0].add_adapter(req1_inplace), lambda: w_inplace[1].add_adapter(req1_inplace))
-        assert isinstance(errs[0], RuntimeError) and isinstance(errs[1], ValueError)
-        for wm in w_inplace:
-            assert set(wm.list_adapters()) == {1} and wm._adapter_manager.lora_index_to_id == [1]
-
-        # 2. Activation failure mid-way cleans up symmetrically on both ranks so re-loading adapter 1 succeeds cleanly.
-        w_act = _make_ep_lru_worker_pair(wrappers, max_loras=1, max_cpu_loras=1)
-        assert _run_pair(lambda: w_act[0].add_adapter(req1), lambda: w_act[1].add_adapter(req1)) == [None, None]
-        fail_set_lora_rank0 = True
-        errs = _run_pair(lambda: w_act[0].add_adapter(req2), lambda: w_act[1].add_adapter(req2))
-        assert isinstance(errs[0], ValueError) and isinstance(errs[1], RuntimeError)
-        for wm in w_act:
-            assert not wm.list_adapters() and wm._adapter_manager.lora_index_to_id == [None]
-        fail_set_lora_rank0 = False
-        assert _run_pair(lambda: w_act[0].add_adapter(req1), lambda: w_act[1].add_adapter(req1)) == [None, None]
-
-        # 3. Opposite input iteration orders (different PYTHONHASHSEEDs) produce identical slot layouts & collectives.
-        w_ord = _make_ep_lru_worker_pair(wrappers, max_loras=2, max_cpu_loras=3)
-        assert _run_pair(
-            lambda: w_ord[0]._apply_adapters([req1, req2]),
-            lambda: w_ord[1]._apply_adapters([req2, req1]),
-        ) == [None, None]
-        assert w_ord[0]._adapter_manager.lora_index_to_id == [1, 2]
-        assert w_ord[1]._adapter_manager.lora_index_to_id == [1, 2]
-        # Hot + cold mix with opposite orders also stays synchronized.
-        req3 = LoRARequest("a3", 3, "/tmp/a3")
-        assert _run_pair(
-            lambda: w_ord[0]._apply_adapters([req1, req3]),
-            lambda: w_ord[1]._apply_adapters([req3, req1]),
-        ) == [None, None]
-        assert w_ord[0]._adapter_manager.lora_index_to_id == w_ord[1]._adapter_manager.lora_index_to_id
-
-
-def test_ep_atomic_activation_rolls_back_mixed_linear_and_moe_layers() -> None:
-    import threading
-
-    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
-    from vllm.lora.lora_model import LoRAModel
-    from vllm.lora.model_manager import AdapterLRUCache, LoRAModelManager, LRUCacheLoRAModelManager
-    from vllm.lora.request import LoRARequest
-    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
-
-    from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard
-
-    class _LinearSlotStub:
-        def __init__(self, name: str, rank: int, fail_plan: dict[str, set[int]]):
-            self.name = name
-            self.rank = rank
-            self.fail_plan = fail_plan
-            self.slots: dict[int, int] = {0: 0}
-
-        def set_lora(self, index: int, lora_a, _lora_b) -> None:
-            if self.rank == 1 and int(lora_a[0, 0].item()) in self.fail_plan.get(self.name, set()):
-                raise RuntimeError(f"{self.name} copy_ mismatch on rank 1")
-            self.slots[index] = int(lora_a[0, 0].item())
-
-        def reset_lora(self, index: int) -> None:
-            self.slots[index] = 0
-
-    def _build_pair(use_lru: bool, max_cpu: int, fail_plan: dict[str, set[int]]):
-        wrappers = _ep_slot_wrappers()
-        for w in wrappers:
-            w.adapter_enabled = torch.zeros(2, dtype=torch.int)
-        workers, linears = [], []
-        mgr_cls = LRUCacheLoRAModelManager if use_lru else LoRAModelManager
-        worker_base = LRUCacheWorkerLoRAManager if use_lru else WorkerLoRAManager
-        for rank, moe in enumerate(wrappers):
-            pre = _LinearSlotStub("pre", rank, fail_plan)
-            post = _LinearSlotStub("post", rank, fail_plan)
-            linears.append((pre, post))
-            mgr = object.__new__(mgr_cls)
-            mgr.model = SimpleNamespace(named_modules=lambda: [], modules=lambda: [])
-            mgr.modules = {
-                "model.layers.0.self_attn.wq_a": pre,
-                "model.layers.0.mlp.experts": moe,
-                "model.layers.0.self_attn.wo_b": post,
-            }
-            mgr.packed_modules = {}
-            mgr.lora_config = SimpleNamespace(
-                max_expert_lora_rank=None, fully_sharded_loras=False, max_cpu_loras=max_cpu, max_loras=1
-            )
-            mgr._enable_mixed_moe_lora_format = mgr._enable_moe_shared_loras = mgr._is_non_gated_moe = False
-            mgr.is_pooling_model = False
-            mgr.lora_index_to_id = [None]
-            mgr._registered_adapters = AdapterLRUCache(max_cpu, mgr.deactivate_adapter)
-            mgr._active_adapters = AdapterLRUCache(1, mgr._deactivate_adapter)
-            mgr._validate_moe_lora_format = lambda _l: None
-            mgr._slice_moe_lora_ep = lambda *_a: None
-            mgr._get_lora_layer_weights = lambda lm, n: lm.loras.get(n)
-
-            class _W(worker_base):  # type: ignore[valid-type,misc]
-                def __init__(self, r, am):
-                    self.rank, self._adapter_manager, self.device = r, am, torch.device("cpu")
-
-                def _load_adapter(self, req):
-                    val = float(req.lora_int_id)
-
-                    def _mk():
-                        return SimpleNamespace(
-                            lora_a=torch.full((2, 2), val), lora_b=torch.ones(2, 2), optimize=lambda: None
-                        )
-
-                    loras = {"model.layers.0.self_attn.wq_a": _mk(), "model.layers.0.self_attn.wo_b": _mk()}
-                    if self.rank == 0:
-                        loras["model.layers.0.mlp.experts"] = _mk()
-                    return LoRAModel(req.lora_int_id, 2, loras)
-
-            wm = _W(rank, mgr)
-            install_dp_moe_lora_load_guard(wm)
-            workers.append(wm)
-        return workers, wrappers, linears
-
-    barrier = threading.Barrier(2, timeout=5.0)
-    pending: list[torch.Tensor] = []
-    lock = threading.Lock()
-
-    def _ar(t: torch.Tensor, op=None, group=None) -> None:
-        with lock:
-            pending.append(t)
-        if barrier.wait() == 0:
-            assert pending[0].shape == pending[1].shape
-            merged = torch.maximum(pending[0], pending[1])
-            pending[0].copy_(merged)
-            pending[1].copy_(merged)
-            pending.clear()
-        barrier.wait()
-
-    def _pair_add(ws, req) -> list[Exception | None]:
-        errs: list[Exception | None] = [None, None]
-
-        def _run(i: int) -> None:
-            try:
-                ws[i].add_adapter(req)
-            except Exception as exc:
-                errs[i] = exc
-
-        ts = [threading.Thread(target=_run, args=(0,)), threading.Thread(target=_run, args=(1,))]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join(timeout=5.0)
-            assert not t.is_alive()
-        return errs
-
-    def _fake_set(self, i, _a, _b):
-        self.adapter_enabled[i] = 1
-
-    def _fake_reset(self, i):
-        self.adapter_enabled[i] = 0
-
-    ep_group = SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)
-    with (
-        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=_fake_set),
-        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True, side_effect=_fake_reset),
-        patch("vllm_ascend.lora.utils.torch.distributed.is_initialized", return_value=True),
-        patch("vllm_ascend.lora.utils.get_ep_group", return_value=ep_group),
-        patch("vllm_ascend.lora.utils.torch.distributed.all_reduce", side_effect=_ar),
-    ):
-        # Test pre-MoE and post-MoE linear failures across LRU (including load_inplace) & non-LRU workers.
-        for use_lru, fail_layer in ((True, "pre"), (True, "post"), (False, "post")):
-            fail_plan: dict[str, set[int]] = {fail_layer: {2}}
-            ws, moes, linear_layers = _build_pair(use_lru, max_cpu=2, fail_plan=fail_plan)
-            r1, r2, r3 = LoRARequest("a1", 1, "/t/1"), LoRARequest("a2", 2, "/t/2"), LoRARequest("a3", 3, "/t/3")
-            assert _pair_add(ws, r1) == [None, None]
-            if not use_lru:
-                ws[0].remove_adapter(1)
-                ws[1].remove_adapter(1)
-            errs = _pair_add(ws, r2)
-            assert all(isinstance(e, RuntimeError) for e in errs)
-            expected_reg = {1} if use_lru else set()
-            for idx in (0, 1):
-                assert set(ws[idx].list_adapters()) == expected_reg
-                assert ws[idx]._adapter_manager.lora_index_to_id == [None]
-                assert not moes[idx]._lora_slots and not moes[idx]._ep_lora_slots
-                assert moes[idx].adapter_enabled[0].item() == 0
-                assert linear_layers[idx][0].slots[0] == 0 and linear_layers[idx][1].slots[0] == 0
-            # Re-requesting old ID=1 (CPU-hit, GPU-cold on LRU) or new ID=3 stays 100% synchronized.
-            if use_lru:
-                assert _pair_add(ws, r1) == [None, None]
-                assert ws[0]._adapter_manager.lora_index_to_id == ws[1]._adapter_manager.lora_index_to_id == [1]
-                # load_inplace=True failure at post-MoE rolls back both ranks cleanly; subsequent r1 reloads cleanly.
-                fail_plan[fail_layer].add(1)
-                r1_in = LoRARequest("a1", 1, "/t/1_new", load_inplace=True)
-                errs_in = _pair_add(ws, r1_in)
-                assert all(isinstance(e, RuntimeError) for e in errs_in)
-                assert not ws[0].list_adapters() and not ws[1].list_adapters()
-                assert not moes[0]._ep_lora_slots and not moes[1]._ep_lora_slots
-                fail_plan[fail_layer].discard(1)
-                assert _pair_add(ws, r1) == [None, None]
-                assert _pair_add(ws, r3) == [None, None]
-                assert ws[0]._adapter_manager.lora_index_to_id == ws[1]._adapter_manager.lora_index_to_id == [3]
-
-
-def test_ep_atomic_activation_respects_pinned_lru_slots() -> None:
-    import threading
-
-    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
-    from vllm.lora.lora_model import LoRAModel
-    from vllm.lora.model_manager import AdapterLRUCache, LRUCacheLoRAModelManager
-    from vllm.lora.request import LoRARequest
-    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
-
-    from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard
-
-    class _TrackedLinear:
-        def __init__(self, max_loras: int, rank: int, fail_ids: set[int]):
-            self.rank, self.fail_ids = rank, fail_ids
-            self.slots = [0] * max_loras
-
-        def set_lora(self, index: int, lora_a, _lora_b) -> None:
-            val = int(lora_a[0, 0].item())
-            if self.rank == 1 and val in self.fail_ids:
-                raise RuntimeError(f"linear failure for {val}")
-            self.slots[index] = val
-
-        def reset_lora(self, index: int) -> None:
-            self.slots[index] = 0
-
-    def _build(max_loras: int, max_cpu: int, fail_ids: set[int]):
-        wrappers = _ep_slot_wrappers()
-        for w in wrappers:
-            w.adapter_enabled = torch.zeros(max_loras + 1, dtype=torch.int)
-        workers, linears = [], []
-        for rank, moe in enumerate(wrappers):
-            lin = _TrackedLinear(max_loras, rank, fail_ids)
-            linears.append(lin)
-            mgr = object.__new__(LRUCacheLoRAModelManager)
-            mgr.model = SimpleNamespace(named_modules=lambda: [], modules=lambda: [])
-            mgr.modules = {"model.layers.0.mlp.experts": moe, "model.layers.0.self_attn.wo_b": lin}
-            mgr.packed_modules = {}
-            mgr.lora_config = SimpleNamespace(
-                max_expert_lora_rank=None, fully_sharded_loras=False, max_cpu_loras=max_cpu, max_loras=max_loras
-            )
-            mgr._enable_mixed_moe_lora_format = mgr._enable_moe_shared_loras = mgr._is_non_gated_moe = False
-            mgr.is_pooling_model = False
-            mgr.lora_index_to_id = [None] * max_loras
-            mgr._registered_adapters = AdapterLRUCache(max_cpu, mgr.deactivate_adapter)
-            mgr._active_adapters = AdapterLRUCache(max_loras, mgr._deactivate_adapter)
-            mgr._validate_moe_lora_format = lambda _l: None
-            mgr._slice_moe_lora_ep = lambda *_a: None
-            mgr._get_lora_layer_weights = lambda lm, n: lm.loras.get(n)
-
-            class _W(LRUCacheWorkerLoRAManager):
-                def __init__(self, r, am):
-                    self.rank, self._adapter_manager, self.device = r, am, torch.device("cpu")
-
-                def _load_adapter(self, req):
-                    w = SimpleNamespace(
-                        lora_a=torch.full((2, 2), float(req.lora_int_id)),
-                        lora_b=torch.ones(2, 2),
-                        optimize=lambda: None,
-                    )
-                    loras = {"model.layers.0.self_attn.wo_b": w}
-                    if self.rank == 0:
-                        loras["model.layers.0.mlp.experts"] = w
-                    return LoRAModel(req.lora_int_id, 2, loras)
-
-            wm = _W(rank, mgr)
-            install_dp_moe_lora_load_guard(wm)
-            workers.append(wm)
-        return workers, wrappers, linears
-
-    barrier = threading.Barrier(2, timeout=5.0)
-    pending: list[torch.Tensor] = []
-    lock = threading.Lock()
-
-    def _ar(t: torch.Tensor, op=None, group=None) -> None:
-        with lock:
-            pending.append(t)
-        if barrier.wait() == 0:
-            merged = torch.maximum(pending[0], pending[1])
-            pending[0].copy_(merged)
-            pending[1].copy_(merged)
-            pending.clear()
-        barrier.wait()
-
-    def _pair_add(ws, req) -> list[Exception | None]:
-        errs: list[Exception | None] = [None, None]
-
-        def _go(i: int) -> None:
-            try:
-                ws[i].add_adapter(req)
-            except Exception as exc:
-                errs[i] = exc
-
-        ts = [threading.Thread(target=_go, args=(0,)), threading.Thread(target=_go, args=(1,))]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join(timeout=5.0)
-            assert not t.is_alive()
-        return errs
-
-    ep_group = SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)
-    with (
-        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True),
-        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True),
-        patch("vllm_ascend.lora.utils.torch.distributed.is_initialized", return_value=True),
-        patch("vllm_ascend.lora.utils.get_ep_group", return_value=ep_group),
-        patch("vllm_ascend.lora.utils.torch.distributed.all_reduce", side_effect=_ar),
-    ):
-        r1, r2, r3, r4 = (LoRARequest(f"a{i}", i, f"/t/{i}") for i in (1, 2, 3, 4))
-        # 1. Single-slot all-pinned: fails BEFORE Stage A, leaving pinned slot 0 weights and cache untouched.
-        ws1, moes1, linears1 = _build(max_loras=1, max_cpu=2, fail_ids=set())
-        assert _pair_add(ws1, r1) == [None, None]
-        for wm in ws1:
-            wm._adapter_manager.pin_adapter(1)
-        errs1 = _pair_add(ws1, r2)
-        assert all(isinstance(e, RuntimeError) for e in errs1)
-        for idx in (0, 1):
-            assert ws1[idx]._adapter_manager.lora_index_to_id == [1]
-            assert 1 in ws1[idx]._adapter_manager._active_adapters.pinned_items
-            assert linears1[idx].slots == [1] and moes1[idx]._ep_lora_slots == {0}
-
-        # 2. Two-slot partial-pinned (ID=1 pinned at slot 0, ID=2 unpinned at slot 1):
-        #    ID=3 evicts unpinned slot 1 (preserving ID=1 at slot 0); failed ID=4 rolls back slot 1 only.
-        fail_ids: set[int] = {4}
-        ws2, moes2, linears2 = _build(max_loras=2, max_cpu=4, fail_ids=fail_ids)
-        assert _pair_add(ws2, r1) == [None, None]
-        assert _pair_add(ws2, r2) == [None, None]
-        for wm in ws2:
-            wm._adapter_manager.pin_adapter(1)
-        assert _pair_add(ws2, r3) == [None, None]
-        for idx in (0, 1):
-            assert ws2[idx]._adapter_manager.lora_index_to_id == [1, 3]
-            assert set(ws2[idx]._adapter_manager._active_adapters.keys()) == {1, 3}
-            assert linears2[idx].slots == [1, 3] and moes2[idx]._ep_lora_slots == {0, 1}
-        errs4 = _pair_add(ws2, r4)
-        assert all(isinstance(e, RuntimeError) for e in errs4)
-        for idx in (0, 1):
-            assert ws2[idx]._adapter_manager.lora_index_to_id == [1, None]
-            assert 1 in ws2[idx]._adapter_manager._active_adapters.pinned_items
-            assert linears2[idx].slots == [1, 0] and moes2[idx]._ep_lora_slots == {0}
-
-        # 3. Batch capacity with pinned={1} and max_loras=2:
-        #    batch {2,3} fails fast before mutating cache/weights; {1,3} and {3} succeed with valid Punica mappings.
-        ws3, moes3, linears3 = _build(max_loras=2, max_cpu=3, fail_ids=set())
-        for req in (r1, r2):
-            assert _pair_add(ws3, req) == [None, None]
-        for wm in ws3:
-            wm._adapter_manager.pin_adapter(1)
-        assert _pair_add(ws3, r3) == [None, None]
-
-        def _pair_apply(ws, reqs) -> list[Exception | None]:
-            errs: list[Exception | None] = [None, None]
-
-            def _go(i: int) -> None:
-                try:
-                    ws[i]._apply_adapters(reqs)
-                except Exception as exc:
-                    errs[i] = exc
-
-            ts = [threading.Thread(target=_go, args=(0,)), threading.Thread(target=_go, args=(1,))]
-            for t in ts:
-                t.start()
-            for t in ts:
-                t.join(timeout=5.0)
-                assert not t.is_alive()
-            return errs
-
-        errs_cap = _pair_apply(ws3, {r2, r3})
-        assert all(isinstance(e, RuntimeError) for e in errs_cap)
-        for idx in (0, 1):
-            assert ws3[idx]._adapter_manager.lora_index_to_id == [1, 3]
-            assert linears3[idx].slots == [1, 3] and moes3[idx]._ep_lora_slots == {0, 1}
-        assert _pair_apply(ws3, {r1, r3}) == [None, None]
-        assert _pair_apply(ws3, {r3}) == [None, None]
-        for idx in (0, 1):
-            assert ws3[idx]._adapter_manager.lora_index_to_id == [1, 3]
-            id_to_slot = {lid: slot for slot, lid in enumerate(ws3[idx]._adapter_manager.lora_index_to_id) if lid}
-            assert id_to_slot == {1: 0, 3: 1}
-
-
-def test_fully_sharded_tp_moe_lora_rejected() -> None:
-    base = _make_base_layer(use_ep=False)
-    base.moe_config.tp_size = 2
-    base.moe_config.moe_parallel_config.tp_size = 2
-    cfg = SimpleNamespace(max_loras=1, max_lora_rank=16, max_expert_lora_rank=None, fully_sharded_loras=True)
-    with patch.object(FusedMoEWithLoRA, "can_replace_layer", return_value=True):
-        assert AscendFusedMoEWithLoRA.can_replace_layer(base, cfg, [], None) is False
-
-    with (
-        patch(f"{_FM}._assert_ascend_moe_lora_supported"),
-        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
-    ):
-        wrapper = AscendFusedMoEWithLoRA(base)
-    with pytest.raises(NotImplementedError, match="fully-sharded-loras"):
-        wrapper._verify_lora_config(cfg)
-
-    pw = object.__new__(PunicaWrapperNPU)
+        assert ue[:2].tolist() == [0, 1] and ul.tolist() == [0, 1, -1, -1]
+    z, o1, e2 = torch.zeros(2, 4), torch.ones(1, dtype=torch.bool), torch.zeros(2, dtype=torch.long)
+    a2, b2 = (torch.zeros(1, 2, 2, 4),), (torch.zeros(1, 2, 4, 2),)
     with pytest.raises(NotImplementedError, match="fully_sharded_loras"):
-        pw.add_lora_fused_moe(
-            torch.zeros(2, 4),
-            torch.zeros(2, 4),
-            (torch.zeros(1, 2, 2, 4),),
-            (torch.zeros(1, 2, 4, 2),),
-            expert_ids=torch.zeros(2, dtype=torch.long),
-            adapter_enabled=torch.ones(1, dtype=torch.bool),
-            fully_sharded=True,
+        object.__new__(PunicaWrapperNPU).add_lora_fused_moe(
+            z, z, a2, b2, expert_ids=e2, adapter_enabled=o1, fully_sharded=True
         )
-
-
-def test_recover_moe_lora_routing_allgather_handles_uneven_ep_experts() -> None:
-    """With 5 global experts and EP=2, rank 1 owns global experts [3, 4] -> local [0, 1] (not [2, 3])."""
-    from vllm_ascend.lora.fused_moe import _recover_moe_lora_routing_allgather
-
-    punica = SimpleNamespace(token_lora_indices=torch.tensor([0, 1], dtype=torch.long))
-    # Token 0 routed to global experts [2 (off-rank), 3 (local 0)]; token 1 to [4 (local 1), 0 (off-rank)].
-    topk_ids = torch.tensor([[2, 3], [4, 0]], dtype=torch.long)
-    expanded_row_idx = torch.tensor([-1, 0, 1, -1], dtype=torch.int32)
-    expert_map = torch.tensor([-1, -1, -1, 0, 1], dtype=torch.int32)
-
-    for ctx in (
-        SimpleNamespace(
-            use_ep=True,
-            ep_rank=1,
-            ep_size=2,
-            global_num_experts=5,
-            local_num_experts=2,
-            expert_map=expert_map,
-            top_k=2,
-            replicated_batch=True,
-            punica_wrapper=punica,
-        ),
-        SimpleNamespace(
-            use_ep=True,
-            ep_rank=1,
-            ep_size=2,
-            global_num_experts=5,
-            local_num_experts=2,
-            expert_map=None,
-            top_k=2,
-            replicated_batch=True,
-            punica_wrapper=punica,
-        ),
-    ):
-        expert_per_row, lora_per_row = _recover_moe_lora_routing_allgather(ctx, expanded_row_idx, topk_ids)
-        assert expert_per_row[:2].tolist() == [0, 1]
-        assert lora_per_row.tolist() == [0, 1, -1, -1]
-
-    # Uneven EP MoE LoRA is rejected cleanly at wrap, init, and load guards so v0.35.0 slicing
-    # and eager AllToAll never misalign expert weights.
-    from vllm_ascend.lora.fused_moe import _assert_ascend_moe_lora_supported
-    from vllm_ascend.lora.utils import _get_unsupported_lora_module_reason
-
-    uneven_base = _make_base_layer(num_local_experts=2, use_ep=True)
-    uneven_base.moe_config.num_experts = 5
-    uneven_base.moe_config.moe_parallel_config.ep_size = 2
-    cfg = SimpleNamespace(max_loras=1, max_lora_rank=16, max_expert_lora_rank=None, fully_sharded_loras=False)
+    un = _make_base_layer(num_local_experts=2, use_ep=True)
+    un.moe_config.num_experts, un.moe_config.moe_parallel_config.ep_size = 5, 2
+    cfg = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16)
     with patch.object(FusedMoEWithLoRA, "can_replace_layer", return_value=True):
-        assert AscendFusedMoEWithLoRA.can_replace_layer(uneven_base, cfg, [], None) is False
+        assert not AscendFusedMoEWithLoRA.can_replace_layer(un, cfg, [], None)
     with pytest.raises(NotImplementedError, match="evenly divisible by ep_size"):
-        _assert_ascend_moe_lora_supported(uneven_base)
-    from vllm.model_executor.layers.fused_moe import MoERunner
+        _assert_ascend_moe_lora_supported(un)
 
-    uneven_runner = object.__new__(MoERunner)
-    torch.nn.Module.__init__(uneven_runner)
-    uneven_runner.moe_config = uneven_base.moe_config
-    reason = _get_unsupported_lora_module_reason(uneven_runner, cfg)
-    assert reason is not None and "evenly divisible by ep_size" in reason
+
+def test_ep_slot_sync_worker_lifecycle_rollback_ordering_and_pinning() -> None:
+    ep, fail_moe = _TwoRankEP(), False
+
+    def _set(self, i, a, _b):
+        self.reset_lora(i)
+        self.adapter_enabled[i] = 1
+        if a == "corrupt" or (fail_moe and self.base_layer.moe_config.moe_parallel_config.ep_rank == 0):
+            raise ValueError("rank 0 boom")
+
+    r1, r2, r3, r4 = (LoRARequest(f"a{i}", i, f"/t/{i}") for i in (1, 2, 3, 4))
+    r1_in = LoRARequest("a1", 1, "/t/1_new", load_inplace=True)
+    rst = lambda s, i: s.adapter_enabled.__setitem__(i, 0)
+    ids = lambda ws: [w._adapter_manager.lora_index_to_id for w in ws]
+    with (
+        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=_set),
+        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True, side_effect=rst),
+        ep.patch_dist(),
+    ):
+        # 1. Direct set/reset EP slot sync, failure rollback & recovery.
+        _, dm, _ = _ep_workers(ml=1)
+        assert ep.run(lambda: dm[0].set_lora(0, "ok", []), lambda: dm[1].reset_lora(0)) == [None, None]
+        assert ep.calls == 2 and dm[0]._lora_slots == {0} and not dm[1]._lora_slots and dm[1]._ep_lora_slots == {0}
+        for peer_op in (lambda: dm[1].reset_lora(0), lambda: dm[1].set_lora(0, "ok", [])):
+            errs = ep.run(lambda: dm[0].set_lora(0, "corrupt", []), peer_op)
+            assert isinstance(errs[0], ValueError) and isinstance(errs[1], RuntimeError)
+            assert all(
+                not w._lora_slots and not w._ep_lora_slots and not w._in_set_lora and w.adapter_enabled[0] == 0
+                for w in dm
+            )
+        assert ep.run(lambda: dm[0].set_lora(0, "ok", []), lambda: dm[1].reset_lora(0)) == [None, None]
+        assert dm[0].adapter_enabled[0] == 1 and dm[1].adapter_enabled[0] == 0 and dm[0]._ep_lora_slots == {0}
+
+        # 2. Worker lifecycle: empty rank sync, peer load/load_inplace failure, MoE/linear rollback.
+        fail_ld = {2}
+        ws, moes, _ = _ep_workers(ml=1, mcpu=1, fail_load=fail_ld)
+        assert ep.add(ws, r1) == [None, None] and moes[0]._lora_slots == {0} and moes[1]._ep_lora_slots == {0}
+        for req, fid in ((r2, 2), (r1_in, 1)):
+            fail_ld.add(fid)
+            errs = ep.add(ws, req)
+            assert isinstance(errs[0], RuntimeError) and isinstance(errs[1], ValueError) and ids(ws) == [[1], [1]]
+        fail_ld.clear()
+        fail_moe = True
+        em = ep.add(ws, r2)
+        assert isinstance(em[0], ValueError) and isinstance(em[1], RuntimeError) and ids(ws) == [[None], [None]]
+        fail_moe = False
+        for lru, layer in ((True, "pre"), (True, "post"), (False, "post")):
+            plan: dict[str, set[int]] = {layer: {2}}
+            wx, mx, lx = _ep_workers(use_lru=lru, ml=1, mcpu=2, linears=True, fail_lin=plan)
+            assert ep.add(wx, r1) == [None, None]
+            if not lru:
+                for w in wx:
+                    w.remove_adapter(1)
+            assert all(isinstance(e, RuntimeError) for e in ep.add(wx, r2)) and ids(wx) == [[None], [None]]
+            assert all(set(w.list_adapters()) == ({1} if lru else set()) for w in wx)
+            assert all(not m._ep_lora_slots and m.adapter_enabled[0] == 0 for m in mx)
+            assert all(lp[0].slots == [0] and lp[1].slots == [0] for lp in lx)
+            if lru and layer == "post":
+                assert ep.add(wx, r1) == [None, None]
+                plan[layer].add(1)
+                assert all(isinstance(e, RuntimeError) for e in ep.add(wx, r1_in)) and not mx[0]._ep_lora_slots
+                plan[layer].discard(1)
+                assert ep.add(wx, r1) == [None, None] and ep.add(wx, r3) == [None, None] and ids(wx) == [[3], [3]]
+
+        # 3. Deterministic ordering + pinned slot fail-fast, partial eviction/rollback & batch capacity.
+        wo, _, _ = _ep_workers(ml=2, mcpu=3)
+        assert ep.apply(wo, [r1, r2], [r2, r1]) == [None, None] and ids(wo) == [[1, 2], [1, 2]]
+        assert ep.apply(wo, [r1, r3], [r3, r1]) == [None, None] and ids(wo)[0] == ids(wo)[1]
+        wp, mp, lp = _ep_workers(ml=2, mcpu=4, linears=True, fail_lin={"post": {4}})
+        assert ep.add(wp, r1) == [None, None] and ep.add(wp, r2) == [None, None]
+        for w in wp:
+            w._adapter_manager.pin_adapter(1)
+            w._adapter_manager.pin_adapter(2)
+        assert all(isinstance(e, RuntimeError) for e in ep.add(wp, r3)) and ids(wp) == [[1, 2], [1, 2]]
+        assert all(ln[1].slots == [1, 2] and m._ep_lora_slots == {0, 1} for ln, m in zip(lp, mp))
+        for w in wp:
+            w._adapter_manager._active_adapters._unpin(2)
+        assert ep.add(wp, r3) == [None, None] and ids(wp) == [[1, 3], [1, 3]]
+        assert all(isinstance(e, RuntimeError) for e in ep.add(wp, r4)) and ids(wp) == [[1, None], [1, None]]
+        assert all(m._ep_lora_slots == {0} and ln[1].slots == [1, 0] for m, ln in zip(mp, lp))
+        assert ep.add(wp, r3) == [None, None] and all(isinstance(e, RuntimeError) for e in ep.apply(wp, {r2, r3}))
+        assert ep.apply(wp, {r1, r3}) == [None, None] and ep.apply(wp, {r3}) == [None, None]
+        assert ids(wp) == [[1, 3], [1, 3]]

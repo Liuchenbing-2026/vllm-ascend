@@ -1538,119 +1538,54 @@ def test_shared_expert_int_path_guards_dequant_swiglu_quant_width(
     assert shared_experts._select_mlp_path() is expected_path
 
 
-def test_shared_expert_keeps_linear_wrapper_when_wrapped_for_lora(monkeypatch):
-    class _DummyLoRAProj(BaseLayerWithLoRA):
-        def __init__(self):
+def test_shared_expert_lora_path_and_sedp_mixed_batch(monkeypatch):
+    class _LoRAProj(BaseLayerWithLoRA):
+        def __init__(self, delta: float = 0.0, mask: torch.Tensor | None = None):
             nn.Module.__init__(self)
-            self.output_size_per_partition = 128
-            self.weight_scale = torch.ones(128)
+            self.output_size_per_partition, self.weight_scale, self.delta, self.mask = 128, torch.ones(128), delta, mask
 
-    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
-    shared_experts.multistream_overlap = True
-    shared_experts.quant_type = QuantType.W4A8
-    shared_experts.layer = SimpleNamespace(
-        gate_up_proj=_DummyLoRAProj(),
-        down_proj=_DummyLoRAProj(),
-    )
-    shared_experts.set_lora_context(None)
+        def forward(self, x: torch.Tensor):
+            return (x + self.mask[: x.size(0)].to(x.dtype) * self.delta, None)
+
+    se = AscendSharedExperts.__new__(AscendSharedExperts)
+    se.multistream_overlap, se.quant_type = True, QuantType.W4A8
+    se.layer = SimpleNamespace(gate_up_proj=_LoRAProj(), down_proj=_LoRAProj())
+    se.set_lora_context(None)
     monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
-
-    assert shared_experts._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
     sentinel = torch.ones(1, 2)
-    assert shared_experts._prepare_linear_input_for_overlap(shared_experts.layer.gate_up_proj, sentinel) is sentinel
-    shared_experts.quant_type = QuantType.W8A8MXFP
-    assert not shared_experts._can_fuse_w8a8_mxfp_activation(torch.ones(2, 128, dtype=torch.bfloat16))
-
-    # Unwrapped linears without LoRA continue selecting A8_INT_FUSED.
-    shared_experts.quant_type = QuantType.W4A8
-    shared_experts.layer = SimpleNamespace(
+    assert se._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
+    assert se._prepare_linear_input_for_overlap(se.layer.gate_up_proj, sentinel) is sentinel
+    se.quant_type = QuantType.W8A8MXFP
+    assert not se._can_fuse_w8a8_mxfp_activation(torch.ones(2, 128, dtype=torch.bfloat16))
+    se.quant_type = QuantType.W4A8
+    se.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(output_size_per_partition=128, weight_scale=torch.ones(128)),
         down_proj=SimpleNamespace(weight_scale=torch.ones(1)),
     )
-    shared_experts.set_lora_context(None)
-    assert shared_experts._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
+    se.set_lora_context(None)
+    assert se._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
 
-
-def test_shared_expert_sedp_lora_preserves_mixed_batch_per_token_outputs(monkeypatch):
-    from vllm.lora.layers.base import BaseLayerWithLoRA
-    from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
-
-    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
-
-    punica = object.__new__(PunicaWrapperNPU)
-    PunicaWrapperBase.__init__(punica, 8, 4, torch.device("cpu"))
-    punica._single_lora_slot = False
-    punica._single_lora_mask = torch.tensor([[1.0], [0.0], [0.0], [1.0]], dtype=torch.bfloat16)
-    punica._token_lora_indices = torch.tensor([0, -1, -1, 0], dtype=torch.long)
-    punica.no_lora = False
-
-    class _MixedLoRALinear(BaseLayerWithLoRA):
-        def __init__(self, delta_val: float):
-            nn.Module.__init__(self)
-            self.delta_val = delta_val
-
-        def forward(self, x: torch.Tensor):
-            assert punica._single_lora_mask is not None
-            mask = punica._single_lora_mask[: x.size(0)].to(x.dtype)
-            return x + mask * self.delta_val, None
-
-    x = torch.tensor(
-        [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
-        dtype=torch.bfloat16,
-    )
-    expected = x.clone()
-    expected[0] += 15.0
-    expected[3] += 15.0
-
-    for tp_rank in (0, 1):
-        all_gather = MagicMock(side_effect=AssertionError("must not split/all_gather SEDP under LoRA"))
-        se = AscendSharedExperts.__new__(AscendSharedExperts)
-        se.multistream_overlap = False
-        se._megamoe_shared_weights_disposed = False
-        se.quant_type = QuantType.NONE
-        se.weights_replicated = True
-        se.lora_context = None
-        se.moe_config = SimpleNamespace(
-            tp_group=SimpleNamespace(world_size=2, rank_in_group=tp_rank, all_gather=all_gather),
-            is_sequence_parallel=False,
-        )
-        se.layer = SimpleNamespace(
-            gate_up_proj=_MixedLoRALinear(5.0),
-            act_fn=lambda t: t,
-            down_proj=_MixedLoRALinear(10.0),
-        )
-        out = se.forward(
-            shared_experts_module.PreparedSharedExpertInput(hidden_states=x),
-            shared_experts_module.RoutedMoEMilestones(),
-        )
-        torch.testing.assert_close(out, expected)
-        all_gather.assert_not_called()
-
-    # SEQUENCE_PARALLEL_SEDP gathers full batch for Punica alignment and slices back to the rank's SP shard.
+    mask = torch.tensor([[1.0], [0.0], [0.0], [1.0]], dtype=torch.bfloat16)
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], dtype=torch.bfloat16)
+    expected = x + mask * 15.0
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_all_gather", lambda t, dim=0: x)
     monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=4))
-    for tp_rank, expected_slice in ((0, expected[:2]), (1, expected[2:])):
-        se_sp = AscendSharedExperts.__new__(AscendSharedExperts)
-        se_sp.multistream_overlap = False
-        se_sp._megamoe_shared_weights_disposed = False
-        se_sp.quant_type = QuantType.NONE
-        se_sp.weights_replicated = True
-        se_sp.lora_context = None
-        se_sp.moe_config = SimpleNamespace(
-            tp_group=SimpleNamespace(world_size=2, rank_in_group=tp_rank),
-            is_sequence_parallel=True,
+    for is_sp, tp_rank in ((False, 0), (False, 1), (True, 0), (True, 1)):
+        ag = MagicMock(side_effect=AssertionError("must not split/all_gather SEDP under LoRA"))
+        s = AscendSharedExperts.__new__(AscendSharedExperts)
+        s.multistream_overlap = s._megamoe_shared_weights_disposed = False
+        s.quant_type, s.weights_replicated, s.lora_context = QuantType.NONE, True, None
+        tp_g = SimpleNamespace(world_size=2, rank_in_group=tp_rank, all_gather=ag)
+        s.moe_config = SimpleNamespace(tp_group=tp_g, is_sequence_parallel=is_sp)
+        s.layer = SimpleNamespace(
+            gate_up_proj=_LoRAProj(5.0, mask), act_fn=lambda t: t, down_proj=_LoRAProj(10.0, mask)
         )
-        se_sp.layer = SimpleNamespace(
-            gate_up_proj=_MixedLoRALinear(5.0),
-            act_fn=lambda t: t,
-            down_proj=_MixedLoRALinear(10.0),
-        )
-        shard_in = x[:2] if tp_rank == 0 else x[2:]
-        out_sp = se_sp.forward(
-            shared_experts_module.PreparedSharedExpertInput(hidden_states=shard_in),
-            shared_experts_module.RoutedMoEMilestones(),
-        )
-        torch.testing.assert_close(out_sp, expected_slice)
+        sl = slice(0, 2) if tp_rank == 0 else slice(2, 4)
+        inp = shared_experts_module.PreparedSharedExpertInput(hidden_states=x[sl] if is_sp else x)
+        out = s.forward(inp, shared_experts_module.RoutedMoEMilestones())
+        torch.testing.assert_close(out, expected[sl] if is_sp else expected)
+        if not is_sp:
+            ag.assert_not_called()
 
 
 @pytest.mark.parametrize("has_expert_gate", [False, True])

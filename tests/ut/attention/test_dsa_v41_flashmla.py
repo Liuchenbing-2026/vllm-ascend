@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend import utils
@@ -379,6 +380,9 @@ def test_flashmla_configures_single_wo_layout_only_on_recompute_decode(monkeypat
         assert getattr(layer, "_flashmla_fused_wo", False) is fused
         assert (layer.quant_method is not original) is fused
         assert layer.quant_method.quant_method is original.quant_method
+        from vllm_ascend.lora.utils import _get_unsupported_lora_module_reason
+
+        assert ("FlashMLA fused Wo" in (_get_unsupported_lora_module_reason(layer, None) or "")) is fused
 
 
 def test_flashmla_wo_projection_consumes_packed_activation_scale(monkeypatch):
@@ -736,6 +740,37 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
         call()
         assert launches == source_launches
         assert [is_long for is_long, _ in gathers] == [False, True, False, True]
+
+        class _LoRAWoB(BaseLayerWithLoRA):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.seen: list[torch.Tensor] = []
+
+            def forward(self, x_full):
+                self.seen.append(x_full.clone())
+                return x_full + torch.tensor([[2.0], [2.0], [0.0]], dtype=x_full.dtype)
+
+        monkeypatch.setattr(dsa_v41_flashmla, "project_wo_a_from_fp8", lambda _, values, scale: values.flatten(1))
+        wo_b_lora, impl.role.is_kv_source, lora_out = _LoRAWoB(), False, q.new_empty((3, 1))
+        impl._prefill(
+            attn,
+            q,
+            positions,
+            metadata,
+            swa_cache,
+            long_cache,
+            selected,
+            None,
+            SimpleNamespace(wo_b=wo_b_lora),
+            lora_out,
+        )
+        assert len(wo_b_lora.seen) == 1 and wo_b_lora.seen[0].shape == (3, 1)
+        torch.testing.assert_close(wo_b_lora.seen[0], q[:, 0])
+        torch.testing.assert_close(lora_out, q[:, 0] + torch.tensor([[2.0], [2.0], [0.0]], dtype=q.dtype))
+        with pytest.raises(NotImplementedError, match="FlashMLA fused Wo"):
+            dsa_v41_flashmla.project_wo(
+                SimpleNamespace(wo_a=Mock(), wo_b=wo_b_lora), torch.zeros(1), torch.zeros(1), torch.zeros(1)
+            )
         return
     assert launches == [
         ([5, 6, 8], [20] * 5 + [10] * 3 + [20] * 4 + [10] * 4, [[0, 4, 5, -1], [1, -1, 7, -1], [8, -1, 15, -1]])
