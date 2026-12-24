@@ -1,0 +1,4 @@
+prompt 150000 tokens, TP=2, store latency 1 ms per call + 1.2 us per key
+remote hit  0%: full  18750 keys /  1 calls /   53.2 ms; interval    512 keys /  1 calls /   26.4 ms
+remote hit 20%: full  18750 keys /  1 calls /   54.4 ms; interval   7680 keys /  4 calls /   41.2 ms
+remote hit 100%: full  18750 keys /  1 calls /   56.1 ms; interval  18750 keys /  6 calls /   62.9 ms

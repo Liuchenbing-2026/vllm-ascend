@@ -1,0 +1,20 @@
+standard attention: requests=16, context=131072 tokens, groups=1, hash_block_size=16, 20 decode save steps after the first
+  first step:      5233.8 KB ->  5233.8 KB
+  later steps:     5240.5 KB ->    6.63 KB (791x smaller)
+  scheduler encode (later steps):  35.69 ms ->   4.49 ms
+  one worker decode (later steps):   6.28 ms (unpickle + rebuild; x8 workers)
+standard attention: requests=8, context=131072 tokens, groups=1, hash_block_size=16, 20 decode save steps after the first
+  first step:      2609.2 KB ->  2609.2 KB
+  later steps:     2612.5 KB ->    4.04 KB (647x smaller)
+  scheduler encode (later steps):  11.06 ms ->   2.41 ms
+  one worker decode (later steps):   2.36 ms (unpickle + rebuild; x8 workers)
+hybrid 5 groups: requests=8, context=140000 tokens, groups=5, hash_block_size=4, 20 decode save steps after the first
+  first step:     11492.9 KB -> 11492.9 KB
+  later steps:    11506.7 KB ->    5.99 KB (1922x smaller)
+  scheduler encode (later steps):  89.91 ms ->   9.14 ms
+  one worker decode (later steps):  12.92 ms (unpickle + rebuild; x8 workers)
+hybrid 5 groups, retired SWA pages: requests=8, context=140000 tokens, groups=5, hash_block_size=4, 20 decode save steps after the first
+  first step:     11034.4 KB -> 11034.4 KB
+  later steps:    11048.2 KB ->    6.03 KB (1833x smaller)
+  scheduler encode (later steps):  89.15 ms ->  14.05 ms
+  one worker decode (later steps):  11.42 ms (unpickle + rebuild; x8 workers)
