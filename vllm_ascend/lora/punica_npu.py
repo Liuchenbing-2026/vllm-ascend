@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Callable
+import itertools
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from types import ModuleType
 
 import torch
+from vllm.lora.punica_wrapper import utils as _punica_utils
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 from vllm.triton_utils import HAS_TRITON
 
@@ -34,6 +36,68 @@ def _interleave_expand_indices_2x(indices: torch.Tensor) -> torch.Tensor:
     even = torch.where(active, doubled, -1)
     odd = torch.where(active, doubled + 1, -1)
     return torch.stack((even, odd), dim=1).reshape(-1).contiguous()
+
+
+def _compute_prefill_meta_from_index_mapping(
+    index_mapping: Sequence[int],
+    lora_index_to_id: Sequence[int | None],
+) -> tuple[list[int], list[int], list[int], int, int, int, bool]:
+    """Compute SGMV run-length metadata on CPU directly from request LoRA IDs.
+
+    Matches upstream ``vllm.lora.punica_wrapper.utils.compute_meta`` element-for-element
+    while eliminating NPU ``aclnnUniqueConsecutive`` and ``aclrtSynchronizeStream`` syncs.
+    """
+    if not index_mapping:
+        return [], [], [], 0, 0, 0, True
+    lora_id_to_index = {lora_id: index for index, lora_id in enumerate(lora_index_to_id) if lora_id is not None}
+    starts: list[int] = []
+    lengths: list[int] = []
+    loras: list[int] = []
+    pos = 0
+    max_length = 0
+    for raw_id, group in itertools.groupby(index_mapping):
+        slot = lora_id_to_index[raw_id] if raw_id > 0 else -1
+        run_len = len(list(group))
+        if loras and loras[-1] == slot:
+            # Merge adjacent non-positive IDs (e.g. 0 and -1) that resolve to slot -1.
+            new_len = lengths[-1] + run_len
+            lengths[-1] = new_len
+            if new_len > max_length:
+                max_length = new_len
+        else:
+            starts.append(pos)
+            lengths.append(run_len)
+            loras.append(slot)
+            if run_len > max_length:
+                max_length = run_len
+        pos += run_len
+    batch_size = len(loras)
+    no_lora = batch_size == 1 and loras[0] == -1
+    return starts, lengths, loras, batch_size, max_length, pos, no_lora
+
+
+def _compute_prefill_meta_from_slots(
+    slots: Sequence[int],
+) -> tuple[list[int], list[int], list[int], int, int, int, bool]:
+    """Compute SGMV run-length metadata on CPU from already-resolved slot indices."""
+    if not slots:
+        return [], [], [], 0, 0, 0, True
+    starts: list[int] = []
+    lengths: list[int] = []
+    loras: list[int] = []
+    pos = 0
+    max_length = 0
+    for slot, group in itertools.groupby(slots):
+        run_len = len(list(group))
+        starts.append(pos)
+        lengths.append(run_len)
+        loras.append(int(slot))
+        if run_len > max_length:
+            max_length = run_len
+        pos += run_len
+    batch_size = len(loras)
+    no_lora = batch_size == 1 and loras[0] == -1
+    return starts, lengths, loras, batch_size, max_length, pos, no_lora
 
 
 def _apply_matmul_lora_slice(
@@ -90,6 +154,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._dense_lora_shrink_buffers: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
         self._graph_pinned_buffers: set[int] = set()
         self._single_lora_all_active_tokens: int = 0
+        self._uniform_token_lora_info: tuple[int, int, int] | None = None
+        self._pending_prefill_mapping: tuple[Sequence[int], Sequence[int | None]] | None = None
+        self._prefill_meta_cache: tuple[object, ...] | None = None
         self._token_lora_indices_version: int = 0
         # PunicaWrapperBase allocates _token_lora_indices via torch.empty; initialize
         # to -1 so padded rows in captured decode graphs never expose stale/garbage slots.
@@ -455,28 +522,114 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._replay_lora_indices_per_batch = new_lora
         return new_start, new_len, new_lora
 
+    def _write_prefill_metadata(
+        self,
+        starts: list[int],
+        lengths: list[int],
+        loras: list[int],
+        batch_size: int,
+        max_length: int,
+        token_nums: int,
+        no_lora: bool,
+    ) -> None:
+        """Write CPU-computed SGMV metadata to device buffers with a single async H2D copy."""
+        if batch_size > 0:
+            start_buf = self._seq_start_locs
+            len_buf = self._seq_lengths
+            lora_buf = self._lora_indices_per_batch
+            use_cache = batch_size <= 8 and not self._is_capturing()
+            cache_key = (
+                (
+                    id(start_buf),
+                    start_buf._version,
+                    id(len_buf),
+                    len_buf._version,
+                    id(lora_buf),
+                    lora_buf._version,
+                    tuple(starts),
+                    tuple(lengths),
+                    tuple(loras),
+                )
+                if use_cache
+                else None
+            )
+            if cache_key is None or getattr(self, "_prefill_meta_cache", None) != cache_key:
+                device = start_buf.device
+                dtype = start_buf.dtype
+                packed_meta = [starts, lengths, loras]
+                if device.type == "cpu":
+                    meta = torch.tensor(packed_meta, dtype=dtype, device=device)
+                else:
+                    meta = _punica_utils.async_tensor_h2d(packed_meta, dtype=dtype, device=device)
+                start_buf[:batch_size].copy_(meta[0], non_blocking=True)
+                len_buf[:batch_size].copy_(meta[1], non_blocking=True)
+                lora_buf[:batch_size].copy_(meta[2], non_blocking=True)
+                if use_cache:
+                    self._prefill_meta_cache = (
+                        id(start_buf),
+                        start_buf._version,
+                        id(len_buf),
+                        len_buf._version,
+                        id(lora_buf),
+                        lora_buf._version,
+                        tuple(starts),
+                        tuple(lengths),
+                        tuple(loras),
+                    )
+                else:
+                    self._prefill_meta_cache = None
+        self.batch_size = batch_size
+        self.max_length = max_length
+        self.token_nums = token_nums
+        self.no_lora = no_lora
+
+    def _update_prefill_metadata(self, token_lora_tensor: torch.Tensor) -> None:
+        """Compute SGMV prefill metadata on CPU to eliminate NPU unique_consecutive host syncs."""
+        pending = getattr(self, "_pending_prefill_mapping", None)
+        if pending is not None:
+            index_mapping, lora_index_to_id = pending
+            if len(index_mapping) == token_lora_tensor.numel():
+                self._write_prefill_metadata(*_compute_prefill_meta_from_index_mapping(index_mapping, lora_index_to_id))
+                return
+        if token_lora_tensor.numel() == 0:
+            self._write_prefill_metadata([], [], [], 0, 0, 0, True)
+            return
+        slots = token_lora_tensor.detach().cpu().tolist()
+        self._write_prefill_metadata(*_compute_prefill_meta_from_slots(slots))
+
     def _activate_replay_prefill_metadata(
         self,
         replay_token_lora: torch.Tensor,
         total_rows: int,
         num_actual: int,
-        all_active_kept: bool,
+        uniform_actual_slot: int | None,
     ) -> None:
         """Align SGMV prefill metadata with the compacted replay sub-batch without redundant syncs."""
         if num_actual == 0 or total_rows == 0:
-            self.batch_size = 0
-            self.max_length = 0
-            self.token_nums = 0
-            self.no_lora = True
+            self._write_prefill_metadata([], [], [], 0, 0, 0, True)
             return
-        if all_active_kept and total_rows > 0:
-            self._seq_start_locs[0] = 0
-            self._seq_lengths[0] = total_rows
-            self._lora_indices_per_batch[0] = 0
-            self.batch_size = 1
-            self.max_length = total_rows
-            self.token_nums = total_rows
-            self.no_lora = False
+        if uniform_actual_slot is not None and uniform_actual_slot >= 0:
+            if total_rows == num_actual:
+                self._write_prefill_metadata(
+                    [0],
+                    [total_rows],
+                    [uniform_actual_slot],
+                    1,
+                    total_rows,
+                    total_rows,
+                    False,
+                )
+            else:
+                pad_rows = total_rows - num_actual
+                self._write_prefill_metadata(
+                    [0, num_actual],
+                    [num_actual, pad_rows],
+                    [uniform_actual_slot, -1],
+                    2,
+                    max(num_actual, pad_rows),
+                    total_rows,
+                    False,
+                )
             return
         self._update_prefill_metadata(replay_token_lora[:total_rows])
 
@@ -568,6 +721,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         orig_mask_bool = getattr(self, "_single_lora_mask_bool", None)
         orig_len = self.indices_len[0]
         orig_all_active = getattr(self, "_single_lora_all_active_tokens", 0)
+        orig_uniform_info = getattr(self, "_uniform_token_lora_info", None)
         orig_is_prefill = self.is_prefill
         orig_no_lora = self.no_lora
         orig_prefill_state = (
@@ -579,6 +733,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 self.max_length,
                 self.token_nums,
                 self.no_lora,
+                getattr(self, "_prefill_meta_cache", None),
             )
             if orig_is_prefill
             else None
@@ -586,6 +741,28 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         bound = int(orig_len) if orig_len is not None else int(orig_token_lora.shape[0])
         all_slot0_src = orig_len is not None and orig_all_active >= orig_len > 0
+        if (
+            isinstance(orig_uniform_info, tuple)
+            and len(orig_uniform_info) == 3
+            and orig_uniform_info[1] == bound
+            and orig_uniform_info[2] == orig_token_lora._version
+        ):
+            uniform_src_slot: int | None = orig_uniform_info[0]
+        elif all_slot0_src:
+            uniform_src_slot = 0
+        else:
+            uniform_src_slot = None
+        uniform_actual_slot = (
+            uniform_src_slot
+            if (
+                uniform_src_slot is not None
+                and uniform_src_slot >= 0
+                and rows_in_bounds
+                and num_actual > 0
+                and bound > 0
+            )
+            else None
+        )
         all_active_kept = all_slot0_src and rows_in_bounds and total_rows == num_actual > 0 and num_actual <= bound
         if all_active_kept and not self._is_capturing():
             replay_token_lora = orig_token_lora
@@ -611,6 +788,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self.indices_len[0] = total_rows
             self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
             self._single_lora_all_active_tokens = num_actual if all_active_kept else 0
+            self._uniform_token_lora_info = (
+                (uniform_actual_slot, total_rows, replay_token_lora._version)
+                if uniform_actual_slot is not None and total_rows == num_actual
+                else None
+            )
             if num_actual == 0:
                 self.no_lora = True
             if orig_is_prefill:
@@ -621,7 +803,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                     self._seq_lengths,
                     self._lora_indices_per_batch,
                 ) = self._get_replay_prefill_buffers(max(total_rows, 1))
-                self._activate_replay_prefill_metadata(replay_token_lora, total_rows, num_actual, all_active_kept)
+                self._activate_replay_prefill_metadata(replay_token_lora, total_rows, num_actual, uniform_actual_slot)
             yield
         finally:
             self._token_lora_indices = orig_token_lora
@@ -629,6 +811,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._single_lora_mask_bool = orig_mask_bool
             self.indices_len[0] = orig_len
             self._single_lora_all_active_tokens = orig_all_active
+            self._uniform_token_lora_info = orig_uniform_info
             self.no_lora = orig_no_lora
             self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
             if orig_prefill_state is not None:
@@ -640,6 +823,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                     self.max_length,
                     self.token_nums,
                     self.no_lora,
+                    self._prefill_meta_cache,
                 ) = orig_prefill_state
 
     def update_metadata(
@@ -651,13 +835,20 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         **kwargs,
     ) -> None:
         old_tokens, old_samples = self.indices_len[:2]
-        super().update_metadata(
-            mapping,
-            lora_index_to_id,
-            max_loras,
-            vocab_size,
-            **kwargs,
+        index_mapping = getattr(mapping, "index_mapping", ())
+        self._pending_prefill_mapping = (
+            (index_mapping, lora_index_to_id) if getattr(mapping, "is_prefill", False) else None
         )
+        try:
+            super().update_metadata(
+                mapping,
+                lora_index_to_id,
+                max_loras,
+                vocab_size,
+                **kwargs,
+            )
+        finally:
+            self._pending_prefill_mapping = None
         if self._use_triton_lora:
             # Upstream updates only the live prefixes. Invalidate retired sampler rows
             # before replaying a graph whose bucket includes padding.
@@ -665,6 +856,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             if old_samples and samples is not None and samples < old_samples:
                 self._sampler_indices[samples:old_samples].fill_(-1)
         self._single_lora_all_active_tokens = 0
+        self._uniform_token_lora_info = None
         self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
         indices_len = getattr(self, "indices_len", None)
         token_count = int(indices_len[0] or 0) if indices_len else 0
@@ -680,34 +872,35 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 if mask_bool is not None:
                     mask_bool[token_count:scrub_end].fill_(False)
         self._token_lora_dirty_watermark = token_count
+        # PunicaWrapperBase computes this only for prefill. Decode must also
+        # choose between the active-LoRA and base-only quantized MoE paths.
+        # mapping.index_mapping holds request LoRA IDs (0 means base), not resolved slots.
+        request_ids = {lora_id for lora_id in index_mapping if lora_id > 0}
+        self.no_lora = not request_ids
+        self.active_lora_slots = {slot for slot, lora_id in enumerate(lora_index_to_id) if lora_id in request_ids}
+        uniform_slot: int | None = None
+        if token_count > 0 and len(index_mapping) == token_count and len(request_ids) == 1:
+            only_id = next(iter(request_ids))
+            lora_id_to_index = {lora_id: idx for idx, lora_id in enumerate(lora_index_to_id) if lora_id is not None}
+            candidate_slot = lora_id_to_index.get(only_id)
+            if candidate_slot is not None and all(lora_id == only_id for lora_id in index_mapping):
+                uniform_slot = candidate_slot
+                if tok_buf is not None:
+                    self._uniform_token_lora_info = (candidate_slot, token_count, tok_buf._version)
         if self._single_lora_mask is not None:
-            slot0_id = lora_index_to_id[0] if lora_index_to_id else None
-            index_mapping = getattr(mapping, "index_mapping", ())
-            all_slot0 = (
-                slot0_id is not None
-                and slot0_id > 0
-                and token_count > 0
-                and len(index_mapping) == token_count
-                and all(lora_id == slot0_id for lora_id in index_mapping)
-            )
+            all_slot0 = uniform_slot == 0
             if all_slot0:
                 self._single_lora_mask[:token_count].fill_(1)
                 if mask_bool is not None:
                     mask_bool[:token_count].fill_(True)
                     self._single_lora_mask_bool = mask_bool
                 self._single_lora_all_active_tokens = token_count
-            else:
+            elif token_count > 0:
                 active_bool = self._token_lora_indices[:token_count].eq(0).unsqueeze(1)
                 if mask_bool is not None:
                     mask_bool[:token_count].copy_(active_bool)
                     self._single_lora_mask_bool = mask_bool
                 self._single_lora_mask[:token_count].copy_(active_bool)
-        # PunicaWrapperBase computes this only for prefill. Decode must also
-        # choose between the active-LoRA and base-only quantized MoE paths.
-        # mapping.index_mapping holds request LoRA IDs (0 means base), not resolved slots.
-        request_ids = {lora_id for lora_id in mapping.index_mapping if lora_id > 0}
-        self.no_lora = not request_ids
-        self.active_lora_slots = {slot for slot, lora_id in enumerate(lora_index_to_id) if lora_id in request_ids}
 
     def _shrink_prefill(
         self,

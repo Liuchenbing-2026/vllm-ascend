@@ -2037,3 +2037,251 @@ def test_stage_d_ep_allgather_linear_expert_map_hits_fused_triton_and_caches() -
         local_experts,
         expected_offset,
     )
+
+
+def test_stage_e1_zero_sync_compute_meta_parity_and_no_unique_consecutive() -> None:
+    """Stage E-1: pure-Python compute_meta matches upstream bit-for-bit with 0 unique_consecutive syncs."""
+    import numpy as np
+    from vllm.lora.punica_wrapper import utils as punica_utils
+    from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+
+    from vllm_ascend.lora import punica_npu as pn_mod
+
+    def _host_copy(data, device=None, dtype=None, **kwargs):
+        return torch.tensor(data, dtype=dtype, device=device)
+
+    cases = [
+        # (max_loras, lora_index_to_id, index_mapping, prompt_mapping, is_prefill)
+        (1, [7], (7,) * 48, (7,) * 8, True),  # DSpark K=5 c=8 all-active slot0
+        (1, [7], (0,) * 16, (0,) * 4, True),  # all base -> no_lora=True
+        (1, [7], (7,), (7,), True),  # single-token prefill
+        (1, [7], (7,), (7,), False),  # single-token decode
+        (1, [7], (0, -1, 7, 7, 0, -1, 7), (0, 7, 0, 7), True),  # adjacent 0 & -1 merge
+        (3, [10, 20, 30], tuple(np.array([10, 20, 0, 30], dtype=np.int32).repeat([3, 2, 4, 5])), (10, 20, 0, 30), True),
+        (3, [10, 20, 30], (20, 20, 20, 20), (20, 20), True),  # uniform non-zero slot (slot 1)
+        (3, [10, 20, 30], (30, 10, 30, 0, 20, -1, 10), (30, 10, 30, 0, 20, 0, 10), True),
+    ]
+
+    class _RefPunica(PunicaWrapperBase):
+        def add_shrink(self, *args, **kwargs):
+            return None
+
+        def add_expand(self, *args, **kwargs):
+            return None
+
+        def add_lora_embedding(self, *args, **kwargs):
+            return None
+
+        def add_lora_linear(self, *args, **kwargs):
+            return None
+
+        def add_lora_logits(self, *args, **kwargs):
+            return None
+
+        def apply_lora_full_linear(self, *args, **kwargs):
+            return None
+
+    with (
+        patch.object(pn_mod, "refresh_all_lora_classes"),
+        patch.object(punica_utils, "async_tensor_h2d", side_effect=_host_copy),
+    ):
+        for max_loras, lora_index_to_id, index_mapping, prompt_mapping, is_prefill in cases:
+            lora_cfg = SimpleNamespace(
+                max_loras=max_loras, max_lora_rank=8, fully_sharded_loras=False, lora_dtype=torch.bfloat16
+            )
+            npu_w = PunicaWrapperNPU(64, 16, torch.device("cpu"), lora_config=lora_cfg)
+            ref_w = _RefPunica(64, 16, torch.device("cpu"))
+            mapping = SimpleNamespace(
+                index_mapping=index_mapping,
+                prompt_mapping=prompt_mapping,
+                is_prefill=is_prefill,
+            )
+            # Compute upstream reference first (calls torch.unique_consecutive).
+            ref_w.update_metadata(mapping, lora_index_to_id, max_loras, 32000)
+
+            # Now forbid torch.unique_consecutive completely during PunicaWrapperNPU.update_metadata!
+            with patch.object(
+                torch, "unique_consecutive", side_effect=AssertionError("NPU unique_consecutive sync forbidden!")
+            ):
+                npu_w.update_metadata(mapping, lora_index_to_id, max_loras, 32000)
+
+            assert npu_w.indices_len == ref_w.indices_len
+            assert npu_w.is_prefill == ref_w.is_prefill
+            torch.testing.assert_close(npu_w.token_lora_indices, ref_w.token_lora_indices, atol=0, rtol=0)
+            torch.testing.assert_close(npu_w.sampler_indices, ref_w.sampler_indices, atol=0, rtol=0)
+            torch.testing.assert_close(npu_w.sampler_indices_padded, ref_w.sampler_indices_padded, atol=0, rtol=0)
+            emb_len = ref_w.indices_len[3]
+            torch.testing.assert_close(
+                npu_w._embeddings_indices[:emb_len], ref_w._embeddings_indices[:emb_len], atol=0, rtol=0
+            )
+            if is_prefill:
+                n_ss, n_sl, n_li, n_bs, n_ml, n_tn = npu_w.prefill_metadata
+                r_ss, r_sl, r_li, r_bs, r_ml, r_tn = ref_w.prefill_metadata
+                assert (n_bs, n_ml, n_tn, npu_w.no_lora) == (r_bs, r_ml, r_tn, ref_w.no_lora)
+                torch.testing.assert_close(n_ss, r_ss, atol=0, rtol=0)
+                torch.testing.assert_close(n_sl, r_sl, atol=0, rtol=0)
+                torch.testing.assert_close(n_li, r_li, atol=0, rtol=0)
+
+        # Empty batch (num_tokens == 0) completes cleanly with 0 syncs instead of crashing on max().item().
+        w_empty = PunicaWrapperNPU(
+            16,
+            4,
+            torch.device("cpu"),
+            lora_config=SimpleNamespace(
+                max_loras=1, max_lora_rank=8, fully_sharded_loras=False, lora_dtype=torch.bfloat16
+            ),
+        )
+        with patch.object(torch, "unique_consecutive", side_effect=AssertionError("sync forbidden!")):
+            w_empty.update_metadata(
+                SimpleNamespace(index_mapping=(), prompt_mapping=(), is_prefill=True), [1], 1, 32000
+            )
+        assert (w_empty.batch_size, w_empty.max_length, w_empty.token_nums, w_empty.no_lora) == (0, 0, 0, True)
+
+        # Steady-state cache hit + mutation anti-proof + capture bypass on non-CPU H2D path.
+        h2d_calls: list[list[list[int]]] = []
+
+        def _spy_h2d(data, device=None, dtype=None, **kwargs):
+            h2d_calls.append(data)
+            return torch.tensor(data, dtype=dtype, device="cpu")
+
+        class _FakeNpuBuf:
+            """Minimal proxy exposing device.type == 'npu' while delegating tensor ops to CPU."""
+
+            def __init__(self, t: torch.Tensor) -> None:
+                self._t = t
+                self.device = SimpleNamespace(type="npu")
+                self.dtype = t.dtype
+
+            @property
+            def _version(self) -> int:
+                return self._t._version
+
+            def __getitem__(self, key):
+                return self._t[key]
+
+        w_cache = _make_wrapper(max_num_batched_tokens=16, max_loras=1, max_lora_rank=8, is_prefill=True)
+        raw_ss = torch.zeros(4, dtype=torch.long)
+        raw_sl = torch.zeros(4, dtype=torch.long)
+        raw_li = torch.zeros(4, dtype=torch.long)
+        w_cache._seq_start_locs = _FakeNpuBuf(raw_ss)  # type: ignore[assignment]
+        w_cache._seq_lengths = _FakeNpuBuf(raw_sl)  # type: ignore[assignment]
+        w_cache._lora_indices_per_batch = _FakeNpuBuf(raw_li)  # type: ignore[assignment]
+        with patch.object(punica_utils, "async_tensor_h2d", side_effect=_spy_h2d):
+            w_cache._write_prefill_metadata([0], [48], [0], 1, 48, 48, False)
+            assert len(h2d_calls) == 1 and h2d_calls[0] == [[0], [48], [0]]
+            # Identical steady-state decode step -> cache hit, 0 H2D copies!
+            w_cache._write_prefill_metadata([0], [48], [0], 1, 48, 48, False)
+            assert len(h2d_calls) == 1
+            # Mutation anti-proof: external in-place write increments _version -> cache MUST miss and rewrite!
+            raw_sl[0] = 999
+            w_cache._write_prefill_metadata([0], [48], [0], 1, 48, 48, False)
+            assert len(h2d_calls) == 2 and int(raw_sl[0].item()) == 48
+            # During graph capture, cache skip is disabled so writes are always recorded.
+            with patch.object(w_cache, "_is_capturing", return_value=True):
+                w_cache._write_prefill_metadata([0], [48], [0], 1, 48, 48, False)
+            assert len(h2d_calls) == 3
+
+
+def test_stage_e1_decoder_replay_zero_sync_prefill_metadata() -> None:
+    """Stage E-1: AscendDecoderReplayLayers + compact_for_replay never call unique_consecutive."""
+    from vllm.lora.punica_wrapper import utils as punica_utils
+
+    from vllm_ascend.lora import punica_npu as pn_mod
+
+    def _host_copy(data, device=None, dtype=None, **kwargs):
+        return torch.tensor(data, dtype=dtype, device=device)
+
+    with (
+        patch.object(pn_mod, "refresh_all_lora_classes"),
+        patch.object(punica_utils, "async_tensor_h2d", side_effect=_host_copy),
+        patch.object(torch, "unique_consecutive", side_effect=AssertionError("NPU unique_consecutive sync forbidden!")),
+    ):
+        # 1) Uniform slot-0 prefill through AscendDecoderReplayLayers (unpadded + padded): 0 unique_consecutive.
+        w1 = PunicaWrapperNPU(
+            16,
+            4,
+            torch.device("cpu"),
+            lora_config=SimpleNamespace(
+                max_loras=1, max_lora_rank=8, fully_sharded_loras=False, lora_dtype=torch.bfloat16
+            ),
+        )
+        w1.update_metadata(SimpleNamespace(index_mapping=(5,) * 6, prompt_mapping=(5,), is_prefill=True), [5], 1, 100)
+        orig_ptr = w1._token_lora_indices.data_ptr()
+        observed: list[tuple[int, list[int], list[int], list[int], int, int]] = []
+
+        class _FakeModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = SimpleNamespace(kv_source_layer_ids=[2], engram_layer_ids=[], sliding_window=2)
+                self.end_layer = 4
+                self.use_sequence_parallel = False
+                self.topk_indices_buffer = torch.arange(6)
+                self.candidate_indices_buffer = torch.arange(6)
+                self.candidate_lengths_buffer = torch.arange(6)
+                self.topk_lengths_buffer = torch.arange(6)
+                self.holder = torch.nn.Module()
+                self.holder.punica_wrapper = w1
+
+            def _run_replay_layers(self, hidden, optional, positions):
+                ss, sl, li, bs, ml, tn = w1.prefill_metadata
+                observed.append((w1._token_lora_indices.data_ptr(), ss.tolist(), sl.tolist(), li.tolist(), bs, tn))
+                return (hidden,)
+
+        cfg = SimpleNamespace(
+            cache_config=SimpleNamespace(swa_bounded_replay=True),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                use_ubatching=False,
+            ),
+            speculative_config=None,
+            lora_config=SimpleNamespace(max_loras=1),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        )
+        replay = replay_mod.make_decoder_replay(_FakeModel(), cfg)
+        assert replay is not None
+        replay.context_factory = nullcontext
+
+        # 1a) Unpadded uniform slot-0 -> rows_in_bounds=True, zero-copy ptr, 1 segment [0],[3],[0].
+        replay.rows = torch.tensor([3, 4, 5])
+        replay.num_actual_rows = 3
+        replay.num_padded_rows = None
+        replay(torch.arange(6), None, torch.arange(6))
+        assert observed[-1] == (orig_ptr, [0], [3], [0], 1, 3)
+
+        # 1b) Padded uniform slot-0 -> rows_in_bounds=True, 2 segments [0, 3], [3, 2], [0, -1], 0 syncs!
+        replay.num_padded_rows = 5
+        replay(torch.arange(6), None, torch.arange(6))
+        assert observed[-1][1:] == ([0, 3], [3, 2], [0, -1], 2, 5)
+
+        # 2) Uniform non-zero slot (max_loras=2, slot 1) padded replay -> [0, 3], [3, 1], [1, -1].
+        w2 = PunicaWrapperNPU(
+            16,
+            8,
+            torch.device("cpu"),
+            lora_config=SimpleNamespace(
+                max_loras=2, max_lora_rank=8, fully_sharded_loras=False, lora_dtype=torch.bfloat16
+            ),
+        )
+        w2.update_metadata(
+            SimpleNamespace(index_mapping=(20,) * 6, prompt_mapping=(20,), is_prefill=True), [10, 20], 2, 100
+        )
+        with w2.compact_for_replay(torch.tensor([1, 3, 5]), num_actual_rows=3, num_padded_rows=4, rows_in_bounds=True):
+            ss, sl, li, bs, ml, tn = w2.prefill_metadata
+            assert (bs, ml, tn) == (2, 3, 4)
+            assert ss.tolist() == [0, 3] and sl.tolist() == [3, 1] and li.tolist() == [1, -1]
+        assert w2.batch_size == 1 and w2.token_nums == 6 and w2._lora_indices_per_batch[0].item() == 1
+
+        # 3) Mixed multi-LoRA direct _update_prefill_metadata / replay still avoids torch.unique_consecutive.
+        w2.update_metadata(
+            SimpleNamespace(index_mapping=(10, 20, 0, 20, 10, 10), prompt_mapping=(10, 20), is_prefill=True),
+            [10, 20],
+            2,
+            100,
+        )
+        with w2.compact_for_replay(torch.tensor([0, 2, 3, 5]), num_actual_rows=4, num_padded_rows=5):
+            ss, sl, li, bs, ml, tn = w2.prefill_metadata
+            assert (bs, ml, tn) == (5, 1, 5)
+            assert ss.tolist() == [0, 1, 2, 3, 4] and sl.tolist() == [1, 1, 1, 1, 1]
+            assert li.tolist() == [0, -1, 1, 0, -1]

@@ -142,11 +142,14 @@ class AscendDecoderReplayLayers:
                     state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
                 replay_states.append(state)
             punica_wrapper = self._resolve_punica_wrapper()
+            indices_len = getattr(punica_wrapper, "indices_len", None) if punica_wrapper is not None else None
+            token_lora_len = int(indices_len[0] or 0) if indices_len else 0
             lora_cm = (
                 punica_wrapper.compact_for_replay(
                     rows,
                     num_actual_rows=self.num_actual_rows,
                     num_padded_rows=self.num_padded_rows,
+                    rows_in_bounds=self.num_actual_rows == 0 or positions.shape[0] <= token_lora_len,
                 )
                 if punica_wrapper is not None
                 else nullcontext()
