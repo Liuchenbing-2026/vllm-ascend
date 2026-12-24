@@ -29,6 +29,12 @@ _MAX_FUSED_MOE_SLICE_RANK = 64
 __all__ = ["PunicaWrapperNPU", "compute_moe_lora_workspace_rows", "estimate_moe_lora_workspace_bytes"]
 
 
+def _tensor_version_token(tensor: torch.Tensor) -> int | None:
+    """Return tensor version counter, or None for inference tensors without version tracking."""
+    is_inf = getattr(tensor, "is_inference", None)
+    return None if (callable(is_inf) and is_inf()) else int(tensor._version)
+
+
 def _interleave_expand_indices_2x(indices: torch.Tensor) -> torch.Tensor:
     """Expand per-row indices ``[N]`` to interleaved 2-slice indices ``[2*N]``."""
     active = indices >= 0
@@ -154,9 +160,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._dense_lora_shrink_buffers: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
         self._graph_pinned_buffers: set[int] = set()
         self._single_lora_all_active_tokens: int = 0
-        self._uniform_token_lora_info: tuple[int, int, int] | None = None
+        self._uniform_token_lora_info: tuple[int, int, int, int, int | None] | None = None
         self._pending_prefill_mapping: tuple[Sequence[int], Sequence[int | None]] | None = None
         self._prefill_meta_cache: tuple[object, ...] | None = None
+        self._base_meta_cache: tuple[object, ...] | None = None
+        self._base_token_lora_epoch: int = 0
         self._token_lora_indices_version: int = 0
         # PunicaWrapperBase allocates _token_lora_indices via torch.empty; initialize
         # to -1 so padded rows in captured decode graphs never expose stale/garbage slots.
@@ -537,15 +545,24 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             start_buf = self._seq_start_locs
             len_buf = self._seq_lengths
             lora_buf = self._lora_indices_per_batch
-            use_cache = batch_size <= 8 and not self._is_capturing()
+            v_start = _tensor_version_token(start_buf)
+            v_len = _tensor_version_token(len_buf)
+            v_lora = _tensor_version_token(lora_buf)
+            use_cache = (
+                batch_size <= 8
+                and not self._is_capturing()
+                and v_start is not None
+                and v_len is not None
+                and v_lora is not None
+            )
             cache_key = (
                 (
                     id(start_buf),
-                    start_buf._version,
+                    v_start,
                     id(len_buf),
-                    len_buf._version,
+                    v_len,
                     id(lora_buf),
-                    lora_buf._version,
+                    v_lora,
                     tuple(starts),
                     tuple(lengths),
                     tuple(loras),
@@ -567,11 +584,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 if use_cache:
                     self._prefill_meta_cache = (
                         id(start_buf),
-                        start_buf._version,
+                        _tensor_version_token(start_buf),
                         id(len_buf),
-                        len_buf._version,
+                        _tensor_version_token(len_buf),
                         id(lora_buf),
-                        lora_buf._version,
+                        _tensor_version_token(lora_buf),
                         tuple(starts),
                         tuple(lengths),
                         tuple(loras),
@@ -741,11 +758,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         bound = int(orig_len) if orig_len is not None else int(orig_token_lora.shape[0])
         all_slot0_src = orig_len is not None and orig_all_active >= orig_len > 0
+        orig_tok_ver = _tensor_version_token(orig_token_lora)
+        cur_epoch = getattr(self, "_base_token_lora_epoch", 0)
         if (
             isinstance(orig_uniform_info, tuple)
-            and len(orig_uniform_info) == 3
+            and len(orig_uniform_info) == 5
             and orig_uniform_info[1] == bound
-            and orig_uniform_info[2] == orig_token_lora._version
+            and orig_uniform_info[2] == cur_epoch
+            and orig_uniform_info[3] == id(orig_token_lora)
+            and orig_uniform_info[4] == orig_tok_ver
         ):
             uniform_src_slot: int | None = orig_uniform_info[0]
         elif all_slot0_src:
@@ -789,7 +810,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
             self._single_lora_all_active_tokens = num_actual if all_active_kept else 0
             self._uniform_token_lora_info = (
-                (uniform_actual_slot, total_rows, replay_token_lora._version)
+                (
+                    uniform_actual_slot,
+                    total_rows,
+                    cur_epoch,
+                    id(replay_token_lora),
+                    _tensor_version_token(replay_token_lora),
+                )
                 if uniform_actual_slot is not None and total_rows == num_actual
                 else None
             )
@@ -826,6 +853,51 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                     self._prefill_meta_cache,
                 ) = orig_prefill_state
 
+    def _build_decode_meta_cache_key(
+        self,
+        index_mapping: Sequence[int],
+        prompt_mapping: Sequence[int],
+        lora_index_to_id: Sequence[int | None],
+        max_loras: int,
+        vocab_size: int,
+    ) -> tuple[object, ...] | None:
+        """Build a mutation-safe cache key for steady-state decode metadata updates."""
+        if len(index_mapping) > 256 or len(prompt_mapping) > 256:
+            return None
+        tok_buf = getattr(self, "_token_lora_indices", None)
+        samp_buf = getattr(self, "_sampler_indices", None)
+        samp_pad_buf = getattr(self, "_sampler_indices_padded", None)
+        emb_buf = getattr(self, "_embeddings_indices", None)
+        if not all(isinstance(b, torch.Tensor) for b in (tok_buf, samp_buf, samp_pad_buf, emb_buf)):
+            return None
+        assert isinstance(tok_buf, torch.Tensor)
+        assert isinstance(samp_buf, torch.Tensor)
+        assert isinstance(samp_pad_buf, torch.Tensor)
+        assert isinstance(emb_buf, torch.Tensor)
+        mask = self._single_lora_mask
+        mask_bool = getattr(self, "_single_lora_mask_bool_buf", None)
+        return (
+            tuple(index_mapping),
+            tuple(prompt_mapping),
+            tuple(lora_index_to_id),
+            int(max_loras),
+            int(vocab_size),
+            tuple(self.indices_len),
+            getattr(self, "_base_token_lora_epoch", 0),
+            id(tok_buf),
+            _tensor_version_token(tok_buf),
+            id(samp_buf),
+            _tensor_version_token(samp_buf),
+            id(samp_pad_buf),
+            _tensor_version_token(samp_pad_buf),
+            id(emb_buf),
+            _tensor_version_token(emb_buf),
+            id(mask) if mask is not None else 0,
+            _tensor_version_token(mask) if isinstance(mask, torch.Tensor) else None,
+            id(mask_bool) if mask_bool is not None else 0,
+            _tensor_version_token(mask_bool) if isinstance(mask_bool, torch.Tensor) else None,
+        )
+
     def update_metadata(
         self,
         mapping,
@@ -834,11 +906,27 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         vocab_size,
         **kwargs,
     ) -> None:
-        old_tokens, old_samples = self.indices_len[:2]
         index_mapping = getattr(mapping, "index_mapping", ())
-        self._pending_prefill_mapping = (
-            (index_mapping, lora_index_to_id) if getattr(mapping, "is_prefill", False) else None
+        prompt_mapping = getattr(mapping, "prompt_mapping", ())
+        is_prefill = bool(getattr(mapping, "is_prefill", False))
+        capturing = self._is_capturing()
+        can_cache_decode = (
+            not is_prefill
+            and not capturing
+            and not kwargs
+            and isinstance(index_mapping, (tuple, list))
+            and isinstance(prompt_mapping, (tuple, list))
         )
+        if can_cache_decode and not getattr(self, "is_prefill", False):
+            cached = getattr(self, "_base_meta_cache", None)
+            if cached is not None and cached == self._build_decode_meta_cache_key(
+                index_mapping, prompt_mapping, lora_index_to_id, max_loras, vocab_size
+            ):
+                return
+        self._base_meta_cache = None
+
+        old_tokens, old_samples = self.indices_len[:2]
+        self._pending_prefill_mapping = (index_mapping, lora_index_to_id) if is_prefill else None
         try:
             super().update_metadata(
                 mapping,
@@ -857,6 +945,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 self._sampler_indices[samples:old_samples].fill_(-1)
         self._single_lora_all_active_tokens = 0
         self._uniform_token_lora_info = None
+        self._base_token_lora_epoch = getattr(self, "_base_token_lora_epoch", 0) + 1
         self._token_lora_indices_version = getattr(self, "_token_lora_indices_version", 0) + 1
         indices_len = getattr(self, "indices_len", None)
         token_count = int(indices_len[0] or 0) if indices_len else 0
@@ -886,7 +975,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             if candidate_slot is not None and all(lora_id == only_id for lora_id in index_mapping):
                 uniform_slot = candidate_slot
                 if tok_buf is not None:
-                    self._uniform_token_lora_info = (candidate_slot, token_count, tok_buf._version)
+                    self._uniform_token_lora_info = (
+                        candidate_slot,
+                        token_count,
+                        self._base_token_lora_epoch,
+                        id(tok_buf),
+                        _tensor_version_token(tok_buf),
+                    )
         if self._single_lora_mask is not None:
             all_slot0 = uniform_slot == 0
             if all_slot0:
@@ -901,6 +996,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                     mask_bool[:token_count].copy_(active_bool)
                     self._single_lora_mask_bool = mask_bool
                 self._single_lora_mask[:token_count].copy_(active_bool)
+        if can_cache_decode and not getattr(self, "is_prefill", False):
+            self._base_meta_cache = self._build_decode_meta_cache_key(
+                index_mapping, prompt_mapping, lora_index_to_id, max_loras, vocab_size
+            )
 
     def _shrink_prefill(
         self,

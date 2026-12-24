@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -2285,3 +2285,319 @@ def test_stage_e1_decoder_replay_zero_sync_prefill_metadata() -> None:
             assert (bs, ml, tn) == (5, 1, 5)
             assert ss.tolist() == [0, 1, 2, 3, 4] and sl.tolist() == [1, 1, 1, 1, 1]
             assert li.tolist() == [0, -1, 1, 0, -1]
+
+
+def test_stage_e2_inference_mode_version_guard_and_in_place_mutation_safety() -> None:
+    """Verify inference_mode never hits tensor._version and never serves stale prefill metadata."""
+    from vllm.lora.punica_wrapper import utils as punica_utils
+
+    from vllm_ascend.lora import punica_npu as pn_mod
+
+    def _host_copy(data, device=None, dtype=None, **kwargs):
+        return torch.tensor(data, dtype=dtype, device=device)
+
+    with (
+        patch.object(pn_mod, "refresh_all_lora_classes"),
+        patch.object(punica_utils, "async_tensor_h2d", side_effect=_host_copy),
+        patch.object(torch, "unique_consecutive", side_effect=AssertionError("must not call unique_consecutive")),
+        torch.inference_mode(),
+    ):
+        w = PunicaWrapperNPU(
+            16,
+            8,
+            torch.device("cpu"),
+            lora_config=SimpleNamespace(
+                max_loras=1, max_lora_rank=8, fully_sharded_loras=False, lora_dtype=torch.bfloat16
+            ),
+        )
+        assert w._token_lora_indices.is_inference()
+        assert w._seq_start_locs.is_inference()
+
+        m_pre = SimpleNamespace(index_mapping=(7,) * 6, prompt_mapping=(7,), is_prefill=True)
+        w.update_metadata(m_pre, [7], 1, 100)
+        assert w.prefill_metadata[0].tolist() == [0]
+        assert w.prefill_metadata[1].tolist() == [6]
+        assert w.prefill_metadata[2].tolist() == [0]
+
+        # Mutation anti-proof: under inference_mode, _prefill_meta_cache is bypassed so direct
+        # external mutation of _seq_lengths cannot return stale values on the next write.
+        w._seq_lengths[0] = 99
+        w.update_metadata(m_pre, [7], 1, 100)
+        assert w.prefill_metadata[1].tolist() == [6]
+
+        with w.compact_for_replay(torch.tensor([1, 2, 3]), num_actual_rows=3, num_padded_rows=5, rows_in_bounds=True):
+            ss, sl, li, bs, ml, tn = w.prefill_metadata
+            assert (bs, ml, tn) == (2, 3, 5)
+            assert ss.tolist() == [0, 3] and sl.tolist() == [3, 2] and li.tolist() == [0, -1]
+
+        # Decode steady-state under inference_mode also succeeds without reading ._version.
+        m_dec = SimpleNamespace(index_mapping=(7,) * 4, prompt_mapping=(7,) * 4, is_prefill=False)
+        w.update_metadata(m_dec, [7], 1, 100)
+        w.update_metadata(m_dec, [7], 1, 100)
+        assert w.token_lora_indices.tolist() == [0, 0, 0, 0]
+
+        # expert_map._version guard under inference_mode.
+        emap = torch.tensor([-1, -1, 0, 1, -1, -1], dtype=torch.int32)
+        assert emap.is_inference()
+        ctx = SimpleNamespace(punica_wrapper=w)
+        assert fm_mod._get_linear_expert_map_offset(ctx, emap, 2) == 2
+        assert fm_mod._get_linear_expert_map_offset(ctx, emap, 2) == 2
+
+
+def test_stage_e2_decode_metadata_steady_state_cache_and_invalidation() -> None:
+    """Steady-state decode update_metadata skips convert_mapping across replays and invalidates safely."""
+    from vllm.lora.punica_wrapper import utils as punica_utils
+    from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+
+    from vllm_ascend.lora import punica_npu as pn_mod
+
+    def _host_copy(data, device=None, dtype=None, **kwargs):
+        return torch.tensor(data, dtype=dtype, device=device)
+
+    with (
+        patch.object(pn_mod, "refresh_all_lora_classes"),
+        patch.object(punica_utils, "async_tensor_h2d", side_effect=_host_copy),
+    ):
+        w = PunicaWrapperNPU(
+            16,
+            8,
+            torch.device("cpu"),
+            lora_config=SimpleNamespace(
+                max_loras=1, max_lora_rank=8, fully_sharded_loras=False, lora_dtype=torch.bfloat16
+            ),
+        )
+        m1 = SimpleNamespace(index_mapping=(3,) * 6, prompt_mapping=(3,) * 6, is_prefill=False)
+        calls = 0
+        orig_update_base = PunicaWrapperBase._update_base_metadata
+
+        def _counting_update_base(self_w, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_update_base(self_w, *args, **kwargs)
+
+        with patch.object(PunicaWrapperBase, "_update_base_metadata", _counting_update_base):
+            w.update_metadata(m1, [3], 1, 100)
+            assert calls == 1
+            # Repeat identical decode step -> 0 _update_base_metadata calls!
+            w.update_metadata(m1, [3], 1, 100)
+            assert calls == 1
+            # Replay enter/exit preserves original buffers -> next identical decode still hits cache!
+            with w.compact_for_replay(torch.tensor([0, 1, 2]), num_actual_rows=3, rows_in_bounds=True):
+                assert w.token_lora_indices.tolist() == [0, 0, 0]
+            w.update_metadata(m1, [3], 1, 100)
+            assert calls == 1
+            # Direct external in-place mutation of _token_lora_indices busts cache via ._version!
+            w._token_lora_indices[0] = -1
+            w.update_metadata(m1, [3], 1, 100)
+            assert calls == 2
+            assert w.token_lora_indices.tolist() == [0] * 6
+            # Mapping change busts cache immediately.
+            m2 = SimpleNamespace(index_mapping=(3, 0, 3, 3, 3, 3), prompt_mapping=(3,) * 6, is_prefill=False)
+            w.update_metadata(m2, [3], 1, 100)
+            assert calls == 3
+            assert w.token_lora_indices.tolist() == [0, -1, 0, 0, 0, 0]
+
+
+def test_stage_e2_all2all_repeat_interleave_uses_explicit_output_size() -> None:
+    """Ensure AlltoAll routing recovery passes output_size to avoid device->host stream sync."""
+    ctx = SimpleNamespace(
+        replicated_batch=True,
+        local_num_experts=3,
+        exchanged_lora_indices=torch.tensor([0, 0, -1, 0], dtype=torch.long),
+    )
+    gl = torch.tensor([1, 2, 1], dtype=torch.long)
+    seen_output_sizes: list[int | None] = []
+    orig_ri = torch.repeat_interleave
+
+    def _spy_ri(*args, **kwargs):
+        seen_output_sizes.append(kwargs.get("output_size"))
+        return orig_ri(*args, **kwargs)
+
+    with patch.object(torch, "repeat_interleave", side_effect=_spy_ri):
+        exp_rows, lora_rows = fm_mod._recover_moe_lora_routing_all2all(ctx, gl)
+    assert seen_output_sizes == [4]
+    assert exp_rows.tolist() == [0, 1, 1, 2]
+    assert lora_rows.tolist() == [0, 0, -1, 0]
+
+    bad_gl = torch.tensor([1, 1, 1], dtype=torch.long)
+    with pytest.raises(AssertionError, match="misaligned"):
+        fm_mod._recover_moe_lora_routing_all2all(ctx, bad_gl)
+
+
+def test_stage_e2_active_quant_custom_ops_and_w4a8_group_list_cache() -> None:
+    """Verify active-row Triton fake ops, quant_moe NPU dispatch gates, and W4A8 group_list cache."""
+    import vllm_ascend.lora.quant_moe as qm_mod
+    import vllm_ascend.ops.triton.moe_lora_metadata as meta_mod
+    from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicLinearMethod
+
+    assert hasattr(torch.ops.vllm, "moe_lora_active_dynamic_quant")
+    assert hasattr(torch.ops.vllm, "moe_lora_active_swiglu_dynamic_quant")
+
+    x_fake = torch.empty((16, 64), dtype=torch.bfloat16)
+    gl_fake = torch.tensor([4, 4], dtype=torch.int64)
+    q_f, s_f = meta_mod._moe_lora_active_dynamic_quant_fake(x_fake, gl_fake, 1)
+    assert q_f.shape == (16, 64) and q_f.dtype == torch.int8
+    assert s_f.shape == (16,) and s_f.dtype == torch.float32
+
+    gu_fake = torch.empty((16, 128), dtype=torch.bfloat16)
+    act_f, q2_f, s2_f = meta_mod._moe_lora_active_swiglu_dynamic_quant_fake(gu_fake, gl_fake, 1, 0.0)
+    assert act_f.shape == (16, 64) and act_f.dtype == torch.bfloat16
+    assert q2_f.shape == (16, 64) and q2_f.dtype == torch.int8
+    assert s2_f.shape == (16,) and s2_f.dtype == torch.float32
+
+    # CPU tensors must stay on fallback path.
+    assert qm_mod._can_use_active_row_group_list(x_fake, gl_fake, 1) is False
+    assert qm_mod._is_standard_silu_activation(None) is True
+    assert qm_mod._is_standard_silu_activation("silu") is True
+    assert qm_mod._is_standard_silu_activation("situ") is False
+
+    # W4A8 linear group_list scalar cache: reuses tensor outside capture, does not mutate cache during capture.
+    qcfg = SimpleNamespace(quant_description={}, get_name=lambda: "ascend")
+    with patch(
+        "vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config",
+        return_value=SimpleNamespace(quant_config=qcfg),
+    ):
+        method = AscendW4A8DynamicLinearMethod()
+
+    layer = SimpleNamespace(
+        weight=torch.zeros((1, 16, 8), dtype=torch.int32),
+        weight_scale=torch.ones(64, dtype=torch.int64),
+        scale_bias=torch.zeros(64, dtype=torch.float32),
+    )
+    seen_gl: list[torch.Tensor] = []
+
+    def _fake_gmm(**kwargs):
+        seen_gl.append(kwargs["group_list"])
+        return [torch.zeros((kwargs["x"][0].shape[0], 64), dtype=torch.bfloat16)]
+
+    with (
+        patch(
+            "vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_dynamic_quant",
+            side_effect=lambda t, **_: (torch.zeros_like(t, dtype=torch.int8), torch.ones(t.shape[0])),
+            create=True,
+        ),
+        patch(
+            "vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_grouped_matmul",
+            side_effect=_fake_gmm,
+            create=True,
+        ),
+        patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch.npu.is_current_stream_capturing", return_value=False),
+    ):
+        method.apply(layer, torch.randn(4, 16, dtype=torch.bfloat16))
+        method.apply(layer, torch.randn(4, 16, dtype=torch.bfloat16))
+        assert len(seen_gl) == 2 and seen_gl[0] is seen_gl[1] and seen_gl[0].tolist() == [4]
+
+    with (
+        patch(
+            "vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_dynamic_quant",
+            side_effect=lambda t, **_: (torch.zeros_like(t, dtype=torch.int8), torch.ones(t.shape[0])),
+            create=True,
+        ),
+        patch(
+            "vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_grouped_matmul",
+            side_effect=_fake_gmm,
+            create=True,
+        ),
+        patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch.npu.is_current_stream_capturing", return_value=True),
+    ):
+        method.apply(layer, torch.randn(6, 16, dtype=torch.bfloat16))
+        assert (torch.device("cpu"), 6) not in method._group_list_cache
+
+
+def test_stage_e2_dsa_v41_multistream_lora_qkv_overlap_parity() -> None:
+    """Verify DSA V4.1 LoRA KV overlap runs KV norm/RoPE/cache on aux stream with exact numeric parity."""
+    from vllm_ascend.attention import dsa_v41
+
+    stream_log: list[tuple[str, str]] = []
+    cur_stream = ["main"]
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record_event(self):
+            stream_log.append(("record", self.name))
+            return f"evt-{self.name}"
+
+        def wait_event(self, evt) -> None:
+            stream_log.append(("wait_event", f"{self.name}:{evt}"))
+
+        def wait_stream(self, other) -> None:
+            stream_log.append(("wait_stream", f"{self.name}:{other.name}"))
+
+    main_s, aux_s = _FakeStream("main"), _FakeStream("aux")
+
+    @contextmanager
+    def _fake_switch(stream, enabled=True):
+        prev = cur_stream[0]
+        if enabled:
+            cur_stream[0] = stream.name
+        try:
+            yield
+        finally:
+            cur_stream[0] = prev
+
+    def _logged(tag: str, fn):
+        def _inner(x):
+            stream_log.append((tag, cur_stream[0]))
+            return fn(x)
+
+        return _inner
+
+    torch.manual_seed(0)
+    hs = torch.randn(4, 8, dtype=torch.bfloat16)
+    wq_a_l = torch.nn.Linear(8, 6, bias=False, dtype=torch.bfloat16)
+    wq_b_l = torch.nn.Linear(6, 8, bias=False, dtype=torch.bfloat16)
+    wkv_l = torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+    written: list[torch.Tensor] = []
+
+    attn = SimpleNamespace(
+        wq_a=_logged("wq_a", wq_a_l),
+        wq_b=_logged("wq_b", wq_b_l),
+        wkv=_logged("wkv", wkv_l),
+        q_norm=_logged("q_norm", lambda x: x * 1.1),
+        kv_norm=_logged("kv_norm", lambda x: x * 0.9),
+        head_dim=4,
+        nope_head_dim=2,
+        packed_cache_ops=None,
+    )
+    swa = SimpleNamespace(global_metadata=None, num_prefills=0, num_decodes=4, num_reqs=4)
+    impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+    impl.multistream_dsv4_dsa_overlap = True
+
+    with (
+        patch.object(dsa_v41.torch.npu, "current_stream", return_value=main_s),
+        patch.object(dsa_v41, "dsv4_dsa_overlap_stream", return_value=aux_s),
+        patch.object(dsa_v41, "npu_stream_switch", _fake_switch),
+        patch.object(
+            impl,
+            "_apply_rotary",
+            side_effect=lambda _a, t, _c, _s: stream_log.append(("rope", cur_stream[0])),
+        ),
+        patch.object(
+            impl,
+            "_write_swa_cache",
+            side_effect=lambda _a, _m, kv: (
+                stream_log.append(("write_cache", cur_stream[0])),
+                written.append(kv.clone()),
+            ),
+        ),
+    ):
+        q, qr, fin = impl._multistream_lora_qkv(attn, hs, None, None, swa)
+
+    assert fin is None
+    # All 3 LoRA linears stay serialized on main stream; KV Vector + cache write overlap on aux stream.
+    assert ("wq_a", "main") in stream_log
+    assert ("wkv", "main") in stream_log
+    assert ("wq_b", "main") in stream_log
+    assert ("kv_norm", "aux") in stream_log
+    assert ("rope", "aux") in stream_log
+    assert ("write_cache", "aux") in stream_log
+    assert ("wait_stream", "main:aux") in stream_log
+
+    ref_qr = wq_a_l(hs) * 1.1
+    ref_q = wq_b_l(ref_qr).unflatten(-1, (-1, 4))
+    ref_kv = wkv_l(hs) * 0.9
+    torch.testing.assert_close(qr, ref_qr)
+    torch.testing.assert_close(q, ref_q)
+    torch.testing.assert_close(written[0], ref_kv)

@@ -215,6 +215,128 @@ if HAS_TRITON:
         val = tl.load(src_ptr + safe_src, mask=valid & has_src, other=-1)
         tl.store(out_ptr + dst, val.to(out_ptr.dtype.element_ty), mask=valid)
 
+    @triton.jit(do_not_specialize=["num_rows", "hidden_size"])
+    def _moe_lora_active_dynamic_quant_kernel(
+        x_ptr,
+        group_list_ptr,
+        q_out_ptr,
+        scale_out_ptr,
+        num_rows,
+        hidden_size,
+        NUM_LOCAL_EXPERTS: tl.constexpr,
+        GROUP_LIST_PAD: tl.constexpr,
+        GROUP_LIST_IS_CUMSUM: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Per-row dynamic INT8 quant skipping inactive off-rank tail rows in AllGather EP."""
+        pid = tl.program_id(0)
+        row_start = pid * BLOCK_ROWS
+        if GROUP_LIST_IS_CUMSUM:
+            active_rows = tl.load(group_list_ptr + (NUM_LOCAL_EXPERTS - 1)).to(tl.int32)
+        else:
+            e_offs = tl.arange(0, GROUP_LIST_PAD)
+            counts = tl.load(group_list_ptr + e_offs, mask=e_offs < NUM_LOCAL_EXPERTS, other=0).to(tl.int32)
+            active_rows = tl.sum(counts, axis=0)
+        active_rows = tl.maximum(0, tl.minimum(active_rows, num_rows))
+        if row_start >= active_rows:
+            return
+
+        row_offs = row_start + tl.arange(0, BLOCK_ROWS)
+        row_mask = row_offs < active_rows
+        scale_mask = row_offs < num_rows
+        row_max = tl.zeros((BLOCK_ROWS,), dtype=tl.float32)
+
+        for col_start in range(0, hidden_size, BLOCK_D):
+            col_offs = col_start + tl.arange(0, BLOCK_D)
+            elem_mask = row_mask[:, None] & (col_offs[None, :] < hidden_size)
+            vals = tl.load(x_ptr + row_offs[:, None] * hidden_size + col_offs[None, :], mask=elem_mask, other=0.0).to(
+                tl.float32
+            )
+            row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=1))
+
+        scale = tl.div_rn(row_max, 127.0)
+        divisor = tl.where(scale > 0.0, scale, 1.0)
+        tl.store(scale_out_ptr + row_offs, tl.where(row_mask, scale, 0.0), mask=scale_mask)
+
+        for col_start in range(0, hidden_size, BLOCK_D):
+            col_offs = col_start + tl.arange(0, BLOCK_D)
+            elem_mask = row_mask[:, None] & (col_offs[None, :] < hidden_size)
+            vals = tl.load(x_ptr + row_offs[:, None] * hidden_size + col_offs[None, :], mask=elem_mask, other=0.0).to(
+                tl.float32
+            )
+            q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(vals, divisor[:, None]))
+            q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+            tl.store(q_out_ptr + row_offs[:, None] * hidden_size + col_offs[None, :], q, mask=elem_mask)
+
+    @triton.jit(do_not_specialize=["num_rows", "inter_size", "swiglu_limit"])
+    def _moe_lora_active_swiglu_dynamic_quant_kernel(
+        gate_up_ptr,
+        group_list_ptr,
+        act_out_ptr,
+        q_out_ptr,
+        scale_out_ptr,
+        num_rows,
+        inter_size,
+        swiglu_limit,
+        HAS_LIMIT: tl.constexpr,
+        NUM_LOCAL_EXPERTS: tl.constexpr,
+        GROUP_LIST_PAD: tl.constexpr,
+        GROUP_LIST_IS_CUMSUM: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused active-row SwiGLU + dynamic INT8 quant outputting BF16/FP16 act and INT8+scale."""
+        pid = tl.program_id(0)
+        row_start = pid * BLOCK_ROWS
+        if GROUP_LIST_IS_CUMSUM:
+            active_rows = tl.load(group_list_ptr + (NUM_LOCAL_EXPERTS - 1)).to(tl.int32)
+        else:
+            e_offs = tl.arange(0, GROUP_LIST_PAD)
+            counts = tl.load(group_list_ptr + e_offs, mask=e_offs < NUM_LOCAL_EXPERTS, other=0).to(tl.int32)
+            active_rows = tl.sum(counts, axis=0)
+        active_rows = tl.maximum(0, tl.minimum(active_rows, num_rows))
+        if row_start >= active_rows:
+            return
+
+        row_offs = row_start + tl.arange(0, BLOCK_ROWS)
+        row_mask = row_offs < active_rows
+        scale_mask = row_offs < num_rows
+        full_width = inter_size * 2
+        row_max = tl.zeros((BLOCK_ROWS,), dtype=tl.float32)
+
+        for col_start in range(0, inter_size, BLOCK_D):
+            col_offs = col_start + tl.arange(0, BLOCK_D)
+            elem_mask = row_mask[:, None] & (col_offs[None, :] < inter_size)
+            gate = tl.load(
+                gate_up_ptr + row_offs[:, None] * full_width + col_offs[None, :], mask=elem_mask, other=0.0
+            ).to(tl.float32)
+            up = tl.load(
+                gate_up_ptr + row_offs[:, None] * full_width + inter_size + col_offs[None, :],
+                mask=elem_mask,
+                other=0.0,
+            ).to(tl.float32)
+            if HAS_LIMIT:
+                gate = tl.minimum(gate, swiglu_limit)
+                up = tl.maximum(tl.minimum(up, swiglu_limit), -swiglu_limit)
+            act_cast = (gate * tl.sigmoid(gate) * up).to(act_out_ptr.dtype.element_ty)
+            tl.store(act_out_ptr + row_offs[:, None] * inter_size + col_offs[None, :], act_cast, mask=elem_mask)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(act_cast.to(tl.float32)), axis=1))
+
+        scale = tl.div_rn(row_max, 127.0)
+        divisor = tl.where(scale > 0.0, scale, 1.0)
+        tl.store(scale_out_ptr + row_offs, tl.where(row_mask, scale, 0.0), mask=scale_mask)
+
+        for col_start in range(0, inter_size, BLOCK_D):
+            col_offs = col_start + tl.arange(0, BLOCK_D)
+            elem_mask = row_mask[:, None] & (col_offs[None, :] < inter_size)
+            act_vals = tl.load(
+                act_out_ptr + row_offs[:, None] * inter_size + col_offs[None, :], mask=elem_mask, other=0.0
+            ).to(tl.float32)
+            q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(act_vals, divisor[:, None]))
+            q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+            tl.store(q_out_ptr + row_offs[:, None] * inter_size + col_offs[None, :], q, mask=elem_mask)
+
 
 def build_allgather_moe_lora_indices(
     expanded_row_idx: torch.Tensor,
@@ -439,6 +561,113 @@ def _scatter_permute_lora_indices_fake(
     return torch.empty((reversed_permutation_mapping.numel(),), dtype=src_indices.dtype, device=src_indices.device)
 
 
+_ACTIVE_QUANT_BLOCK_ROWS = 8
+_ACTIVE_QUANT_BLOCK_D = 512
+
+
+def moe_lora_active_dynamic_quant(
+    hidden_states: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize only active AllGather EP rows (< sum(group_list)) to INT8 + FP32 scale."""
+    x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    gl = group_list.reshape(-1)
+    if not gl.is_contiguous():
+        gl = gl.contiguous()
+    num_rows, hidden_size = x.shape
+    q_out = torch.empty((num_rows, hidden_size), dtype=torch.int8, device=x.device)
+    scale_out = torch.empty((num_rows,), dtype=torch.float32, device=x.device)
+    if num_rows == 0 or hidden_size == 0:
+        return q_out, scale_out
+    if not HAS_TRITON:
+        raise RuntimeError("moe_lora_active_dynamic_quant custom op requires Triton.")
+    num_local_experts = gl.numel()
+    gl_pad = max(1, triton.next_power_of_2(num_local_experts))
+    grid = (triton.cdiv(num_rows, _ACTIVE_QUANT_BLOCK_ROWS),)
+    _moe_lora_active_dynamic_quant_kernel[grid](
+        x,
+        gl,
+        q_out,
+        scale_out,
+        num_rows,
+        hidden_size,
+        NUM_LOCAL_EXPERTS=num_local_experts,
+        GROUP_LIST_PAD=gl_pad,
+        GROUP_LIST_IS_CUMSUM=group_list_type == 0,
+        BLOCK_ROWS=_ACTIVE_QUANT_BLOCK_ROWS,
+        BLOCK_D=_ACTIVE_QUANT_BLOCK_D,
+    )
+    return q_out, scale_out
+
+
+def _moe_lora_active_dynamic_quant_fake(
+    hidden_states: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty(hidden_states.shape, dtype=torch.int8, device=hidden_states.device),
+        torch.empty((hidden_states.shape[0],), dtype=torch.float32, device=hidden_states.device),
+    )
+
+
+def moe_lora_active_swiglu_dynamic_quant(
+    gate_up: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+    swiglu_limit: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse active-row SwiGLU and dynamic INT8 quant, returning (activated, quantized, scale)."""
+    x = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
+    gl = group_list.reshape(-1)
+    if not gl.is_contiguous():
+        gl = gl.contiguous()
+    num_rows, full_width = x.shape
+    inter_size = full_width // 2
+    act_out = torch.empty((num_rows, inter_size), dtype=x.dtype, device=x.device)
+    q_out = torch.empty((num_rows, inter_size), dtype=torch.int8, device=x.device)
+    scale_out = torch.empty((num_rows,), dtype=torch.float32, device=x.device)
+    if num_rows == 0 or inter_size == 0:
+        return act_out, q_out, scale_out
+    if not HAS_TRITON:
+        raise RuntimeError("moe_lora_active_swiglu_dynamic_quant custom op requires Triton.")
+    num_local_experts = gl.numel()
+    gl_pad = max(1, triton.next_power_of_2(num_local_experts))
+    grid = (triton.cdiv(num_rows, _ACTIVE_QUANT_BLOCK_ROWS),)
+    _moe_lora_active_swiglu_dynamic_quant_kernel[grid](
+        x,
+        gl,
+        act_out,
+        q_out,
+        scale_out,
+        num_rows,
+        inter_size,
+        float(swiglu_limit),
+        HAS_LIMIT=swiglu_limit > 0.0,
+        NUM_LOCAL_EXPERTS=num_local_experts,
+        GROUP_LIST_PAD=gl_pad,
+        GROUP_LIST_IS_CUMSUM=group_list_type == 0,
+        BLOCK_ROWS=_ACTIVE_QUANT_BLOCK_ROWS,
+        BLOCK_D=_ACTIVE_QUANT_BLOCK_D,
+    )
+    return act_out, q_out, scale_out
+
+
+def _moe_lora_active_swiglu_dynamic_quant_fake(
+    gate_up: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+    swiglu_limit: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    inter_size = gate_up.shape[-1] // 2
+    return (
+        torch.empty((gate_up.shape[0], inter_size), dtype=gate_up.dtype, device=gate_up.device),
+        torch.empty((gate_up.shape[0], inter_size), dtype=torch.int8, device=gate_up.device),
+        torch.empty((gate_up.shape[0],), dtype=torch.float32, device=gate_up.device),
+    )
+
+
 direct_register_custom_op(
     op_name="build_allgather_moe_lora_indices",
     op_func=build_allgather_moe_lora_indices,
@@ -460,5 +689,21 @@ direct_register_custom_op(
     op_func=scatter_permute_lora_indices,
     mutates_args=[],
     fake_impl=_scatter_permute_lora_indices_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="moe_lora_active_dynamic_quant",
+    op_func=moe_lora_active_dynamic_quant,
+    mutates_args=[],
+    fake_impl=_moe_lora_active_dynamic_quant_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="moe_lora_active_swiglu_dynamic_quant",
+    op_func=moe_lora_active_swiglu_dynamic_quant,
+    mutates_args=[],
+    fake_impl=_moe_lora_active_swiglu_dynamic_quant_fake,
     dispatch_key="PrivateUse1",
 )

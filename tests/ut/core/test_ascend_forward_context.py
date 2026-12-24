@@ -263,18 +263,22 @@ def test_lora_ep_only_switches_to_allgather_for_full_batches(monkeypatch, device
     config.model_config.enforce_eager = False
     config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
 
-    # The same engine can run eager prefill, captured decode and an eager
-    # batch outside the capture sizes. A previous FULL batch must not stick.
-    assert afc.select_moe_comm_method(1, config) == MoECommType.ALLTOALL
-    for mode, capturing, expected in (
-        (CUDAGraphMode.NONE, False, MoECommType.ALLTOALL),
-        (CUDAGraphMode.FULL, True, MoECommType.ALLGATHER),
-        (CUDAGraphMode.NONE, True, MoECommType.ALLGATHER),
-        (CUDAGraphMode.NONE, False, MoECommType.ALLTOALL),
-        (CUDAGraphMode.PIECEWISE, True, MoECommType.ALLTOALL),
+    # DP=1 eager batches within the AllGather HBM token bound use AllGather to avoid
+    # AlltoAllV's per-layer host syncs, while oversized eager prefills and PIECEWISE
+    # still select AlltoAllV (and a previous FULL batch must not stick).
+    assert afc.select_moe_comm_method(1, config) == MoECommType.ALLGATHER
+    assert afc.select_moe_comm_method(8192, config) == MoECommType.ALLTOALL
+    for mode, capturing, num_tokens, expected in (
+        (CUDAGraphMode.NONE, False, 1, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, False, 4096, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, False, 4097, MoECommType.ALLTOALL),
+        (CUDAGraphMode.FULL, True, 8192, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, True, 8192, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, False, 8192, MoECommType.ALLTOALL),
+        (CUDAGraphMode.PIECEWISE, True, 1, MoECommType.ALLTOALL),
     ):
-        assert afc.select_moe_comm_method(1, config, cudagraph_runtime_mode=mode) == expected
-        assert afc.select_draft_moe_comm_routes(1, config, cudagraph_runtime_mode=mode) == (expected, {})
+        assert afc.select_moe_comm_method(num_tokens, config, cudagraph_runtime_mode=mode) == expected
+        assert afc.select_draft_moe_comm_routes(num_tokens, config, cudagraph_runtime_mode=mode) == (expected, {})
 
 
 def test_select_moe_comm_method_returns_none_for_non_moe(monkeypatch):
@@ -884,20 +888,21 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
 
 
 @pytest.mark.parametrize(
-    ("mode", "cap", "dp", "ep", "ne", "draft", "exp"),
+    ("mode", "cap", "dp", "ep", "ne", "draft", "tokens", "exp"),
     [
-        ("NONE", False, 1, 8, 8, False, MoECommType.ALLTOALL),
-        ("PIECEWISE", True, 1, 8, 8, False, MoECommType.ALLTOALL),
-        ("FULL", True, 1, 8, 8, False, MoECommType.ALLGATHER),
-        ("NONE", True, 1, 8, 8, False, MoECommType.ALLGATHER),
-        ("NONE", False, 2, 8, 8, False, MoECommType.MC2),
-        ("NONE", False, 1, 2, 5, False, MoECommType.ALLGATHER),
-        ("NONE", False, 2, 2, 5, False, MoECommType.ALLGATHER),
-        ("NONE", False, 1, 2, 5, True, MoECommType.ALLGATHER),
-        ("NONE", False, 1, 1, 0, False, MoECommType.ALLGATHER),
+        ("NONE", False, 1, 8, 8, False, 16, MoECommType.ALLGATHER),
+        ("NONE", False, 1, 8, 8, False, 4097, MoECommType.ALLTOALL),
+        ("PIECEWISE", True, 1, 8, 8, False, 16, MoECommType.ALLTOALL),
+        ("FULL", True, 1, 8, 8, False, 4097, MoECommType.ALLGATHER),
+        ("NONE", True, 1, 8, 8, False, 4097, MoECommType.ALLGATHER),
+        ("NONE", False, 2, 8, 8, False, 16, MoECommType.MC2),
+        ("NONE", False, 1, 2, 5, False, 512, MoECommType.ALLGATHER),
+        ("NONE", False, 2, 2, 5, False, 512, MoECommType.ALLGATHER),
+        ("NONE", False, 1, 2, 5, True, 512, MoECommType.ALLGATHER),
+        ("NONE", False, 1, 1, 0, False, 16, MoECommType.ALLGATHER),
     ],
 )
-def test_select_moe_comm_method_lora_ep_and_uneven_routing(monkeypatch, mode, cap, dp, ep, ne, draft, exp):
+def test_select_moe_comm_method_lora_ep_and_uneven_routing(monkeypatch, mode, cap, dp, ep, ne, draft, tokens, exp):
     _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, capacity=128, ep_world_size=ep)
     monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: cap)
     cfg = _make_vllm_config(enable_expert_parallel=ep > 1, data_parallel_size=dp, num_experts=ne)
@@ -909,6 +914,6 @@ def test_select_moe_comm_method_lora_ep_and_uneven_routing(monkeypatch, mode, ca
     if ep == 1:
         monkeypatch.setattr(afc, "get_ep_group", lambda: (_ for _ in ()).throw(AssertionError("EP uninitialized")))
     got = afc.select_moe_comm_method(
-        512 if ne == 5 else 16, cfg, cudagraph_runtime_mode=getattr(CUDAGraphMode, mode), is_draft_model=draft
+        tokens, cfg, cudagraph_runtime_mode=getattr(CUDAGraphMode, mode), is_draft_model=draft
     )
     assert got == exp

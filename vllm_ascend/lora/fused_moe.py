@@ -211,8 +211,16 @@ def is_uneven_ep_experts(vllm_config, ep_size: int, is_draft_model: bool = False
     return isinstance(ep_size, int) and isinstance(num_experts, int) and ep_size > 1 and num_experts % ep_size != 0
 
 
+_LORA_ALLGATHER_EAGER_MAX_TOKENS = 4096
+
+
 def select_lora_moe_comm_method(
-    vllm_config, ep_size: int, *, cudagraph_runtime_mode: CUDAGraphMode, is_draft_model: bool = False
+    vllm_config,
+    ep_size: int,
+    *,
+    cudagraph_runtime_mode: CUDAGraphMode | None,
+    is_draft_model: bool = False,
+    num_tokens: int | None = None,
 ) -> MoECommType | None:
     """Select the LoRA-compatible EP MoE communication method, or None to defer to hardware policy."""
     if is_uneven_ep_experts(vllm_config, ep_size, is_draft_model):
@@ -222,7 +230,17 @@ def select_lora_moe_comm_method(
     full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL or (
         cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
     )
-    return MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
+    if full_graph:
+        return MoECommType.ALLGATHER
+    # For DP=1 eager batches within the activation HBM budget, AllGather avoids
+    # AlltoAllV's per-layer splits_copy_done stream sync and 5 extra HCCL collectives.
+    if (
+        cudagraph_runtime_mode in (None, CUDAGraphMode.NONE)
+        and num_tokens is not None
+        and num_tokens <= _LORA_ALLGATHER_EAGER_MAX_TOKENS
+    ):
+        return MoECommType.ALLGATHER
+    return MoECommType.ALLTOALL
 
 
 def should_dispatch_with_quant_for_lora(lora_context, inputs, with_quant: bool) -> bool:
@@ -540,7 +558,7 @@ def _detect_linear_expert_map_offset(expert_map: torch.Tensor, local_num_experts
 
 def _get_linear_expert_map_offset(lora_context, expert_map: torch.Tensor, local_num_experts: int) -> int | None:
     """Return cached linear EP offset for ``expert_map`` with zero host sync during graph capture."""
-    version = int(expert_map._version)
+    version = None if expert_map.is_inference() else int(expert_map._version)
     cache = getattr(lora_context, "_linear_expert_map_cache", None)
     if (
         isinstance(cache, tuple)
@@ -890,13 +908,19 @@ def _recover_moe_lora_routing_all2all(
     if exchanged_lora_indices is None:
         raise AssertionError("AlltoAll MoE LoRA requires exchanged_lora_indices in lora_context.")
 
-    # Build per-token expert IDs
-    expert_per_row = torch.repeat_interleave(
-        torch.arange(num_local_experts, device=group_list.device),
-        group_list,
-    )
-
     lora_per_row = exchanged_lora_indices.reshape(-1).to(torch.long)
+    # Supply explicit host-known output_size to avoid a device->host stream sync inside repeat_interleave.
+    try:
+        expert_per_row = torch.repeat_interleave(
+            torch.arange(num_local_experts, device=group_list.device),
+            group_list,
+            output_size=lora_per_row.numel(),
+        )
+    except RuntimeError as exc:
+        raise AssertionError(
+            "AlltoAll MoE LoRA routing metadata is misaligned: "
+            f"group_list does not match {lora_per_row.numel()} LoRA indices."
+        ) from exc
     if expert_per_row.numel() != lora_per_row.numel():
         raise AssertionError(
             "AlltoAll MoE LoRA routing metadata is misaligned: "
@@ -1014,7 +1038,7 @@ class AscendMoELoRAContext(MoELoRAContext):
     w2_lora_a_flat: tuple[torch.Tensor, ...] | None = None
     w2_lora_b_flat: tuple[torch.Tensor, ...] | None = None
     precomputed_moe_lora_indices: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None = None
-    _linear_expert_map_cache: tuple[torch.Tensor, int, int, int | None] | None = None
+    _linear_expert_map_cache: tuple[torch.Tensor, int | None, int, int | None] | None = None
 
 
 class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
@@ -1223,7 +1247,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
             expert_map = getattr(self.base_layer, "expert_map", None)
         ep_cfg = getattr(self.moe_config, "moe_parallel_config", None)
         dp_size = int(getattr(ep_cfg, "dp_size", getattr(self.moe_config, "dp_size", 1)))
-        linear_expert_map_cache: tuple[torch.Tensor, int, int, int | None] | None = None
+        linear_expert_map_cache: tuple[torch.Tensor, int | None, int, int | None] | None = None
         local_n = getattr(ctx, "local_num_experts", None)
         if (
             isinstance(expert_map, torch.Tensor)
@@ -1235,7 +1259,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         ):
             linear_expert_map_cache = (
                 expert_map,
-                int(expert_map._version),
+                None if expert_map.is_inference() else int(expert_map._version),
                 local_n,
                 _detect_linear_expert_map_offset(expert_map, local_n),
             )

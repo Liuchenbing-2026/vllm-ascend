@@ -511,7 +511,11 @@ def select_moe_comm_method(
         from vllm_ascend.lora.fused_moe import select_lora_moe_comm_method
 
         lora_comm_type = select_lora_moe_comm_method(
-            vllm_config, ep_size, cudagraph_runtime_mode=cudagraph_runtime_mode, is_draft_model=is_draft_model
+            vllm_config,
+            ep_size,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+            is_draft_model=is_draft_model,
+            num_tokens=num_tokens,
         )
     if ep_size == 1:
         moe_comm_type = MoECommType.ALLGATHER

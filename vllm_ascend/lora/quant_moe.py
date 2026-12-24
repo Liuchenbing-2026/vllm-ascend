@@ -30,6 +30,7 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.lora.fused_moe import (
@@ -210,6 +211,33 @@ def _validate_dynamic_int8_activations(
         raise NotImplementedError("Dynamic INT8 MoE LoRA requires unquantized activations before expert routing.")
 
 
+def _can_use_active_row_group_list(
+    tensor: torch.Tensor,
+    group_list: object,
+    group_list_type: int,
+) -> bool:
+    """Return True when active-row Triton kernels can read ``group_list`` safely on NPU."""
+    return (
+        HAS_TRITON
+        and tensor.device.type == "npu"
+        and tensor.ndim == 2
+        and tensor.dtype in (torch.bfloat16, torch.float16)
+        and tensor.is_contiguous()
+        and tensor.shape[1] > 0
+        and isinstance(group_list, torch.Tensor)
+        and group_list.ndim == 1
+        and group_list.device == tensor.device
+        and group_list.dtype in (torch.int32, torch.int64)
+        and group_list_type in (0, 1)
+        and 0 < group_list.numel() <= 512
+    )
+
+
+def _is_standard_silu_activation(activation: object) -> bool:
+    act_name = getattr(activation, "value", activation)
+    return activation in (None, MoEActivation.SILU) or act_name == "silu"
+
+
 @register_quant_moe_lora_impl(QuantType.W4A8, validate_activation_input=_validate_dynamic_int8_activations)
 @register_quant_moe_lora_impl(QuantType.W8A8, validate_activation_input=_validate_dynamic_int8_activations)
 def _apply_dynamic_int8_moe_lora(
@@ -293,12 +321,22 @@ def _apply_dynamic_int8_moe_lora(
         raise AssertionError("Quantized MoE LoRA requires w1 and w2 weight scales.")
 
     input_dtype = hidden_states.dtype
-    quantized_input, input_scale = DeviceOperator.npu_dynamic_quant(
-        hidden_states=hidden_states,
-        dynamic_scale=None,
-        act_quant_type=torch.int8,
-        use_mxfp_quant=False,
+    use_active_triton_ops = comm_type == MoECommType.ALLGATHER and _can_use_active_row_group_list(
+        hidden_states, group_list, group_list_type
     )
+    if use_active_triton_ops and getattr(lora_context, "ep_size", 1) > 1:
+        if not hasattr(torch.ops.vllm, "moe_lora_active_dynamic_quant"):
+            import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
+        quantized_input, input_scale = torch.ops.vllm.moe_lora_active_dynamic_quant(
+            hidden_states, group_list, group_list_type
+        )
+    else:
+        quantized_input, input_scale = DeviceOperator.npu_dynamic_quant(
+            hidden_states=hidden_states,
+            dynamic_scale=None,
+            act_quant_type=torch.int8,
+            use_mxfp_quant=False,
+        )
     # Per-channel W4A8 loader squeezes w13 scale to [E, N]; unsqueeze(-2) restores [E, 1, N] for A8W4 GMM.
     w1_scale_t = w1_scale[0] if w1_scale[0].dtype == w2_scale[0].dtype else w1_scale[0].to(w2_scale[0].dtype)
     gmm1_kwargs: dict[str, Any] = dict(
@@ -336,24 +374,40 @@ def _apply_dynamic_int8_moe_lora(
         lora_routing=lora_routing,
     )
 
-    activated = _apply_moe_activation(
-        gate_up_out,
-        mlp_compute_input.activation,
-        mlp_compute_input.swiglu_limit,
-        mlp_compute_input.swiglu_alpha,
-        mlp_compute_input.swiglu_beta,
-        activation_situ_beta=mlp_compute_input.activation_situ_beta,
-        activation_situ_linear_beta=mlp_compute_input.activation_situ_linear_beta,
-    )
-    if mlp_compute_input.topk_scales is not None:
-        activated *= mlp_compute_input.topk_scales
+    if (
+        comm_type == MoECommType.ALLGATHER
+        and mlp_compute_input.topk_scales is None
+        and _is_standard_silu_activation(mlp_compute_input.activation)
+        and _can_use_active_row_group_list(gate_up_out, group_list, group_list_type)
+        and (gate_up_out.shape[1] & 1) == 0
+    ):
+        if not hasattr(torch.ops.vllm, "moe_lora_active_swiglu_dynamic_quant"):
+            import vllm_ascend.ops.triton.moe_lora_metadata  # noqa: F401
+        activated, quantized_activated, activated_scale = torch.ops.vllm.moe_lora_active_swiglu_dynamic_quant(
+            gate_up_out,
+            group_list,
+            group_list_type,
+            float(mlp_compute_input.swiglu_limit),
+        )
+    else:
+        activated = _apply_moe_activation(
+            gate_up_out,
+            mlp_compute_input.activation,
+            mlp_compute_input.swiglu_limit,
+            mlp_compute_input.swiglu_alpha,
+            mlp_compute_input.swiglu_beta,
+            activation_situ_beta=mlp_compute_input.activation_situ_beta,
+            activation_situ_linear_beta=mlp_compute_input.activation_situ_linear_beta,
+        )
+        if mlp_compute_input.topk_scales is not None:
+            activated *= mlp_compute_input.topk_scales
 
-    quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
-        hidden_states=activated,
-        dynamic_scale=None,
-        act_quant_type=torch.int8,
-        use_mxfp_quant=False,
-    )
+        quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
+            hidden_states=activated,
+            dynamic_scale=None,
+            act_quant_type=torch.int8,
+            use_mxfp_quant=False,
+        )
     from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
 
     before_gmm2_evt = maybe_record_event()

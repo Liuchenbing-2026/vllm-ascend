@@ -669,6 +669,7 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
             raise ValueError("W4A8 INT Linear currently requires ModelSlim checkpoints.")
         if quant_config.quant_description.get("group_size", 0) > 0:
             raise ValueError("W4A8 INT Linear supports per-channel weights, not per-group weights.")
+        self._group_list_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         if output_size % _INT4_VALUES_PER_INT32:
@@ -735,7 +736,17 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
             return torch.empty(output_shape, dtype=output_dtype, device=quantized_x.device)
         # Use the per-channel A8W4 GMM interface for a single Linear group.
         # The current quant_matmul fake implementation assumes per-group A8W4 scales.
-        group_list = torch.full((1,), quantized_x.shape[0], dtype=torch.int64, device=quantized_x.device)
+        # Reuse a read-only device scalar per (device, M) so steady-state decode and
+        # captured ACLGraph replays avoid launching a Fill kernel on every W4A8 linear.
+        rows = quantized_x.shape[0]
+        cache_key = (quantized_x.device, rows)
+        group_list = self._group_list_cache.get(cache_key)
+        if group_list is None:
+            group_list = torch.full((1,), rows, dtype=torch.int64, device=quantized_x.device)
+            npu = getattr(torch, "npu", None)
+            capturing = bool(npu is not None and npu.is_current_stream_capturing())
+            if not capturing and len(self._group_list_cache) < 64:
+                self._group_list_cache[cache_key] = group_list
         output = torch_npu.npu_grouped_matmul(
             x=[quantized_x],
             weight=[layer.weight],
