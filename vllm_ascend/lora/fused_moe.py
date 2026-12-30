@@ -152,6 +152,8 @@ def _scatter_permute_torch(
     expanded = src.repeat_interleave(top_k) if top_k > 1 else src
     if expanded.numel() > num_rows:
         expanded = expanded[:num_rows]
+    elif expanded.numel() < num_rows:
+        expanded = torch.nn.functional.pad(expanded, (0, num_rows - expanded.numel()), value=-1)
     # Append one trash slot at index ``num_rows`` so out-of-range / negative
     # destinations cannot clobber valid row 0 while keeping static graph shape.
     out = torch.full((num_rows + 1,), -1, dtype=src.dtype, device=src.device)

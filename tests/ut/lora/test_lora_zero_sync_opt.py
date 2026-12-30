@@ -248,3 +248,25 @@ def test_p1_dp_pcp_metadata_capture_failfast_and_replay_bounds(monkeypatch: pyte
     rep.context_factory, rep.rows, rep.num_actual_rows, rep.num_padded_rows = nullcontext, torch.tensor([0, 5]), 2, 2
     rep(torch.ones(6, 2), torch.ones(6, 2), torch.arange(6), None)
     assert observed == [[0, -1]]
+
+    # Regression: multi-element ACLGraph pinned tensors must not raise Tensor.__bool__().
+    wp = _w(monkeypatch, n=8, m=1)
+    buf = wp._get_moe_lora_meta_buffer(24, torch.device("cpu"))
+    backing = wp._moe_lora_meta_buffers[torch.device("cpu")]
+    assert buf.numel() >= 24
+    monkeypatch.setattr(wp, "_is_capturing", lambda: True)
+    view = wp._get_moe_lora_meta_buffer(24, torch.device("cpu"))
+    assert view.data_ptr() == buf.data_ptr()
+    assert backing in wp._graph_pinned_buffers
+    monkeypatch.setattr(wp, "_is_capturing", lambda: False)
+    larger = wp._get_moe_lora_meta_buffer(backing.numel() + 16, torch.device("cpu"))
+    assert larger.numel() == backing.numel() + 16
+    assert wp._moe_lora_meta_buffers[torch.device("cpu")] is backing
+
+    # Regression: _scatter_permute_torch pads expanded src when shorter than num_rows.
+    permuted = fused_moe._scatter_permute_torch(
+        torch.tensor([3], dtype=torch.long),
+        torch.tensor([2, 0, 1, 3], dtype=torch.long),
+        top_k=2,
+    )
+    assert permuted.tolist() == [3, -1, 3, -1]

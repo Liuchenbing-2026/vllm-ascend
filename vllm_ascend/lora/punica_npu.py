@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import itertools
-import weakref
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from types import ModuleType
@@ -29,6 +28,19 @@ from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 __all__ = ["PunicaWrapperNPU", "compute_moe_lora_workspace_rows", "estimate_moe_lora_workspace_bytes"]
 
 _MOE_LORA_META_SLOTS_PER_ROW = 6
+
+
+class _TensorIdentitySet:
+    """Strong, identity-based set for tensors pinned by ACLGraph."""
+
+    def __init__(self) -> None:
+        self._items: dict[int, torch.Tensor] = {}
+
+    def add(self, tensor: torch.Tensor) -> None:
+        self._items[id(tensor)] = tensor
+
+    def __contains__(self, value: object) -> bool:
+        return isinstance(value, torch.Tensor) and self._items.get(id(value)) is value
 
 
 def _tensor_version_token(tensor: torch.Tensor) -> int | None:
@@ -137,7 +149,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._moe_lora_meta_buffers: dict[torch.device, torch.Tensor] = {}
         self._moe_lora_shrink_buffers: dict[torch.device, torch.Tensor] = {}
         self._dense_lora_shrink_buffers: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-        self._graph_pinned_buffers: weakref.WeakSet[torch.Tensor] = weakref.WeakSet()
+        self._graph_pinned_buffers = _TensorIdentitySet()
         self._single_lora_all_active_tokens: int = 0
         self._uniform_token_lora_info: tuple[int, int, int, int, int | None] | None = None
         self._pending_prefill_mapping: tuple[Sequence[int], Sequence[int | None]] | None = None
@@ -293,7 +305,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         dev = torch.device(device if device is not None else self.device)
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
 
         shrink_buffers = getattr(self, "_moe_lora_shrink_buffers", None)
@@ -330,7 +342,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._moe_lora_shrink_buffers = buffers
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
 
         buf = buffers.get(device)
@@ -369,7 +381,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._dense_lora_shrink_buffers = buffers
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
 
         key = (device, dtype)
@@ -399,7 +411,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         capturing = self._is_capturing()
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
 
         cap = max(needed_rows, getattr(self, "_max_num_batched_tokens", needed_rows), 1)
@@ -463,7 +475,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         capturing = self._is_capturing()
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
 
         start_buf = getattr(self, "_replay_seq_start_locs", None)
@@ -1104,7 +1116,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self._moe_lora_meta_buffers = buffers
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
 
         buf = buffers.get(device)
@@ -1363,7 +1375,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         capturing = self._is_capturing()
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
         buffer = self._lora_delta_buffers.get(key)
         if buffer is not None and buffer.shape[0] >= num_tokens:
@@ -1395,7 +1407,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         capturing = self._is_capturing()
         pinned = getattr(self, "_graph_pinned_buffers", None)
         if pinned is None:
-            pinned = weakref.WeakSet()
+            pinned = _TensorIdentitySet()
             self._graph_pinned_buffers = pinned
         buf = self._lora_shrink_buffers.get(key)
         if buf is not None and buf.shape[1] >= num_tokens:
