@@ -500,6 +500,15 @@ class AscendDSAV41Impl:
             q, qr, finish_swa_cache_write = self._multistream_qkv(
                 attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
             )
+        elif (
+            hidden_states.shape[0]
+            and self.multistream_dsv4_dsa_overlap
+            and not self._use_fused_prologue_qw(attn)
+            and hidden_states.device.type == "npu"
+        ):
+            q, qr, finish_swa_cache_write = self._multistream_lora_qkv(
+                attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
+            )
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
@@ -670,6 +679,46 @@ class AscendDSAV41Impl:
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         if self._use_fused_prologue_qw(attn):
             qr = (q_b_quant, q_b_scale)
+        return q, qr, finish_swa_cache_write
+
+    def _multistream_lora_qkv(
+        self,
+        attn,
+        hidden_states,
+        cos,
+        sin,
+        swa_metadata,
+        *,
+        start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
+    ):
+        """Overlap KV Vector/cache work with Q_b while keeping LoRA projections serialized on main stream."""
+        main_stream = torch.npu.current_stream()
+        aux_stream = dsv4_dsa_overlap_stream()
+        # Keep wq_a, wkv, and wq_b serialized on main_stream so shared Punica scratch buffers never race.
+        q_a = attn.wq_a(hidden_states)
+        kv_proj = attn.wkv(hidden_states)
+        wkv_done = main_stream.record_event()
+        write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
+        finish_swa_cache_write = None
+        kv = None
+        try:
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(wkv_done)
+                kv = attn.kv_norm(kv_proj).view(-1, 1, attn.head_dim)
+                self._apply_rotary(attn, kv, cos, sin)
+                if start_swa_cache_write is not None:
+                    finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+                elif not write_cache_on_main:
+                    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            qr = attn.q_norm(q_a)
+            q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+        finally:
+            # Always join aux_stream before returning or unwinding so kv_proj and
+            # auxiliary buffers cannot be released while aux_stream still uses them.
+            main_stream.wait_stream(aux_stream)
+        if write_cache_on_main and start_swa_cache_write is None:
+            assert kv is not None
+            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         return q, qr, finish_swa_cache_write
 
     def _compress_and_write_caches(
