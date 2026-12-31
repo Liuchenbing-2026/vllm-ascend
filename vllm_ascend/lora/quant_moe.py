@@ -360,6 +360,7 @@ def _try_allgather_fused_w2_lora(
     group_list_type: int,
 ) -> bool:
     """Apply AllGather w2 LoRA via Cube GMM + Triton expand (high-M) or 1-launch Triton (decode) on Atlas A3."""
+    return False  # Task 113 bisection Arm 4: disable W2 Triton, keep zero-sync/multistream/cache
     if lora_context is None or (
         bool(getattr(lora_context, "fully_sharded", False)) and getattr(lora_context, "tp_size", 1) > 1
     ):
