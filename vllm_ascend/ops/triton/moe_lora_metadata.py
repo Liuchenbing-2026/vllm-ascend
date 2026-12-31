@@ -21,6 +21,12 @@ MOE_LORA_META_BLOCK_SIZE = 64
 _MAX_GRID = 65535
 _VALID_INT_INDEX_DTYPES = (torch.int32, torch.int64)
 _VALID_ADAPTER_ENABLED_DTYPES = (torch.int32, torch.int64, torch.bool)
+_VALID_FLOAT_DTYPES = (torch.bfloat16, torch.float16)
+_PERSISTENT_AIV_CORES = 48
+_ACTIVE_QUANT_1PASS_MAX_D = 8192
+_ACTIVE_SWIGLU_QUANT_1PASS_MAX_D = 4096
+_ACTIVE_QUANT_BLOCK_ROWS = 8
+_ACTIVE_QUANT_BLOCK_D = 512
 
 
 def _check_int_index_tensor(tensor: torch.Tensor, name: str) -> None:
@@ -274,6 +280,243 @@ if HAS_TRITON:
             tl.store(out_ptr + dst, val.to(out_ptr.dtype.element_ty), mask=valid)
             tile += step
 
+    @triton.jit(do_not_specialize=["num_rows", "hidden_size"])
+    def _moe_lora_active_dynamic_quant_1pass_kernel(
+        x_ptr,
+        group_list_ptr,
+        q_out_ptr,
+        scale_out_ptr,
+        num_rows,
+        hidden_size,
+        NUM_LOCAL_EXPERTS: tl.constexpr,
+        GROUP_LIST_PAD: tl.constexpr,
+        GROUP_LIST_IS_CUMSUM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Persistent 48-AIV-core 1-pass UB per-row dynamic INT8 quant (zero dead blocks & zero reload)."""
+        pid = tl.program_id(0)
+        num_progs = tl.num_programs(0)
+        num_rows_i64 = tl.cast(num_rows, tl.int64)
+        if GROUP_LIST_IS_CUMSUM:
+            active_rows_i64 = tl.load(group_list_ptr + (NUM_LOCAL_EXPERTS - 1)).to(tl.int64)
+        else:
+            e_offs = tl.arange(0, GROUP_LIST_PAD)
+            counts = tl.load(group_list_ptr + e_offs, mask=e_offs < NUM_LOCAL_EXPERTS, other=0).to(tl.int64)
+            active_rows_i64 = tl.sum(counts, axis=0)
+        active_rows_i64 = tl.maximum(tl.cast(0, tl.int64), tl.minimum(active_rows_i64, num_rows_i64))
+
+        hidden_i64 = tl.cast(hidden_size, tl.int64)
+        col_i64 = tl.arange(0, BLOCK_D).to(tl.int64)
+        col_mask = col_i64 < hidden_i64
+        row_i64 = tl.cast(pid, tl.int64)
+        step = tl.cast(num_progs, tl.int64)
+        while row_i64 < active_rows_i64:
+            vals = tl.load(x_ptr + row_i64 * hidden_i64 + col_i64, mask=col_mask, other=0.0).to(tl.float32)
+            row_max = tl.max(tl.abs(vals), axis=0)
+            scale = tl.div_rn(row_max, 127.0)
+            divisor = tl.where(scale > 0.0, scale, 1.0)
+            tl.store(scale_out_ptr + row_i64, scale)
+
+            q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(vals, divisor))
+            q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+            tl.store(q_out_ptr + row_i64 * hidden_i64 + col_i64, q, mask=col_mask)
+            row_i64 += step
+
+    @triton.jit(do_not_specialize=["num_rows", "hidden_size"])
+    def _moe_lora_active_dynamic_quant_kernel(
+        x_ptr,
+        group_list_ptr,
+        q_out_ptr,
+        scale_out_ptr,
+        num_rows,
+        hidden_size,
+        NUM_LOCAL_EXPERTS: tl.constexpr,
+        GROUP_LIST_PAD: tl.constexpr,
+        GROUP_LIST_IS_CUMSUM: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Multi-tile fallback per-row dynamic INT8 quant for hidden_size > 8192."""
+        pid = tl.program_id(0)
+        num_progs = tl.num_programs(0)
+        num_rows_i64 = tl.cast(num_rows, tl.int64)
+        if GROUP_LIST_IS_CUMSUM:
+            active_rows_i64 = tl.load(group_list_ptr + (NUM_LOCAL_EXPERTS - 1)).to(tl.int64)
+        else:
+            e_offs = tl.arange(0, GROUP_LIST_PAD)
+            counts = tl.load(group_list_ptr + e_offs, mask=e_offs < NUM_LOCAL_EXPERTS, other=0).to(tl.int64)
+            active_rows_i64 = tl.sum(counts, axis=0)
+        active_rows_i64 = tl.maximum(tl.cast(0, tl.int64), tl.minimum(active_rows_i64, num_rows_i64))
+        num_tiles = (active_rows_i64 + (BLOCK_ROWS - 1)) // BLOCK_ROWS
+        hidden_i64 = tl.cast(hidden_size, tl.int64)
+        row_lane_i64 = tl.arange(0, BLOCK_ROWS).to(tl.int64)
+        col_lane_i64 = tl.arange(0, BLOCK_D).to(tl.int64)
+
+        tile = tl.cast(pid, tl.int64)
+        step = tl.cast(num_progs, tl.int64)
+        while tile < num_tiles:
+            row_offs = tile * BLOCK_ROWS + row_lane_i64
+            row_mask = row_offs < active_rows_i64
+            scale_mask = row_offs < num_rows_i64
+            row_base = row_offs[:, None] * hidden_i64
+            row_max = tl.zeros((BLOCK_ROWS,), dtype=tl.float32)
+
+            col_start = tl.cast(0, tl.int64)
+            while col_start < hidden_i64:
+                col_offs = col_start + col_lane_i64
+                elem_mask = row_mask[:, None] & (col_offs[None, :] < hidden_i64)
+                vals = tl.load(x_ptr + row_base + col_offs[None, :], mask=elem_mask, other=0.0).to(tl.float32)
+                row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=1))
+                col_start += BLOCK_D
+
+            scale = tl.div_rn(row_max, 127.0)
+            divisor = tl.where(scale > 0.0, scale, 1.0)
+            tl.store(scale_out_ptr + row_offs, tl.where(row_mask, scale, 0.0), mask=scale_mask)
+
+            col_start = tl.cast(0, tl.int64)
+            while col_start < hidden_i64:
+                col_offs = col_start + col_lane_i64
+                elem_mask = row_mask[:, None] & (col_offs[None, :] < hidden_i64)
+                vals = tl.load(x_ptr + row_base + col_offs[None, :], mask=elem_mask, other=0.0).to(tl.float32)
+                q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(vals, divisor[:, None]))
+                q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+                tl.store(q_out_ptr + row_base + col_offs[None, :], q, mask=elem_mask)
+                col_start += BLOCK_D
+            tile += step
+
+    @triton.jit(do_not_specialize=["num_rows", "inter_size", "swiglu_limit"])
+    def _moe_lora_active_swiglu_dynamic_quant_1pass_kernel(
+        gate_up_ptr,
+        group_list_ptr,
+        act_out_ptr,
+        q_out_ptr,
+        scale_out_ptr,
+        num_rows,
+        inter_size,
+        swiglu_limit,
+        HAS_LIMIT: tl.constexpr,
+        NUM_LOCAL_EXPERTS: tl.constexpr,
+        GROUP_LIST_PAD: tl.constexpr,
+        GROUP_LIST_IS_CUMSUM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Persistent 48-AIV-core 1-pass UB SwiGLU + dynamic INT8 quant (zero act_out HBM reload)."""
+        pid = tl.program_id(0)
+        num_progs = tl.num_programs(0)
+        num_rows_i64 = tl.cast(num_rows, tl.int64)
+        if GROUP_LIST_IS_CUMSUM:
+            active_rows_i64 = tl.load(group_list_ptr + (NUM_LOCAL_EXPERTS - 1)).to(tl.int64)
+        else:
+            e_offs = tl.arange(0, GROUP_LIST_PAD)
+            counts = tl.load(group_list_ptr + e_offs, mask=e_offs < NUM_LOCAL_EXPERTS, other=0).to(tl.int64)
+            active_rows_i64 = tl.sum(counts, axis=0)
+        active_rows_i64 = tl.maximum(tl.cast(0, tl.int64), tl.minimum(active_rows_i64, num_rows_i64))
+
+        inter_i64 = tl.cast(inter_size, tl.int64)
+        full_width = inter_i64 * 2
+        col_i64 = tl.arange(0, BLOCK_D).to(tl.int64)
+        col_mask = col_i64 < inter_i64
+        row_i64 = tl.cast(pid, tl.int64)
+        step = tl.cast(num_progs, tl.int64)
+        while row_i64 < active_rows_i64:
+            gate = tl.load(gate_up_ptr + row_i64 * full_width + col_i64, mask=col_mask, other=0.0).to(tl.float32)
+            up = tl.load(gate_up_ptr + row_i64 * full_width + inter_i64 + col_i64, mask=col_mask, other=0.0).to(
+                tl.float32
+            )
+            if HAS_LIMIT:
+                gate = tl.minimum(gate, swiglu_limit)
+                up = tl.maximum(tl.minimum(up, swiglu_limit), -swiglu_limit)
+            act_cast = (gate * tl.sigmoid(gate) * up).to(act_out_ptr.dtype.element_ty)
+            tl.store(act_out_ptr + row_i64 * inter_i64 + col_i64, act_cast, mask=col_mask)
+
+            act_vals = tl.where(col_mask, act_cast.to(tl.float32), 0.0)
+            row_max = tl.max(tl.abs(act_vals), axis=0)
+            scale = tl.div_rn(row_max, 127.0)
+            divisor = tl.where(scale > 0.0, scale, 1.0)
+            tl.store(scale_out_ptr + row_i64, scale)
+
+            q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(act_vals, divisor))
+            q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+            tl.store(q_out_ptr + row_i64 * inter_i64 + col_i64, q, mask=col_mask)
+            row_i64 += step
+
+    @triton.jit(do_not_specialize=["num_rows", "inter_size", "swiglu_limit"])
+    def _moe_lora_active_swiglu_dynamic_quant_kernel(
+        gate_up_ptr,
+        group_list_ptr,
+        act_out_ptr,
+        q_out_ptr,
+        scale_out_ptr,
+        num_rows,
+        inter_size,
+        swiglu_limit,
+        HAS_LIMIT: tl.constexpr,
+        NUM_LOCAL_EXPERTS: tl.constexpr,
+        GROUP_LIST_PAD: tl.constexpr,
+        GROUP_LIST_IS_CUMSUM: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Multi-tile fallback SwiGLU + dynamic INT8 quant for inter_size > 4096."""
+        pid = tl.program_id(0)
+        num_progs = tl.num_programs(0)
+        num_rows_i64 = tl.cast(num_rows, tl.int64)
+        if GROUP_LIST_IS_CUMSUM:
+            active_rows_i64 = tl.load(group_list_ptr + (NUM_LOCAL_EXPERTS - 1)).to(tl.int64)
+        else:
+            e_offs = tl.arange(0, GROUP_LIST_PAD)
+            counts = tl.load(group_list_ptr + e_offs, mask=e_offs < NUM_LOCAL_EXPERTS, other=0).to(tl.int64)
+            active_rows_i64 = tl.sum(counts, axis=0)
+        active_rows_i64 = tl.maximum(tl.cast(0, tl.int64), tl.minimum(active_rows_i64, num_rows_i64))
+        num_tiles = (active_rows_i64 + (BLOCK_ROWS - 1)) // BLOCK_ROWS
+        inter_i64 = tl.cast(inter_size, tl.int64)
+        full_width = inter_i64 * 2
+        row_lane_i64 = tl.arange(0, BLOCK_ROWS).to(tl.int64)
+        col_lane_i64 = tl.arange(0, BLOCK_D).to(tl.int64)
+
+        tile = tl.cast(pid, tl.int64)
+        step = tl.cast(num_progs, tl.int64)
+        while tile < num_tiles:
+            row_offs = tile * BLOCK_ROWS + row_lane_i64
+            row_mask = row_offs < active_rows_i64
+            scale_mask = row_offs < num_rows_i64
+            gu_row_base = row_offs[:, None] * full_width
+            act_row_base = row_offs[:, None] * inter_i64
+            row_max = tl.zeros((BLOCK_ROWS,), dtype=tl.float32)
+
+            col_start = tl.cast(0, tl.int64)
+            while col_start < inter_i64:
+                col_offs = col_start + col_lane_i64
+                elem_mask = row_mask[:, None] & (col_offs[None, :] < inter_i64)
+                gate = tl.load(gate_up_ptr + gu_row_base + col_offs[None, :], mask=elem_mask, other=0.0).to(tl.float32)
+                up = tl.load(gate_up_ptr + gu_row_base + inter_i64 + col_offs[None, :], mask=elem_mask, other=0.0).to(
+                    tl.float32
+                )
+                if HAS_LIMIT:
+                    gate = tl.minimum(gate, swiglu_limit)
+                    up = tl.maximum(tl.minimum(up, swiglu_limit), -swiglu_limit)
+                act_cast = (gate * tl.sigmoid(gate) * up).to(act_out_ptr.dtype.element_ty)
+                tl.store(act_out_ptr + act_row_base + col_offs[None, :], act_cast, mask=elem_mask)
+                row_max = tl.maximum(row_max, tl.max(tl.abs(act_cast.to(tl.float32)), axis=1))
+                col_start += BLOCK_D
+
+            scale = tl.div_rn(row_max, 127.0)
+            divisor = tl.where(scale > 0.0, scale, 1.0)
+            tl.store(scale_out_ptr + row_offs, tl.where(row_mask, scale, 0.0), mask=scale_mask)
+
+            col_start = tl.cast(0, tl.int64)
+            while col_start < inter_i64:
+                col_offs = col_start + col_lane_i64
+                elem_mask = row_mask[:, None] & (col_offs[None, :] < inter_i64)
+                act_vals = tl.load(act_out_ptr + act_row_base + col_offs[None, :], mask=elem_mask, other=0.0).to(
+                    tl.float32
+                )
+                q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(act_vals, divisor[:, None]))
+                q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+                tl.store(q_out_ptr + act_row_base + col_offs[None, :], q, mask=elem_mask)
+                col_start += BLOCK_D
+            tile += step
+
 
 def build_allgather_moe_lora_indices(
     expanded_row_idx: torch.Tensor,
@@ -516,6 +759,154 @@ def _scatter_permute_lora_indices_fake(
     return torch.empty((reversed_permutation_mapping.numel(),), dtype=src_indices.dtype, device=src_indices.device)
 
 
+def moe_lora_active_dynamic_quant(
+    hidden_states: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize only active AllGather EP rows (< sum(group_list)) to INT8 + FP32 scale."""
+    if hidden_states.ndim != 2:
+        raise ValueError(f"hidden_states must be 2D, got {hidden_states.ndim}D.")
+    if hidden_states.dtype not in _VALID_FLOAT_DTYPES:
+        raise ValueError(f"hidden_states must be bf16/fp16, got {hidden_states.dtype}.")
+    x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    gl = group_list.reshape(-1)
+    if not gl.is_contiguous():
+        gl = gl.contiguous()
+    num_rows, hidden_size = x.shape
+    q_out = torch.empty((num_rows, hidden_size), dtype=torch.int8, device=x.device)
+    scale_out = torch.empty((num_rows,), dtype=torch.float32, device=x.device)
+    if num_rows == 0 or hidden_size == 0:
+        return q_out, scale_out
+    _check_a3_triton("moe_lora_active_dynamic_quant")
+    _check_group_list(gl, x.device, group_list_type)
+    num_local_experts = gl.numel()
+    gl_pad = max(1, triton.next_power_of_2(num_local_experts))
+    if hidden_size <= _ACTIVE_QUANT_1PASS_MAX_D:
+        block_d = max(64, triton.next_power_of_2(hidden_size))
+        grid = (min(num_rows, _PERSISTENT_AIV_CORES),)
+        _moe_lora_active_dynamic_quant_1pass_kernel[grid](
+            x,
+            gl,
+            q_out,
+            scale_out,
+            num_rows,
+            hidden_size,
+            NUM_LOCAL_EXPERTS=num_local_experts,
+            GROUP_LIST_PAD=gl_pad,
+            GROUP_LIST_IS_CUMSUM=group_list_type == 0,
+            BLOCK_D=block_d,
+        )
+        return q_out, scale_out
+    grid = (min(triton.cdiv(num_rows, _ACTIVE_QUANT_BLOCK_ROWS), _MAX_GRID),)
+    _moe_lora_active_dynamic_quant_kernel[grid](
+        x,
+        gl,
+        q_out,
+        scale_out,
+        num_rows,
+        hidden_size,
+        NUM_LOCAL_EXPERTS=num_local_experts,
+        GROUP_LIST_PAD=gl_pad,
+        GROUP_LIST_IS_CUMSUM=group_list_type == 0,
+        BLOCK_ROWS=_ACTIVE_QUANT_BLOCK_ROWS,
+        BLOCK_D=_ACTIVE_QUANT_BLOCK_D,
+    )
+    return q_out, scale_out
+
+
+def _moe_lora_active_dynamic_quant_fake(
+    hidden_states: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty(hidden_states.shape, dtype=torch.int8, device=hidden_states.device),
+        torch.empty((hidden_states.shape[0],), dtype=torch.float32, device=hidden_states.device),
+    )
+
+
+def moe_lora_active_swiglu_dynamic_quant(
+    gate_up: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+    swiglu_limit: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse active-row SwiGLU and dynamic INT8 quant, returning (activated, quantized, scale)."""
+    if gate_up.ndim != 2:
+        raise ValueError(f"gate_up must be 2D, got {gate_up.ndim}D.")
+    if gate_up.dtype not in _VALID_FLOAT_DTYPES:
+        raise ValueError(f"gate_up must be bf16/fp16, got {gate_up.dtype}.")
+    x = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
+    gl = group_list.reshape(-1)
+    if not gl.is_contiguous():
+        gl = gl.contiguous()
+    num_rows, full_width = x.shape
+    if (full_width & 1) != 0:
+        raise ValueError(f"gate_up must have even width, got {full_width}.")
+    inter_size = full_width // 2
+    act_out = torch.empty((num_rows, inter_size), dtype=x.dtype, device=x.device)
+    q_out = torch.empty((num_rows, inter_size), dtype=torch.int8, device=x.device)
+    scale_out = torch.empty((num_rows,), dtype=torch.float32, device=x.device)
+    if num_rows == 0 or inter_size == 0:
+        return act_out, q_out, scale_out
+    _check_a3_triton("moe_lora_active_swiglu_dynamic_quant")
+    _check_group_list(gl, x.device, group_list_type)
+    num_local_experts = gl.numel()
+    gl_pad = max(1, triton.next_power_of_2(num_local_experts))
+    if inter_size <= _ACTIVE_SWIGLU_QUANT_1PASS_MAX_D:
+        block_d = max(64, triton.next_power_of_2(inter_size))
+        grid = (min(num_rows, _PERSISTENT_AIV_CORES),)
+        _moe_lora_active_swiglu_dynamic_quant_1pass_kernel[grid](
+            x,
+            gl,
+            act_out,
+            q_out,
+            scale_out,
+            num_rows,
+            inter_size,
+            float(swiglu_limit),
+            HAS_LIMIT=swiglu_limit > 0.0,
+            NUM_LOCAL_EXPERTS=num_local_experts,
+            GROUP_LIST_PAD=gl_pad,
+            GROUP_LIST_IS_CUMSUM=group_list_type == 0,
+            BLOCK_D=block_d,
+        )
+        return act_out, q_out, scale_out
+    grid = (min(triton.cdiv(num_rows, _ACTIVE_QUANT_BLOCK_ROWS), _MAX_GRID),)
+    _moe_lora_active_swiglu_dynamic_quant_kernel[grid](
+        x,
+        gl,
+        act_out,
+        q_out,
+        scale_out,
+        num_rows,
+        inter_size,
+        float(swiglu_limit),
+        HAS_LIMIT=swiglu_limit > 0.0,
+        NUM_LOCAL_EXPERTS=num_local_experts,
+        GROUP_LIST_PAD=gl_pad,
+        GROUP_LIST_IS_CUMSUM=group_list_type == 0,
+        BLOCK_ROWS=_ACTIVE_QUANT_BLOCK_ROWS,
+        BLOCK_D=_ACTIVE_QUANT_BLOCK_D,
+    )
+    return act_out, q_out, scale_out
+
+
+def _moe_lora_active_swiglu_dynamic_quant_fake(
+    gate_up: torch.Tensor,
+    group_list: torch.Tensor,
+    group_list_type: int = 1,
+    swiglu_limit: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    inter_size = gate_up.shape[-1] // 2
+    return (
+        torch.empty((gate_up.shape[0], inter_size), dtype=gate_up.dtype, device=gate_up.device),
+        torch.empty((gate_up.shape[0], inter_size), dtype=torch.int8, device=gate_up.device),
+        torch.empty((gate_up.shape[0],), dtype=torch.float32, device=gate_up.device),
+    )
+
+
 direct_register_custom_op(
     op_name="build_allgather_moe_lora_indices",
     op_func=build_allgather_moe_lora_indices,
@@ -537,5 +928,21 @@ direct_register_custom_op(
     op_func=scatter_permute_lora_indices,
     mutates_args=[],
     fake_impl=_scatter_permute_lora_indices_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="moe_lora_active_dynamic_quant",
+    op_func=moe_lora_active_dynamic_quant,
+    mutates_args=[],
+    fake_impl=_moe_lora_active_dynamic_quant_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="moe_lora_active_swiglu_dynamic_quant",
+    op_func=moe_lora_active_swiglu_dynamic_quant,
+    mutates_args=[],
+    fake_impl=_moe_lora_active_swiglu_dynamic_quant_fake,
     dispatch_key="PrivateUse1",
 )

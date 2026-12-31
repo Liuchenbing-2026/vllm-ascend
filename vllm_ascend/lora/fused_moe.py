@@ -796,6 +796,7 @@ class AscendMoELoRAContext(MoELoRAContext):
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None
     ep_rank: int = 0
+    ep_size: int = 1
     dp_size: int = 1
     pcp_size: int = 1
     w13_lora_a_packed: torch.Tensor | None = None
@@ -996,10 +997,13 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         moe_num_experts = max((int(w.shape[1]) for w in all_w), default=0) if is_a3 else 0
         w13_exp = max((int(w.shape[1]) for w in w13_w), default=0)
         w2_exp = max((int(w.shape[1]) for w in w2_w), default=moe_num_experts) if w2_w else moe_num_experts
+        ep_size_raw = getattr(parallel, "ep_size", 1)
+        ep_size = ep_size_raw if isinstance(ep_size_raw, int) else 1
         return AscendMoELoRAContext(
             **upstream_fields,
             use_ep=parallel.use_ep,
             ep_rank=parallel.ep_rank,
+            ep_size=ep_size,
             dp_size=parallel.dp_size,
             pcp_size=int(getattr(self.moe_config, "pcp_size", 1)),
             w13_lora_a_packed=w13_a_packed,

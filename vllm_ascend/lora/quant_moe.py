@@ -23,15 +23,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config_or_none
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.lora.fused_moe import (
+    _ensure_moe_lora_triton_ops,
     _is_a3_triton_moe_lora_ready,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
@@ -166,6 +169,20 @@ def _can_use_active_row_group_list(
     )
 
 
+def _is_standard_silu_activation(activation: object) -> bool:
+    act_name = getattr(activation, "value", activation)
+    return activation in (None, MoEActivation.SILU) or act_name == "silu"
+
+
+def _replace_mlp_input(mlp_compute_input: Any, **updates: Any) -> Any:
+    if is_dataclass(mlp_compute_input) and not isinstance(mlp_compute_input, type):
+        return replace(mlp_compute_input, **updates)
+    cloned = copy(mlp_compute_input)
+    for key, value in updates.items():
+        setattr(cloned, key, value)
+    return cloned
+
+
 @register_quant_moe_lora_impl(QuantType.W4A8, validate_activation_input=_validate_dynamic_int8_activations)
 @register_quant_moe_lora_impl(QuantType.W8A8, validate_activation_input=_validate_dynamic_int8_activations)
 def _apply_dynamic_int8_moe_lora(
@@ -214,12 +231,20 @@ def _apply_dynamic_int8_moe_lora(
     use_active_triton_ops = comm_type == MoECommType.ALLGATHER and _can_use_active_row_group_list(
         hidden_states, group_list, group_list_type
     )
+    use_active_input_quant = use_active_triton_ops and getattr(lora_context, "ep_size", 1) > 1
     w2: list[Any] = []
     w2_scale: list[Any] = []
     if is_w4a8:
         if quant_method is None or mlp_compute_input.layer is None:
             raise AssertionError("W4A8 MoE LoRA requires both quant_method and the routed-expert layer.")
-        gate_up_out = quant_method.apply_gmm1(mlp_compute_input)
+        gmm1_input = mlp_compute_input
+        if use_active_input_quant:
+            _ensure_moe_lora_triton_ops()
+            quantized_input, input_scale = torch.ops.vllm.moe_lora_active_dynamic_quant(
+                hidden_states, group_list, group_list_type
+            )
+            gmm1_input = _replace_mlp_input(mlp_compute_input, hidden_states=quantized_input, dynamic_scale=input_scale)
+        gate_up_out = quant_method.apply_gmm1(gmm1_input)
     else:
         weights = (
             quant_method.get_mlp_weights(mlp_compute_input.layer)
@@ -240,12 +265,18 @@ def _apply_dynamic_int8_moe_lora(
         if w1_scale[0] is None or w2_scale[0] is None:
             raise AssertionError("Quantized MoE LoRA requires w1 and w2 weight scales.")
 
-        quantized_input, input_scale = DeviceOperator.npu_dynamic_quant(
-            hidden_states=hidden_states,
-            dynamic_scale=None,
-            act_quant_type=torch.int8,
-            use_mxfp_quant=False,
-        )
+        if use_active_input_quant:
+            _ensure_moe_lora_triton_ops()
+            quantized_input, input_scale = torch.ops.vllm.moe_lora_active_dynamic_quant(
+                hidden_states, group_list, group_list_type
+            )
+        else:
+            quantized_input, input_scale = DeviceOperator.npu_dynamic_quant(
+                hidden_states=hidden_states,
+                dynamic_scale=None,
+                act_quant_type=torch.int8,
+                use_mxfp_quant=False,
+            )
         w1_scale_t = w1_scale[0].to(w2_scale[0].dtype)
         gate_up_out = torch_npu.npu_grouped_matmul(
             x=[quantized_input],
@@ -287,19 +318,36 @@ def _apply_dynamic_int8_moe_lora(
             hidden_states=hidden_states,
             lora_routing=lora_routing,
         )
-        activated = _unified_apply_activation(mlp_compute_input, gate_up_out, quant_method)
-        if mlp_compute_input.topk_scales is not None:
-            activated *= mlp_compute_input.topk_scales
-
-        if is_w4a8:
-            quantized_activated, activated_scale = quant_method.apply_act_quant(mlp_compute_input, activated)
-        else:
-            quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
-                hidden_states=activated,
-                dynamic_scale=None,
-                act_quant_type=torch.int8,
-                use_mxfp_quant=False,
+        can_use_active_swiglu = (
+            use_active_triton_ops
+            and (not is_w4a8 or getattr(quant_method, "act_quant_type", torch.int8) == torch.int8)
+            and mlp_compute_input.topk_scales is None
+            and _is_standard_silu_activation(mlp_compute_input.activation)
+            and _can_use_active_row_group_list(gate_up_out, group_list, group_list_type)
+            and (gate_up_out.shape[1] & 1) == 0
+        )
+        if can_use_active_swiglu:
+            _ensure_moe_lora_triton_ops()
+            activated, quantized_activated, activated_scale = torch.ops.vllm.moe_lora_active_swiglu_dynamic_quant(
+                gate_up_out,
+                group_list,
+                group_list_type,
+                float(mlp_compute_input.swiglu_limit or 0.0),
             )
+        else:
+            activated = _unified_apply_activation(mlp_compute_input, gate_up_out, quant_method)
+            if mlp_compute_input.topk_scales is not None:
+                activated *= mlp_compute_input.topk_scales
+
+            if is_w4a8:
+                quantized_activated, activated_scale = quant_method.apply_act_quant(mlp_compute_input, activated)
+            else:
+                quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
+                    hidden_states=activated,
+                    dynamic_scale=None,
+                    act_quant_type=torch.int8,
+                    use_mxfp_quant=False,
+                )
 
         before_gmm2_evt = maybe_record_event()
         if is_w4a8:

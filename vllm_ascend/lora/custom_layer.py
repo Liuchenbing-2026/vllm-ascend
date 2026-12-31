@@ -8,7 +8,7 @@ import torch
 from vllm.config import LoRAConfig, ParallelConfig
 from vllm.lora.layers import DeepseekV4GroupedWoAWithLoRA, ReplicatedLinearWithLoRA
 
-from vllm_ascend.utils import oproj_tp_enable
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, oproj_tp_enable
 
 if typing.TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -41,6 +41,7 @@ class AscendDeepseekV4GroupedWoAWithLoRA(DeepseekV4GroupedWoAWithLoRA):
     """Apply shared LoRA-A and group-local LoRA-B to inverse-rotated Ascend inputs."""
 
     lora_b_stacked: tuple[torch.Tensor, ...]
+    lora_b_packed: torch.Tensor | None = None
 
     @staticmethod
     def validate_parallel_config(parallel_config: ParallelConfig) -> None:
@@ -59,6 +60,7 @@ class AscendDeepseekV4GroupedWoAWithLoRA(DeepseekV4GroupedWoAWithLoRA):
         self, max_loras: int, lora_config: LoRAConfig, model_config: "PretrainedConfig | None" = None
     ) -> None:
         super().create_lora_weights(max_loras, lora_config, model_config)
+        self.lora_b_packed = None
         groups = typing.cast("AscendDeepseekV4GroupedWoA", self.base_layer).n_local_groups
         if groups > 1 and len(self.lora_b_stacked) == 1:
             # Upstream may allocate all groups in one zero-filled, slot-major B.
@@ -66,11 +68,20 @@ class AscendDeepseekV4GroupedWoAWithLoRA(DeepseekV4GroupedWoAWithLoRA):
             # a contiguous group at a stable address across loads and graph replays.
             packed = self.lora_b_stacked[0]
             self.lora_b_stacked = packed.view(groups, max_loras, 1, -1, packed.shape[-1]).unbind(0)
+        elif max_loras == 1 and len(self.lora_b_stacked) == 1 and get_ascend_device_type() == AscendDeviceType.A3:
+            b0 = self.lora_b_stacked[0]
+            self.lora_b_packed = torch.zeros(
+                (1, 1, b0.shape[-1], b0.shape[-2]),
+                dtype=b0.dtype,
+                device=b0.device,
+            )
 
     def reset_lora(self, index: int) -> None:
         self.lora_a_stacked[0][index].zero_()
         for group_b in self.lora_b_stacked:
             group_b[index].zero_()
+        if self.lora_b_packed is not None and index == 0:
+            self.lora_b_packed.zero_()
 
     def set_lora(
         self,
@@ -88,6 +99,8 @@ class AscendDeepseekV4GroupedWoAWithLoRA(DeepseekV4GroupedWoAWithLoRA):
         for group, rows in enumerate(lora_b.split(group_width)):
             group_b = self.lora_b_stacked[group][index, 0]
             group_b[: rows.shape[0], : rows.shape[1]].copy_(rows, non_blocking=True)
+        if self.lora_b_packed is not None and index == 0:
+            self.lora_b_packed[0, 0].copy_(self.lora_b_stacked[0][0, 0].transpose(0, 1), non_blocking=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # The upstream grouped entry point also prepares the inverse RoPE.
@@ -96,6 +109,37 @@ class AscendDeepseekV4GroupedWoAWithLoRA(DeepseekV4GroupedWoAWithLoRA):
         # Reuse one pair of contiguous group buffers. Packing all groups at
         # once makes the temporary memory scale with the number of groups.
         single_group = len(self.lora_b_stacked) == 1
+        if single_group and get_ascend_device_type() == AscendDeviceType.A3:
+            use_packed_b = self.lora_b_packed is not None and bool(
+                getattr(self.punica_wrapper, "_single_lora_slot", False)
+            )
+            group_input = x[:, 0] if x[:, 0].is_contiguous() else x[:, 0].contiguous()
+            out_slice = output[:, 0]
+            out_contiguous = out_slice.is_contiguous()
+            group_output = out_slice if out_contiguous else out_slice.contiguous()
+            if use_packed_b:
+                self.punica_wrapper.add_lora_linear(
+                    group_output,
+                    group_input,
+                    self.lora_a_stacked,
+                    (self.lora_b_stacked[0],),
+                    1.0,
+                    (group_output.shape[-1],),
+                    packed_lora_b=self.lora_b_packed,
+                )
+            else:
+                self.punica_wrapper.add_lora_linear(
+                    group_output,
+                    group_input,
+                    self.lora_a_stacked,
+                    (self.lora_b_stacked[0],),
+                    1.0,
+                    (group_output.shape[-1],),
+                )
+            if not out_contiguous:
+                out_slice.copy_(group_output)
+            return output
+
         if single_group:
             group_input = x[:, 0].contiguous()
             group_output = output[:, 0].contiguous()

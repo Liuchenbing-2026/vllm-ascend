@@ -12,7 +12,13 @@ from vllm_ascend.lora import fused_moe, triton_ops
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 from vllm_ascend.utils import AscendDeviceType
 
-M_OPS = ("scatter_permute_lora_indices", "build_allgather_moe_lora_indices", "build_moe_lora_indices_inplace")
+M_OPS = (
+    "scatter_permute_lora_indices",
+    "build_allgather_moe_lora_indices",
+    "build_moe_lora_indices_inplace",
+    "moe_lora_active_dynamic_quant",
+    "moe_lora_active_swiglu_dynamic_quant",
+)
 
 
 def _z(*shape: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
