@@ -388,6 +388,25 @@ def local_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
     return slots
 
 
+def _raw_local_token_slots_and_padding(
+    lora_context,
+    num_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return raw fixed-address local token slots and optional padding mask without launching MaskedFill/pad."""
+    slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+    padding = None
+    if is_forward_context_available():
+        cand = get_forward_context().is_padding
+        if (
+            isinstance(cand, torch.Tensor)
+            and cand.ndim == 1
+            and cand.numel() == num_tokens
+            and cand.device == slots.device
+        ):
+            padding = cand
+    return slots, padding
+
+
 def _try_fused_allgather_moe_lora_indices(
     lora_context,
     flat_expanded: torch.Tensor,
@@ -397,6 +416,7 @@ def _try_fused_allgather_moe_lora_indices(
     *,
     group_list: torch.Tensor | None = None,
     group_list_type: int = 1,
+    padding_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fuse AllGather scatter + MoE combined/shared/2x-expand indices into 1 Triton launch on Atlas A3."""
     if hasattr(lora_context, "precomputed_moe_lora_indices"):
@@ -489,10 +509,14 @@ def _try_fused_allgather_moe_lora_indices(
 
     top_k = int(lora_context.top_k)
 
+    raw_token_lora = token_lora_indices.reshape(-1)
+    if raw_token_lora.dtype not in (torch.int32, torch.int64):
+        raw_token_lora = raw_token_lora.to(torch.long)
+
     torch.ops.vllm.build_allgather_moe_lora_indices(
         flat_expanded,
         topk_flat,
-        token_lora_indices,
+        raw_token_lora,
         adapter_enabled,
         expert_out,
         lora_out,
@@ -508,6 +532,7 @@ def _try_fused_allgather_moe_lora_indices(
         write_expert_lora,
         group_list if can_tail_clear else None,
         group_list_type,
+        padding_mask,
     )
     lora_context.precomputed_moe_lora_indices = (per_expert_out, shared_out, expand_2x_out, num_experts)
     return expert_out, lora_out
@@ -523,12 +548,15 @@ def _recover_ep_allgather_rows(
 ):
     """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
     num_tokens = topk_ids.shape[0]
-    if lora_context.dp_size > 1 or getattr(lora_context, "pcp_size", 1) > 1:
-        slots = getattr(lora_context, "gathered_lora_indices", None)
-        if slots is None or slots.numel() != num_tokens:
+    use_gathered = lora_context.dp_size > 1 or getattr(lora_context, "pcp_size", 1) > 1
+    gathered_slots: torch.Tensor | None = None
+    if use_gathered:
+        gathered_slots = getattr(lora_context, "gathered_lora_indices", None)
+        if gathered_slots is None or gathered_slots.numel() != num_tokens:
             raise ValueError("AllGather EP LoRA requires one cross-DP/PCP adapter slot per gathered token.")
+        fused_slots, padding_mask = gathered_slots, None
     else:
-        slots = local_token_slots(lora_context, num_tokens)
+        fused_slots, padding_mask = _raw_local_token_slots_and_padding(lora_context, num_tokens)
 
     # Match the contiguous active_expert_range used by AllGather dispatch.
     count = lora_context.local_num_experts
@@ -543,13 +571,15 @@ def _recover_ep_allgather_rows(
         lora_context,
         expanded,
         flat_topk,
-        slots.reshape(-1).to(torch.long),
+        fused_slots,
         ep_offset,
         group_list=group_list,
         group_list_type=group_list_type,
+        padding_mask=padding_mask,
     )
     if fused is not None:
         return fused
+    slots = gathered_slots if gathered_slots is not None else local_token_slots(lora_context, num_tokens)
     experts = flat_topk.to(torch.long) - ep_offset
     # Scatter active local routes into their dense destination rows without argsort.
     dst = expanded.to(torch.long)
@@ -599,18 +629,20 @@ def _recover_moe_lora_routing_allgather(
         empty = flat_expanded.new_empty((0,), dtype=torch.long)
         return empty, empty.clone()
 
-    slots = local_token_slots(lora_context, topk_ids.shape[0])
+    raw_slots, padding_mask = _raw_local_token_slots_and_padding(lora_context, topk_ids.shape[0])
     fused = _try_fused_allgather_moe_lora_indices(
         lora_context,
         flat_expanded,
         topk_ids.reshape(-1),
-        slots.reshape(-1).to(torch.long),
+        raw_slots,
         0,
         group_list=group_list,
         group_list_type=group_list_type,
+        padding_mask=padding_mask,
     )
     if fused is not None:
         return fused
+    slots = local_token_slots(lora_context, topk_ids.shape[0])
 
     dst = flat_expanded.to(torch.long)
     valid = (dst >= 0) & (dst < num_rows)
